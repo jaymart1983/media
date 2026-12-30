@@ -220,3 +220,38 @@ func (m *MemoryStore) RevokeTVAppDownloadCode(_ context.Context, id string, user
 	m.appCodes[id] = c
 	return nil
 }
+
+func (m *MemoryStore) GetDiscoverCache(_ context.Context, key string) (*DiscoverCacheEntry, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	ent, ok := m.discoverCache[key]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := ent
+	cp.PayloadJSON = append([]byte(nil), ent.PayloadJSON...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) UpsertDiscoverCache(_ context.Context, entry *DiscoverCacheEntry) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := *entry
+	cp.PayloadJSON = append([]byte(nil), entry.PayloadJSON...)
+	m.discoverCache[entry.CacheKey] = cp
+	return nil
+}
+
+func (m *MemoryStore) PruneExpiredDiscoverCache(_ context.Context) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	removed := 0
+	for k, v := range m.discoverCache {
+		if now.After(v.StaleUntil) {
+			delete(m.discoverCache, k)
+			removed++
+		}
+	}
+	return removed, nil
+}

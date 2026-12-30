@@ -543,7 +543,16 @@ func (p *CinemaPipeline) IndexLocalLibrary(ctx context.Context) (int, error) {
 	indexed := 0
 
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != root && shouldSkipMediaDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))

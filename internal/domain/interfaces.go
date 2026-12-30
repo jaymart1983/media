@@ -139,4 +139,9 @@ type Store interface {
 	UpdateTVAppDownloadCode(ctx context.Context, c *TVAppDownloadCode) error
 	IncrementFailedTVAppDownloadCodes(ctx context.Context, maxFailures int) error
 	RevokeTVAppDownloadCode(ctx context.Context, id string, userID string) error
+
+	// Phase 4 (PR #6): Persistent Discover SWR Cache
+	GetDiscoverCache(ctx context.Context, key string) (*DiscoverCacheEntry, error)
+	UpsertDiscoverCache(ctx context.Context, entry *DiscoverCacheEntry) error
+	PruneExpiredDiscoverCache(ctx context.Context) (int, error)
 }

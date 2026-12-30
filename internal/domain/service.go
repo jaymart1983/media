@@ -44,14 +44,17 @@ type Service struct {
 	catalog     CatalogProvider
 	library     LibraryProvider
 	acquisition AcquisitionProvider
-	newznab     *NewznabClient
-	engine      TranscodeEngine
-	transcoder  *TranscodeManager
-	pipeline    *CinemaPipeline
-	streamEngine *StreamEngine
-	appLimiter   *appRedeemRateLimiter
-	adbJobs      *adbJobStore
-	audit        AuditEngine
+	newznab       *NewznabClient
+	engine        TranscodeEngine
+	transcoder    *TranscodeManager
+	pipeline      *CinemaPipeline
+	streamEngine  *StreamEngine
+	crossRef      *LibraryCrossRefIndex
+	discoverCache *DiscoverCacheManager
+	libScanner    *LibraryScanner
+	appLimiter    *appRedeemRateLimiter
+	adbJobs       *adbJobStore
+	audit         AuditEngine
 	broker      *sse.Broker
 	notifySvc   *notify.Service
 	scheduler   *jobs.Scheduler
@@ -90,6 +93,9 @@ func NewService(opts Options) *Service {
 	transcoder := NewTranscodeManager(store, resolver, engine, library, acquisition, opts.Broker, logger)
 	pipeline := NewCinemaPipeline(store, resolver, catalog, library, acquisition, newznab, engine, opts.Broker, opts.NotifySvc, logger)
 	streamEngine := NewStreamEngine(store, resolver, engine, logger)
+	crossRef := NewLibraryCrossRefIndex(store, library, acquisition, logger)
+	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
+	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
 
 	audit := opts.Audit
 	if audit == nil {
@@ -106,12 +112,15 @@ func NewService(opts Options) *Service {
 		acquisition: acquisition,
 		newznab:     newznab,
 		engine:      engine,
-		transcoder:   transcoder,
-		pipeline:     pipeline,
-		streamEngine: streamEngine,
-		appLimiter:   newAppRedeemRateLimiter(),
-		adbJobs:      newADBJobStore(),
-		audit:        audit,
+		transcoder:    transcoder,
+		pipeline:      pipeline,
+		streamEngine:  streamEngine,
+		crossRef:      crossRef,
+		discoverCache: discoverCache,
+		libScanner:    libScanner,
+		appLimiter:    newAppRedeemRateLimiter(),
+		adbJobs:       newADBJobStore(),
+		audit:         audit,
 		broker:      opts.Broker,
 		notifySvc:   opts.NotifySvc,
 		scheduler:   opts.Scheduler,
@@ -125,6 +134,15 @@ func (s *Service) Start(ctx context.Context) {
 	s.pipeline.Start(ctx)
 	if s.streamEngine != nil {
 		s.streamEngine.Start(ctx)
+	}
+	if s.crossRef != nil {
+		s.crossRef.Start(ctx)
+	}
+	if s.discoverCache != nil {
+		s.discoverCache.Start(ctx)
+	}
+	if s.libScanner != nil {
+		s.libScanner.StartStartupCheck(ctx)
 	}
 	if s.scheduler != nil {
 		s.scheduler.Register(jobs.Job{
@@ -141,6 +159,26 @@ func (s *Service) Start(ctx context.Context) {
 			Run: func(jobCtx context.Context) error {
 				_, err := s.pipeline.RunWatchlistAutoGrab(jobCtx)
 				return err
+			},
+		})
+		s.scheduler.Register(jobs.Job{
+			Name:     "library_auto_scan",
+			Interval: 6 * time.Hour,
+			Run: func(_ context.Context) error {
+				if s.libScanner != nil {
+					s.libScanner.StartScan(false)
+				}
+				return nil
+			},
+		})
+		s.scheduler.Register(jobs.Job{
+			Name:     "discover_cache_prewarm",
+			Interval: 4 * time.Hour,
+			Run: func(jobCtx context.Context) error {
+				if s.discoverCache != nil {
+					s.discoverCache.Prewarm(jobCtx)
+				}
+				return nil
 			},
 		})
 	}
@@ -234,24 +272,14 @@ func userIDFromReq(r *http.Request) string {
 	return "anonymous"
 }
 
-// enrichDiscoverItems cross-references Plex + Sonarr + Radarr + local requests.
-func (s *Service) enrichDiscoverItems(ctx context.Context, items []DiscoverItem) {
+// enrichDiscoverItems annotates items strictly from the in-memory cross-reference snapshot
+// (zero live HTTP calls to Plex, Sonarr, or Radarr on the Discover request path).
+func (s *Service) enrichDiscoverItems(_ context.Context, items []DiscoverItem) {
 	if len(items) == 0 {
 		return
 	}
-	inv, _ := s.library.Inventory(ctx)
-	acq, _ := s.acquisition.StatusSnapshot(ctx)
-	reqs, _ := s.store.ListRequests(ctx, 100)
-
-	reqMap := make(map[string]MediaRequest, len(reqs))
-	for _, r := range reqs {
-		reqMap[r.MediaType+":"+strconv.Itoa(r.TMDBID)] = r
-	}
-
-	for i := range items {
-		status, detail := resolveLocalStatus(items[i].MediaType, items[i].TMDBID, items[i].Title, items[i].Year, inv, acq, reqMap)
-		items[i].LocalStatus = status
-		items[i].LocalDetail = detail
+	if s.crossRef != nil {
+		s.crossRef.EnrichItems(items)
 	}
 }
 
@@ -323,20 +351,30 @@ func resolveLocalStatus(
 func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg := s.resolver.Resolve(ctx)
-	movieGenres, _ := s.catalog.Genres(ctx, "movie")
-	tvGenres, _ := s.catalog.Genres(ctx, "tv")
+	var movieGenres, tvGenres []Genre
+	var libMovieGenres, libTVGenres []LibraryGenreStat
+	if s.discoverCache != nil {
+		movieGenres, _ = s.discoverCache.Genres(ctx, "movie")
+		tvGenres, _ = s.discoverCache.Genres(ctx, "tv")
+		libMovieGenres, libTVGenres = s.discoverCache.ComputeTopLibraryGenres(ctx)
+	} else {
+		movieGenres, _ = s.catalog.Genres(ctx, "movie")
+		tvGenres, _ = s.catalog.Genres(ctx, "tv")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"tmdb_configured":   s.catalog.Configured(ctx),
-		"plex_configured":   s.library.Configured(ctx),
-		"radarr_configured": cfg.RadarrURL != "" && cfg.RadarrAPIKey != "",
-		"sonarr_configured": cfg.SonarrURL != "" && cfg.SonarrAPIKey != "",
-		"plex_web_url":      cfg.PlexWebURL,
-		"radarr_web_url":    cfg.RadarrWebURL,
-		"sonarr_web_url":    cfg.SonarrWebURL,
-		"region":            cfg.TMDBRegion,
-		"providers":         s.catalog.Providers(ctx),
-		"movie_genres":      movieGenres,
-		"tv_genres":         tvGenres,
+		"tmdb_configured":      s.catalog.Configured(ctx),
+		"plex_configured":      s.library.Configured(ctx),
+		"radarr_configured":    cfg.RadarrURL != "" && cfg.RadarrAPIKey != "",
+		"sonarr_configured":    cfg.SonarrURL != "" && cfg.SonarrAPIKey != "",
+		"plex_web_url":         cfg.PlexWebURL,
+		"radarr_web_url":       cfg.RadarrWebURL,
+		"sonarr_web_url":       cfg.SonarrWebURL,
+		"region":               cfg.TMDBRegion,
+		"providers":            s.catalog.Providers(ctx),
+		"movie_genres":         movieGenres,
+		"tv_genres":            tvGenres,
+		"library_movie_genres": libMovieGenres,
+		"library_tv_genres":    libTVGenres,
 	})
 }
 
@@ -443,7 +481,15 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		Page:          page,
 		Query:         q.Get("q"),
 	}
-	res, err := s.catalog.Discover(r.Context(), req)
+	var (
+		res *DiscoverResult
+		err error
+	)
+	if s.discoverCache != nil {
+		res, err = s.discoverCache.Discover(r.Context(), req)
+	} else {
+		res, err = s.catalog.Discover(r.Context(), req)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
@@ -464,50 +510,34 @@ func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "invalid tmdbId")
 		return
 	}
-	details, err := s.catalog.Details(ctx, mediaType, tmdbID)
+	var details *TitleDetails
+	if s.discoverCache != nil {
+		details, err = s.discoverCache.Details(ctx, mediaType, tmdbID)
+	} else {
+		details, err = s.catalog.Details(ctx, mediaType, tmdbID)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return
 	}
 
-	inv, _ := s.library.Inventory(ctx)
-	acq, _ := s.acquisition.StatusSnapshot(ctx)
-	reqs, _ := s.store.ListRequests(ctx, 100)
-	reqMap := make(map[string]MediaRequest, len(reqs))
-	for _, mr := range reqs {
-		reqMap[mr.MediaType+":"+strconv.Itoa(mr.TMDBID)] = mr
+	if s.crossRef != nil {
+		s.crossRef.EnrichDetails(details)
 	}
-	details.LocalStatus, details.LocalDetail = resolveLocalStatus(details.MediaType, details.TMDBID, details.Title, details.Year, inv, acq, reqMap)
-
-	opts, _ := s.acquisition.ListProfilesAndFolders(ctx, mediaType)
 	hasNewznab := len(s.newznab.ResolveIndexers(ctx)) > 0
-	if opts != nil {
-		details.ArrOptions = opts
-		details.RequestService = opts.Service
-		details.CanRequest = (opts.Configured || hasNewznab) && details.LocalStatus == LocalStatusNotInLibrary
-	} else if hasNewznab {
+	cfg := s.resolver.Resolve(ctx)
+	arrConfigured := (mediaType == "movie" && cfg.RadarrURL != "" && cfg.RadarrAPIKey != "") ||
+		(mediaType == "tv" && cfg.SonarrURL != "" && cfg.SonarrAPIKey != "")
+	if hasNewznab {
 		details.RequestService = "newznab"
 		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
-	}
-	if wl, err := s.store.ListWatchlistItems(ctx, "all"); err == nil {
-		for _, wItem := range wl {
-			if wItem.TMDBID == details.TMDBID && wItem.MediaType == details.MediaType {
-				details.InWatchlist = true
-				break
-			}
+	} else if arrConfigured {
+		if mediaType == "movie" {
+			details.RequestService = "radarr"
+		} else {
+			details.RequestService = "sonarr"
 		}
-	}
-	if libItems, err := s.store.ListLibraryItems(ctx, details.MediaType, details.Title, 10); err == nil {
-		for _, li := range libItems {
-			if (li.TMDBID > 0 && li.TMDBID == details.TMDBID) || strings.EqualFold(li.Title, details.Title) {
-				details.LibraryItemID = li.ID
-				details.LocalStatus = LocalStatusInLibrary
-				if details.LocalDetail == "" {
-					details.LocalDetail = "Ready in local Cinema library"
-				}
-				break
-			}
-		}
+		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
 	}
 	writeJSON(w, http.StatusOK, details)
 }
@@ -557,6 +587,9 @@ func (s *Service) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.CreateRequest(r.Context(), mr); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"request": mr,

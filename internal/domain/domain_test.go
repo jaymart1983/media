@@ -364,6 +364,8 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 
 	mux := http.NewServeMux()
 	svc.Register(mux, mcpSrv)
+	svc.crossRef.RefreshLocal(context.Background())
+	svc.crossRef.RefreshRemote(context.Background())
 
 	// 1. Test /api/discover cross-referencing Plex (In Library) + Sonarr (Monitored)
 	rec := httptest.NewRecorder()

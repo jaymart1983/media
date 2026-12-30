@@ -221,4 +221,22 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err := store.RevokeTVAppDownloadCode(ctx, dlCode.ID, "pg-test"); err != nil {
 		t.Fatalf("RevokeTVAppDownloadCode: %v", err)
 	}
+
+	// 8. Phase 4 Persistent Discover SWR Cache (0012_discover_cache)
+	now := time.Now().UTC()
+	dc := &DiscoverCacheEntry{
+		CacheKey:    "pg-discover-test-key",
+		Kind:        "discover",
+		PayloadJSON: []byte(`{"section":"current","items":[]}`),
+		FetchedAt:   now,
+		ExpiresAt:   now.Add(4 * time.Hour),
+		StaleUntil:  now.Add(24 * time.Hour),
+	}
+	if err := store.UpsertDiscoverCache(ctx, dc); err != nil {
+		t.Fatalf("UpsertDiscoverCache: %v", err)
+	}
+	gotDC, err := store.GetDiscoverCache(ctx, dc.CacheKey)
+	if err != nil || gotDC.CacheKey != dc.CacheKey {
+		t.Fatalf("GetDiscoverCache: %+v err=%v", gotDC, err)
+	}
 }

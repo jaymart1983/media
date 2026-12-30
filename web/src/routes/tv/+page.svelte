@@ -1,6 +1,7 @@
 <script lang="ts">
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import {
+    discoverCache,
     formatDuration,
     localStatusMeta,
     type CinemaLibraryItem,
@@ -190,10 +191,26 @@
   }
 
   async function loadDiscover() {
+    const key = `tv:${discoverKind}:${discoverRelease}`;
+    const cached = discoverCache.getResult(key);
+    if (cached) {
+      discoverItems = cached.data.items || [];
+      if (!cached.stale) return;
+      void tvFetch<DiscoverResult>(
+        `/api/discover?media_type=${discoverKind}&release=${discoverRelease}&page=1`
+      )
+        .then((fresh) => {
+          discoverCache.setResult(key, fresh);
+          discoverItems = fresh.items || [];
+        })
+        .catch(() => {});
+      return;
+    }
     try {
       const res = await tvFetch<DiscoverResult>(
         `/api/discover?media_type=${discoverKind}&release=${discoverRelease}&page=1`
       );
+      discoverCache.setResult(key, res);
       discoverItems = res.items || [];
     } catch {
       discoverItems = [];

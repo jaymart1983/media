@@ -837,3 +837,38 @@ type ADBPushJob struct {
 	Output    string    `json:"output,omitempty"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
+
+// DiscoverCacheEntry stores a persisted TMDB response for instant stale-while-revalidate Discover loads.
+type DiscoverCacheEntry struct {
+	CacheKey    string    `json:"cache_key"`
+	Kind        string    `json:"kind"`
+	PayloadJSON []byte    `json:"payload_json"`
+	FetchedAt   time.Time `json:"fetched_at"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	StaleUntil  time.Time `json:"stale_until"`
+}
+
+// LibraryGenreStat summarizes a top genre present in the user's local Cinema library.
+type LibraryGenreStat struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// LibraryScanStatus tracks live progress of the async concurrent background library scanner.
+type LibraryScanStatus struct {
+	Running     bool       `json:"running"`
+	Phase       string     `json:"phase"` // idle | walking | scanning | finalizing | done | failed
+	Scanned     int        `json:"scanned"`
+	Total       int        `json:"total"`
+	Skipped     int        `json:"skipped"`
+	Added       int        `json:"added"`
+	Updated     int        `json:"updated"`
+	Failed      int        `json:"failed"`
+	MoviesCount int        `json:"movies_count"`
+	TVCount     int        `json:"tv_count"`
+	CurrentItem string     `json:"current_item,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
+}

@@ -260,3 +260,40 @@ func (s *PostgresStore) RevokeTVAppDownloadCode(ctx context.Context, id string, 
 	}
 	return nil
 }
+
+func (s *PostgresStore) GetDiscoverCache(ctx context.Context, key string) (*DiscoverCacheEntry, error) {
+	var ent DiscoverCacheEntry
+	err := s.pool.QueryRow(ctx, `
+		SELECT cache_key, kind, payload_json, fetched_at, expires_at, stale_until
+		FROM core.discover_cache
+		WHERE cache_key = $1`, key).Scan(
+		&ent.CacheKey, &ent.Kind, &ent.PayloadJSON, &ent.FetchedAt, &ent.ExpiresAt, &ent.StaleUntil,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &ent, nil
+}
+
+func (s *PostgresStore) UpsertDiscoverCache(ctx context.Context, entry *DiscoverCacheEntry) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO core.discover_cache (cache_key, kind, payload_json, fetched_at, expires_at, stale_until)
+		VALUES ($1, $2, $3::jsonb, $4, $5, $6)
+		ON CONFLICT (cache_key) DO UPDATE SET
+			kind = EXCLUDED.kind,
+			payload_json = EXCLUDED.payload_json,
+			fetched_at = EXCLUDED.fetched_at,
+			expires_at = EXCLUDED.expires_at,
+			stale_until = EXCLUDED.stale_until`,
+		entry.CacheKey, entry.Kind, string(entry.PayloadJSON), entry.FetchedAt, entry.ExpiresAt, entry.StaleUntil,
+	)
+	return err
+}
+
+func (s *PostgresStore) PruneExpiredDiscoverCache(ctx context.Context) (int, error) {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM core.discover_cache WHERE stale_until < now()`)
+	return int(tag.RowsAffected()), err
+}

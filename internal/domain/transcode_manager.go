@@ -453,7 +453,16 @@ func (m *TranscodeManager) ScanLibrary(ctx context.Context) (int, error) {
 			continue
 		}
 		_ = filepath.WalkDir(r, func(path string, d fs.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if path != r && shouldSkipMediaDir(d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if strings.HasPrefix(d.Name(), ".") {
 				return nil
 			}
 			ext := strings.ToLower(filepath.Ext(d.Name()))
