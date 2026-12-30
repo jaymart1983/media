@@ -97,4 +97,23 @@ type Store interface {
 	ListAuditRuns(ctx context.Context, limit int) ([]AuditRun, error)
 	GetAuditFinding(ctx context.Context, id string) (*AuditFinding, error)
 	ResolveAuditFinding(ctx context.Context, id string) error
+
+	// Phase 2: Newznab indexers, Cinema library items, Watchlist & Download activities
+	ListNewznabIndexers(ctx context.Context) ([]NewznabIndexer, error)
+	UpsertNewznabIndexer(ctx context.Context, idx *NewznabIndexer) error
+	DeleteNewznabIndexer(ctx context.Context, id string) error
+
+	UpsertLibraryItem(ctx context.Context, item *CinemaLibraryItem) error
+	GetLibraryItem(ctx context.Context, id string) (*CinemaLibraryItem, error)
+	ListLibraryItems(ctx context.Context, mediaType string, query string, limit int) ([]CinemaLibraryItem, error)
+	DeleteMissingLibraryItems(ctx context.Context, seenPaths map[string]struct{}) (int, error)
+
+	UpsertWatchlistItem(ctx context.Context, item *WatchlistItem) error
+	ListWatchlistItems(ctx context.Context, status string) ([]WatchlistItem, error)
+	DeleteWatchlistItem(ctx context.Context, id string) error
+
+	CreateDownloadActivity(ctx context.Context, act *DownloadActivity) error
+	UpdateDownloadActivity(ctx context.Context, act *DownloadActivity) error
+	GetDownloadActivity(ctx context.Context, id string) (*DownloadActivity, error)
+	ListDownloadActivities(ctx context.Context, limit int) ([]DownloadActivity, error)
 }

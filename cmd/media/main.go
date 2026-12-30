@@ -2,10 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/aithread"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
@@ -149,6 +153,7 @@ func main() {
 		AuthSvc:   authSvc,
 		SecretBox: secretBox,
 		Broker:    broker,
+		NotifySvc: notifySvc,
 		Scheduler: sched,
 		Logger:    logger,
 	})
@@ -159,13 +164,89 @@ func main() {
 		sched.Start(ctx)
 	}
 
-	if err := server.ListenAndServe(ctx, server.Options{
+	handler := withMediaTrailerAndCastCSP(server.NewHandler(server.Options{
 		Config: cfg,
 		Mux:    mux,
 		WebFS:  web.StaticFS(),
 		Logger: logger,
-	}); err != nil {
-		logger.Error("server exited with error", "err", err)
-		os.Exit(1)
+	}))
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		logger.Info("media server listening", "slug", cfg.AppSlug, "addr", cfg.ListenAddr, "origin", cfg.PublicOrigin)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			logger.Error("server exited with error", "err", err)
+			os.Exit(1)
+		}
+	case <-sigCtx.Done():
+		shCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+	}
+}
+
+// withMediaTrailerAndCastCSP extends the platform CSP frame-src & script-src safely for
+// privacy-enhanced YouTube trailers (youtube-nocookie.com) and Google Cast SDK (gstatic.com).
+func withMediaTrailerAndCastCSP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cw := &cspHeaderWriter{ResponseWriter: w}
+		next.ServeHTTP(cw, r)
+	})
+}
+
+type cspHeaderWriter struct {
+	http.ResponseWriter
+	patched bool
+}
+
+func (w *cspHeaderWriter) patchCSP() {
+	if w.patched {
+		return
+	}
+	w.patched = true
+	csp := w.Header().Get("Content-Security-Policy")
+	if csp == "" {
+		return
+	}
+	if strings.Contains(csp, "frame-src ") && !strings.Contains(csp, "youtube-nocookie.com") {
+		csp = strings.Replace(csp, "frame-src ", "frame-src https://www.youtube-nocookie.com https://www.youtube.com ", 1)
+	}
+	if strings.Contains(csp, "script-src ") && !strings.Contains(csp, "gstatic.com") {
+		csp = strings.Replace(csp, "script-src ", "script-src https://www.gstatic.com ", 1)
+	}
+	w.Header().Set("Content-Security-Policy", csp)
+}
+
+func (w *cspHeaderWriter) WriteHeader(code int) {
+	w.patchCSP()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *cspHeaderWriter) Write(b []byte) (int, error) {
+	w.patchCSP()
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *cspHeaderWriter) Flush() {
+	w.patchCSP()
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
 	}
 }

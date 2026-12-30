@@ -14,6 +14,7 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/config"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/jobs"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 )
 
@@ -24,6 +25,7 @@ type Options struct {
 	AuthSvc     *auth.Service
 	SecretBox   *SecretBox
 	Broker      *sse.Broker
+	NotifySvc   *notify.Service
 	Scheduler   *jobs.Scheduler
 	Logger      *slog.Logger
 	Catalog     CatalogProvider
@@ -42,15 +44,18 @@ type Service struct {
 	catalog     CatalogProvider
 	library     LibraryProvider
 	acquisition AcquisitionProvider
+	newznab     *NewznabClient
 	engine      TranscodeEngine
 	transcoder  *TranscodeManager
+	pipeline    *CinemaPipeline
 	audit       AuditEngine
 	broker      *sse.Broker
+	notifySvc   *notify.Service
 	scheduler   *jobs.Scheduler
 	logger      *slog.Logger
 }
 
-// NewService constructs the Media domain Service with pluggable V1 defaults.
+// NewService constructs the Media domain Service with pluggable V1/V2 defaults.
 func NewService(opts Options) *Service {
 	logger := opts.Logger
 	if logger == nil {
@@ -78,7 +83,9 @@ func NewService(opts Options) *Service {
 	if engine == nil {
 		engine = NewFFmpegTranscodeEngine(resolver)
 	}
+	newznab := NewNewznabClient(store, resolver, opts.SecretBox, nil)
 	transcoder := NewTranscodeManager(store, resolver, engine, library, acquisition, opts.Broker, logger)
+	pipeline := NewCinemaPipeline(store, resolver, catalog, library, acquisition, newznab, engine, opts.Broker, opts.NotifySvc, logger)
 
 	audit := opts.Audit
 	if audit == nil {
@@ -93,24 +100,36 @@ func NewService(opts Options) *Service {
 		catalog:     catalog,
 		library:     library,
 		acquisition: acquisition,
+		newznab:     newznab,
 		engine:      engine,
 		transcoder:  transcoder,
+		pipeline:    pipeline,
 		audit:       audit,
 		broker:      opts.Broker,
+		notifySvc:   opts.NotifySvc,
 		scheduler:   opts.Scheduler,
 		logger:      logger,
 	}
 }
 
-// Start launches background workers and registers scheduled daily media audits.
+// Start launches background workers and registers scheduled daily media audits & watchlist auto-grab.
 func (s *Service) Start(ctx context.Context) {
 	s.transcoder.Start(ctx)
+	s.pipeline.Start(ctx)
 	if s.scheduler != nil {
 		s.scheduler.Register(jobs.Job{
 			Name:     "daily_media_audit",
 			Interval: 24 * time.Hour,
 			Run: func(jobCtx context.Context) error {
 				_, err := s.audit.RunAudit(jobCtx, "scheduled", "system")
+				return err
+			},
+		})
+		s.scheduler.Register(jobs.Job{
+			Name:     "watchlist_auto_grab",
+			Interval: 6 * time.Hour,
+			Run: func(jobCtx context.Context) error {
+				_, err := s.pipeline.RunWatchlistAutoGrab(jobCtx)
 				return err
 			},
 		})
@@ -171,6 +190,9 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	mux.Handle("GET /api/settings/integrations", reqAuth(s.handleGetIntegrations))
 	mux.Handle("PUT /api/settings/integrations", reqAdmin(s.handlePutIntegrations))
 	mux.Handle("POST /api/settings/integrations/test", reqAdmin(s.handleTestIntegrations))
+
+	// Phase 2 Cinema Library, Watchlist, Newznab & Live Download Activities
+	s.registerCinemaRoutes(mux, reqAuth, reqAdmin)
 
 	if mcpSrv != nil {
 		s.registerMCPTools(mcpSrv)
@@ -394,13 +416,14 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	page, _ := strconv.Atoi(q.Get("page"))
 
 	req := DiscoverQuery{
-		Section:    q.Get("section"),
-		MediaType:  q.Get("media_type"),
-		ProviderID: providerID,
-		GenreID:    genreID,
-		Region:     q.Get("region"),
-		Page:       page,
-		Query:      q.Get("q"),
+		Section:       q.Get("section"),
+		MediaType:     q.Get("media_type"),
+		ReleaseFilter: q.Get("release"),
+		ProviderID:    providerID,
+		GenreID:       genreID,
+		Region:        q.Get("region"),
+		Page:          page,
+		Query:         q.Get("q"),
 	}
 	res, err := s.catalog.Discover(r.Context(), req)
 	if err != nil {
@@ -439,10 +462,34 @@ func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) 
 	details.LocalStatus, details.LocalDetail = resolveLocalStatus(details.MediaType, details.TMDBID, details.Title, details.Year, inv, acq, reqMap)
 
 	opts, _ := s.acquisition.ListProfilesAndFolders(ctx, mediaType)
+	hasNewznab := len(s.newznab.ResolveIndexers(ctx)) > 0
 	if opts != nil {
 		details.ArrOptions = opts
 		details.RequestService = opts.Service
-		details.CanRequest = opts.Configured && details.LocalStatus == LocalStatusNotInLibrary
+		details.CanRequest = (opts.Configured || hasNewznab) && details.LocalStatus == LocalStatusNotInLibrary
+	} else if hasNewznab {
+		details.RequestService = "newznab"
+		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
+	}
+	if wl, err := s.store.ListWatchlistItems(ctx, "all"); err == nil {
+		for _, wItem := range wl {
+			if wItem.TMDBID == details.TMDBID && wItem.MediaType == details.MediaType {
+				details.InWatchlist = true
+				break
+			}
+		}
+	}
+	if libItems, err := s.store.ListLibraryItems(ctx, details.MediaType, details.Title, 10); err == nil {
+		for _, li := range libItems {
+			if (li.TMDBID > 0 && li.TMDBID == details.TMDBID) || strings.EqualFold(li.Title, details.Title) {
+				details.LibraryItemID = li.ID
+				details.LocalStatus = LocalStatusInLibrary
+				if details.LocalDetail == "" {
+					details.LocalDetail = "Ready in local Cinema library"
+				}
+				break
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, details)
 }

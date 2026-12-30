@@ -3,27 +3,38 @@
   import type { Snippet } from 'svelte';
   import { page } from '$app/state';
   import { apiFetch, AppShell, SignInCard, themeStore, type NavItem } from '@mwap/ui';
+  import ActivityDrawer from '$lib/components/ActivityDrawer.svelte';
   import { mediaStore } from '$lib/media.svelte';
 
   let { children }: { children: Snippet } = $props();
 
-  const navItems = $derived<NavItem[]>([
-    { href: '/discover', label: 'Discover' },
-    {
-      href: '/transcode',
-      label: 'Transcode',
-      badge: mediaStore.transcodeBadge || undefined
-    },
-    {
-      href: '/audit',
-      label: 'AI Audit',
-      badge: mediaStore.auditBadge || undefined
-    },
-    { href: '/assistant', label: 'Assistant' },
-    { href: '/settings', label: 'Settings' }
-  ]);
+  const isTVMode = $derived(page.url.pathname === '/tv' || page.url.pathname.startsWith('/tv/'));
 
-  const effectivePath = $derived(page.url.pathname === '/' ? '/discover' : page.url.pathname);
+  const navItems = $derived.by<NavItem[]>(() => {
+    // Primary 4-Tab Unified Cinema Navigation (Home, TV, Movies, Discover)
+    const primary: NavItem[] = [
+      { href: '/', label: 'Home' },
+      { href: '/tv-shows', label: 'TV' },
+      { href: '/movies', label: 'Movies' },
+      { href: '/discover', label: 'Discover' }
+    ];
+    // Admin / Ops tools shown ONLY in Web UI & PWA (never in /tv 10-foot mode)
+    const ops: NavItem[] = [
+      {
+        href: '/transcode',
+        label: 'Transcode',
+        badge: mediaStore.transcodeBadge || undefined
+      },
+      {
+        href: '/audit',
+        label: 'AI Audit',
+        badge: mediaStore.auditBadge || undefined
+      },
+      { href: '/assistant', label: 'Assistant' },
+      { href: '/settings', label: 'Settings' }
+    ];
+    return [...primary, ...ops];
+  });
 
   async function handleLogout() {
     try {
@@ -47,7 +58,9 @@
   const authError = $derived(page.url.searchParams.get('auth_error') || '');
 </script>
 
-{#if !mediaStore.loaded}
+{#if isTVMode}
+  {@render children()}
+{:else if !mediaStore.loaded}
   <div style="min-height:100dvh;display:grid;place-items:center;color:var(--text-muted);">
     Loading Media…
   </div>
@@ -65,7 +78,7 @@
   <AppShell
     appName={mediaStore.me?.app_name || 'Media'}
     logoSrc="/logo.svg"
-    currentPath={effectivePath}
+    currentPath={page.url.pathname}
     {navItems}
     user={mediaStore.me?.user ?? null}
     profileHref="/settings#profile"
@@ -77,4 +90,5 @@
   >
     {@render children()}
   </AppShell>
+  <ActivityDrawer />
 {/if}

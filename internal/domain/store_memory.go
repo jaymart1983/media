@@ -15,14 +15,18 @@ var ErrNotFound = errors.New("not found")
 
 // MemoryStore is an in-memory Store implementation for unit tests and DB-less dev runs.
 type MemoryStore struct {
-	mu       sync.RWMutex
-	settings map[string]SettingRecord
-	requests []MediaRequest
-	files    map[string]MediaFile
-	profiles map[string]TranscodeProfile
-	jobs     map[string]TranscodeJob
-	runs     map[string]AuditRun
-	findings map[string]AuditFinding
+	mu           sync.RWMutex
+	settings     map[string]SettingRecord
+	requests     []MediaRequest
+	files        map[string]MediaFile
+	profiles     map[string]TranscodeProfile
+	jobs         map[string]TranscodeJob
+	runs         map[string]AuditRun
+	findings     map[string]AuditFinding
+	indexers     map[string]NewznabIndexer
+	libraryItems map[string]CinemaLibraryItem
+	watchlist    map[string]WatchlistItem
+	activities   map[string]DownloadActivity
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.
@@ -30,12 +34,16 @@ func NewMemoryStore() *MemoryStore {
 	now := time.Now().UTC()
 	defaultID := uuid.NewString()
 	m := &MemoryStore{
-		settings: make(map[string]SettingRecord),
-		files:    make(map[string]MediaFile),
-		profiles: make(map[string]TranscodeProfile),
-		jobs:     make(map[string]TranscodeJob),
-		runs:     make(map[string]AuditRun),
-		findings: make(map[string]AuditFinding),
+		settings:     make(map[string]SettingRecord),
+		files:        make(map[string]MediaFile),
+		profiles:     make(map[string]TranscodeProfile),
+		jobs:         make(map[string]TranscodeJob),
+		runs:         make(map[string]AuditRun),
+		findings:     make(map[string]AuditFinding),
+		indexers:     make(map[string]NewznabIndexer),
+		libraryItems: make(map[string]CinemaLibraryItem),
+		watchlist:    make(map[string]WatchlistItem),
+		activities:   make(map[string]DownloadActivity),
 	}
 	m.profiles[defaultID] = TranscodeProfile{
 		ID:                         defaultID,
