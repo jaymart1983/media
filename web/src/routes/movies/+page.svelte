@@ -1,17 +1,48 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { apiFetch, Dialog } from '@mwap/ui';
+  import { apiFetch } from '@mwap/ui';
+  import CinemaDetailModal from '$lib/components/CinemaDetailModal.svelte';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
+  import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
+  import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
-  import { formatBytes, formatDuration, mediaStore, type CinemaLibraryItem } from '$lib/media.svelte';
+  import { mediaStore, type CinemaLibraryItem, type PreviewCandidate } from '$lib/media.svelte';
 
   let movies = $state<CinemaLibraryItem[]>([]);
   let search = $state('');
   let loading = $state(true);
-  let selectedMovie = $state<CinemaLibraryItem | null>(null);
-  let modalOpen = $state(false);
+  let focusedItem = $state<PreviewCandidate | null>(null);
+  let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
   let autoPlayHandled = $state(false);
+
+  function toCandidate(m: CinemaLibraryItem): PreviewCandidate {
+    return {
+      key: `movie:${m.id}`,
+      media_type: 'movie',
+      tmdb_id: m.tmdb_id,
+      title: m.title,
+      year: m.year,
+      overview: m.overview,
+      poster_url: m.poster_url,
+      backdrop_url: m.backdrop_url,
+      vote_average: m.vote_average,
+      genres: m.genres,
+      trailer_key: m.trailer_key,
+      director: m.director,
+      cast: m.cast,
+      similar: m.similar,
+      local_status: 'in_library',
+      library_item_id: m.id,
+      height: m.height,
+      hdr: m.hdr,
+      video_codec: m.video_codec,
+      audio_codec: m.audio_codec,
+      audio_channels: m.audio_channels,
+      duration_sec: m.duration_sec,
+      library_item: m
+    };
+  }
 
   async function loadMovies() {
     loading = true;
@@ -19,6 +50,9 @@
       const qs = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : '';
       const res = await apiFetch<{ movies: CinemaLibraryItem[] }>(`/api/library/movies${qs}`);
       movies = res.movies || [];
+      if (!focusedItem && movies.length > 0) {
+        focusedItem = toCandidate(movies[0]);
+      }
     } catch {
       movies = [];
     } finally {
@@ -28,11 +62,6 @@
 
   async function reindex() {
     await mediaStore.startLibraryScan(false);
-  }
-
-  function openMovie(m: CinemaLibraryItem) {
-    selectedMovie = m;
-    modalOpen = true;
   }
 
   $effect(() => {
@@ -46,16 +75,14 @@
 </script>
 
 <svelte:head>
-  <title>Movies — Media</title>
+  <title>Movies — Cinema</title>
 </svelte:head>
 
 <section class="media-page">
   <header class="media-header">
-    <div>
-      <h1>Movies</h1>
-      <p class="media-subtitle">
-        Your local Cinema movie library with 4K, HDR, HEVC, and 5.1 surround metadata.
-      </p>
+    <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+      <GridZoomControl />
+      <h1 style="margin:0;">Movies <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">({movies.length})</span></h1>
     </div>
 
     <form
@@ -87,91 +114,76 @@
       <p style="margin:0;color:var(--text-muted);">
         No movies indexed yet. Click <strong>Scan Local Library</strong> to index your <code>/media</code> folders in the background.
       </p>
-      <div style="display:flex;gap:0.5rem;">
-        <button
-          type="button"
-          class="mwap-btn mwap-btn-primary"
-          disabled={Boolean(mediaStore.libraryScan?.running)}
-          onclick={() => void reindex()}
-        >
-          {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
-        </button>
-      </div>
+      <button
+        type="button"
+        class="mwap-btn mwap-btn-primary"
+        disabled={Boolean(mediaStore.libraryScan?.running)}
+        onclick={() => void reindex()}
+      >
+        {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
+      </button>
     </div>
   {:else}
-    <div class="poster-grid">
-      {#each movies as m (m.id)}
-        <button type="button" class="poster-card" onclick={() => openMovie(m)}>
-          <div class="poster-media">
-            {#if m.poster_url}
-              <img src={m.poster_url} alt={m.title} loading="lazy" />
-            {:else}
-              <div class="poster-placeholder">{m.title}</div>
-            {/if}
-            <div class="poster-top-badges">
-              <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : m.height ? `${m.height}p` : 'HD'}</span>
-              {#if m.hdr}
-                <span class="poster-rating">HDR</span>
-              {:else if m.vote_average > 0}
-                <span class="poster-rating">★ {m.vote_average.toFixed(1)}</span>
+    <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+      <div class="cinema-grid">
+        {#each movies as m (m.id)}
+          {@const cand = toCandidate(m)}
+          <button
+            type="button"
+            class="cinema-tile"
+            class:selected={focusedItem?.key === cand.key}
+            onmouseenter={() => (focusedItem = cand)}
+            onfocus={() => (focusedItem = cand)}
+            onclick={() => (detailItem = cand)}
+          >
+            <div class="poster-media">
+              {#if m.poster_url}
+                <img src={m.poster_url} alt={m.title} loading="lazy" />
+              {:else}
+                <div class="poster-placeholder">{m.title}</div>
               {/if}
+              <div class="poster-top-badges">
+                <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : m.height ? `${m.height}p` : 'HD'}</span>
+                {#if m.hdr}
+                  <span class="poster-rating">HDR</span>
+                {:else if m.vote_average > 0}
+                  <span class="poster-rating">★ {m.vote_average.toFixed(1)}</span>
+                {/if}
+              </div>
             </div>
-          </div>
-          <div class="poster-body">
-            <div class="poster-title">{m.title}</div>
-            <div class="poster-meta">
+            <div class="cinema-tile-title">{m.title}</div>
+            <div class="cinema-tile-meta">
               <span>{m.year || '—'}</span>
-              <span class="status-pill ok">
-                {m.audio_channels && m.audio_channels >= 6 ? '5.1' : m.video_codec?.toUpperCase() || 'Ready'}
-              </span>
+              <span>{m.audio_channels && m.audio_channels >= 6 ? '5.1' : m.video_codec?.toUpperCase() || ''}</span>
             </div>
-          </div>
-        </button>
-      {/each}
+          </button>
+        {/each}
+      </div>
+
+      <div class="cinema-preview-sticky">
+        <CinemaPreviewPane
+          item={focusedItem}
+          onWatch={(it) => {
+            if (it.library_item_id) playingItemId = it.library_item_id;
+          }}
+          onMoreInfo={(it) => (detailItem = it)}
+        />
+      </div>
     </div>
   {/if}
 </section>
 
-<Dialog open={modalOpen} title={selectedMovie?.title || 'Movie'} onClose={() => (modalOpen = false)}>
-  {#if selectedMovie}
-    <div style="display:flex;flex-direction:column;gap:0.85rem;">
-      {#if selectedMovie.backdrop_url}
-        <img src={selectedMovie.backdrop_url} alt="" style="width:100%;max-height:220px;object-fit:cover;border-radius:10px;" />
-      {/if}
-      <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
-        {#if selectedMovie.year}<span class="status-pill muted">{selectedMovie.year}</span>{/if}
-        {#if selectedMovie.height}<span class="status-pill info">{selectedMovie.height >= 2000 ? '4K UHD' : `${selectedMovie.height}p`}</span>{/if}
-        {#if selectedMovie.hdr}<span class="status-pill warn">HDR</span>{/if}
-        {#if selectedMovie.video_codec}<span class="status-pill muted">{selectedMovie.video_codec.toUpperCase()}</span>{/if}
-        {#if selectedMovie.audio_codec}
-          <span class="status-pill ok">
-            {selectedMovie.audio_codec.toUpperCase()} {selectedMovie.audio_channels ? `${selectedMovie.audio_channels}ch` : ''}
-          </span>
-        {/if}
-        <span class="status-pill muted">{formatDuration(selectedMovie.duration_sec)}</span>
-        <span class="status-pill muted">{formatBytes(selectedMovie.size_bytes)}</span>
-      </div>
-      {#if selectedMovie.overview}
-        <p style="margin:0;line-height:1.5;font-size:0.92rem;">{selectedMovie.overview}</p>
-      {/if}
-      <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
-        <button
-          type="button"
-          class="mwap-btn mwap-btn-primary"
-          onclick={() => {
-            modalOpen = false;
-            playingItemId = selectedMovie?.id || null;
-          }}
-        >
-          ▶ Watch Now
-        </button>
-      </div>
-      {#if selectedMovie.file_path}
-        <div class="code-block">{selectedMovie.file_path}</div>
-      {/if}
-    </div>
-  {/if}
-</Dialog>
+{#if detailItem}
+  <CinemaDetailModal
+    candidate={detailItem}
+    onClose={() => (detailItem = null)}
+    onPlayItem={(id) => {
+      detailItem = null;
+      playingItemId = id;
+    }}
+    onSelectSimilar={(next) => (detailItem = next)}
+  />
+{/if}
 
 {#if playingItemId}
   <CinemaPlayer

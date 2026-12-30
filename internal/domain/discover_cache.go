@@ -21,6 +21,8 @@ const (
 	genresStaleTTL   = 48 * time.Hour
 	detailsFreshTTL  = 4 * time.Hour
 	detailsStaleTTL  = 24 * time.Hour
+	trailerFreshTTL  = 30 * 24 * time.Hour
+	trailerStaleTTL  = 60 * 24 * time.Hour
 )
 
 // crossRefSnapshot is an immutable in-memory index used by Discover so enrichment
@@ -478,6 +480,42 @@ func (cm *DiscoverCacheManager) Genres(ctx context.Context, mediaType string) ([
 		return nil, err
 	}
 	return out, nil
+}
+
+// Trailer resolves a privacy-enhanced YouTube trailer embed URL for any movie or TV show,
+// cached for 30 days in core.discover_cache (zero downloaded trailer files).
+func (cm *DiscoverCacheManager) Trailer(ctx context.Context, mediaType string, tmdbID int) (*TrailerInfo, error) {
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	if tmdbID <= 0 || !cm.catalog.Configured(ctx) {
+		return &TrailerInfo{MediaType: mediaType, TMDBID: tmdbID}, nil
+	}
+	key := makeCacheKey("trailer", mediaType, strconv.Itoa(tmdbID))
+	raw, err := cm.getOrFetchSWR(ctx, key, "trailer", trailerFreshTTL, trailerStaleTTL, func(fCtx context.Context) ([]byte, error) {
+		det, err := cm.Details(fCtx, mediaType, tmdbID)
+		if err != nil {
+			return nil, err
+		}
+		info := TrailerInfo{
+			MediaType:   mediaType,
+			TMDBID:      tmdbID,
+			TrailerKey:  det.TrailerKey,
+			TrailerName: det.TrailerName,
+		}
+		if det.TrailerKey != "" {
+			info.EmbedURL = "https://www.youtube-nocookie.com/embed/" + det.TrailerKey + "?autoplay=1&controls=0&rel=0&modestbranding=1&playsinline=1"
+		}
+		return json.Marshal(info)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out TrailerInfo
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // ComputeTopLibraryGenres tallies genres_json across core.library_items and maps them to canonical TMDB genre IDs.

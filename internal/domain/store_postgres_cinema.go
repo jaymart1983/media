@@ -59,6 +59,7 @@ func (s *PostgresStore) DeleteNewznabIndexer(ctx context.Context, id string) err
 const libraryItemColumns = `
 	id::text, media_type, tmdb_id, title, sort_title, year, overview,
 	poster_url, backdrop_url, vote_average, genres_json,
+	trailer_key, director, cast_json, similar_json,
 	season_number, episode_number, episode_title,
 	COALESCE(file_id::text, ''), file_path, size_bytes, duration_sec,
 	video_codec, width, height, hdr, audio_codec, audio_channels,
@@ -66,10 +67,11 @@ const libraryItemColumns = `
 
 func scanLibraryItem(row pgx.Row) (*CinemaLibraryItem, error) {
 	var it CinemaLibraryItem
-	var genresRaw []byte
+	var genresRaw, castRaw, similarRaw []byte
 	err := row.Scan(
 		&it.ID, &it.MediaType, &it.TMDBID, &it.Title, &it.SortTitle, &it.Year, &it.Overview,
 		&it.PosterURL, &it.BackdropURL, &it.VoteAverage, &genresRaw,
+		&it.TrailerKey, &it.Director, &castRaw, &similarRaw,
 		&it.SeasonNumber, &it.EpisodeNumber, &it.EpisodeTitle,
 		&it.FileID, &it.FilePath, &it.SizeBytes, &it.DurationSec,
 		&it.VideoCodec, &it.Width, &it.Height, &it.HDR, &it.AudioCodec, &it.AudioChannels,
@@ -85,6 +87,8 @@ func scanLibraryItem(row pgx.Row) (*CinemaLibraryItem, error) {
 	if it.Genres == nil {
 		it.Genres = []string{}
 	}
+	_ = json.Unmarshal(castRaw, &it.Cast)
+	_ = json.Unmarshal(similarRaw, &it.Similar)
 	return &it, nil
 }
 
@@ -96,16 +100,25 @@ func (s *PostgresStore) UpsertLibraryItem(ctx context.Context, item *CinemaLibra
 	if item.Genres == nil {
 		genresJSON = []byte("[]")
 	}
+	castJSON, _ := json.Marshal(item.Cast)
+	if item.Cast == nil {
+		castJSON = []byte("[]")
+	}
+	similarJSON, _ := json.Marshal(item.Similar)
+	if item.Similar == nil {
+		similarJSON = []byte("[]")
+	}
 	if item.FilePath != "" {
 		return s.pool.QueryRow(ctx, `
 			INSERT INTO core.library_items (
 				id, media_type, tmdb_id, title, sort_title, year, overview,
 				poster_url, backdrop_url, vote_average, genres_json,
+				trailer_key, director, cast_json, similar_json,
 				season_number, episode_number, episode_title,
 				file_id, file_path, size_bytes, duration_sec,
 				video_codec, width, height, hdr, audio_codec, audio_channels
 			) VALUES (
-				$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15::uuid,$16,$17,$18,$19,$20,$21,$22,$23,$24
+				$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15::jsonb,$16,$17,$18,$19::uuid,$20,$21,$22,$23,$24,$25,$26,$27,$28
 			)
 			ON CONFLICT (file_path) WHERE file_path <> '' DO UPDATE SET
 				media_type = EXCLUDED.media_type,
@@ -118,6 +131,10 @@ func (s *PostgresStore) UpsertLibraryItem(ctx context.Context, item *CinemaLibra
 				backdrop_url = CASE WHEN EXCLUDED.backdrop_url <> '' THEN EXCLUDED.backdrop_url ELSE core.library_items.backdrop_url END,
 				vote_average = CASE WHEN EXCLUDED.vote_average > 0 THEN EXCLUDED.vote_average ELSE core.library_items.vote_average END,
 				genres_json = CASE WHEN jsonb_array_length(EXCLUDED.genres_json) > 0 THEN EXCLUDED.genres_json ELSE core.library_items.genres_json END,
+				trailer_key = CASE WHEN EXCLUDED.trailer_key <> '' THEN EXCLUDED.trailer_key ELSE core.library_items.trailer_key END,
+				director = CASE WHEN EXCLUDED.director <> '' THEN EXCLUDED.director ELSE core.library_items.director END,
+				cast_json = CASE WHEN jsonb_array_length(EXCLUDED.cast_json) > 0 THEN EXCLUDED.cast_json ELSE core.library_items.cast_json END,
+				similar_json = CASE WHEN jsonb_array_length(EXCLUDED.similar_json) > 0 THEN EXCLUDED.similar_json ELSE core.library_items.similar_json END,
 				season_number = EXCLUDED.season_number,
 				episode_number = EXCLUDED.episode_number,
 				episode_title = CASE WHEN EXCLUDED.episode_title <> '' THEN EXCLUDED.episode_title ELSE core.library_items.episode_title END,
@@ -134,6 +151,7 @@ func (s *PostgresStore) UpsertLibraryItem(ctx context.Context, item *CinemaLibra
 			RETURNING id::text, added_at, updated_at`,
 			item.ID, item.MediaType, item.TMDBID, item.Title, item.SortTitle, item.Year, item.Overview,
 			item.PosterURL, item.BackdropURL, item.VoteAverage, string(genresJSON),
+			item.TrailerKey, item.Director, string(castJSON), string(similarJSON),
 			item.SeasonNumber, item.EpisodeNumber, item.EpisodeTitle,
 			nullableUUID(item.FileID), item.FilePath, item.SizeBytes, item.DurationSec,
 			item.VideoCodec, item.Width, item.Height, item.HDR, item.AudioCodec, item.AudioChannels,
@@ -143,15 +161,17 @@ func (s *PostgresStore) UpsertLibraryItem(ctx context.Context, item *CinemaLibra
 		INSERT INTO core.library_items (
 			id, media_type, tmdb_id, title, sort_title, year, overview,
 			poster_url, backdrop_url, vote_average, genres_json,
+			trailer_key, director, cast_json, similar_json,
 			season_number, episode_number, episode_title,
 			file_id, file_path, size_bytes, duration_sec,
 			video_codec, width, height, hdr, audio_codec, audio_channels
 		) VALUES (
-			$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15::uuid,$16,$17,$18,$19,$20,$21,$22,$23,$24
+			$1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14::jsonb,$15::jsonb,$16,$17,$18,$19::uuid,$20,$21,$22,$23,$24,$25,$26,$27,$28
 		)
 		RETURNING id::text, added_at, updated_at`,
 		item.ID, item.MediaType, item.TMDBID, item.Title, item.SortTitle, item.Year, item.Overview,
 		item.PosterURL, item.BackdropURL, item.VoteAverage, string(genresJSON),
+		item.TrailerKey, item.Director, string(castJSON), string(similarJSON),
 		item.SeasonNumber, item.EpisodeNumber, item.EpisodeTitle,
 		nullableUUID(item.FileID), item.FilePath, item.SizeBytes, item.DurationSec,
 		item.VideoCodec, item.Width, item.Height, item.HDR, item.AudioCodec, item.AudioChannels,

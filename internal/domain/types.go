@@ -140,9 +140,11 @@ type TitleDetails struct {
 	Status         string               `json:"status,omitempty"`
 	IMDBID         string               `json:"imdb_id,omitempty"`
 	TVDBID         int                  `json:"tvdb_id,omitempty"`
-	Genres         []Genre              `json:"genres,omitempty"`
-	Cast           []CastMember         `json:"cast,omitempty"`
-	WatchProviders []WatchProviderBadge `json:"watch_providers,omitempty"`
+	Genres          []Genre              `json:"genres,omitempty"`
+	Director        string               `json:"director,omitempty"`
+	Cast            []CastMember         `json:"cast,omitempty"`
+	Similar         []DiscoverItem       `json:"similar,omitempty"`
+	WatchProviders  []WatchProviderBadge `json:"watch_providers,omitempty"`
 	LocalStatus    string               `json:"local_status"`
 	LocalDetail    string               `json:"local_detail,omitempty"`
 	CanRequest      bool                 `json:"can_request"`
@@ -665,9 +667,13 @@ type CinemaLibraryItem struct {
 	Overview      string    `json:"overview,omitempty"`
 	PosterURL     string    `json:"poster_url,omitempty"`
 	BackdropURL   string    `json:"backdrop_url,omitempty"`
-	VoteAverage   float64   `json:"vote_average"`
-	Genres        []string  `json:"genres,omitempty"`
-	SeasonNumber  int       `json:"season_number,omitempty"`
+	VoteAverage   float64        `json:"vote_average"`
+	Genres        []string       `json:"genres,omitempty"`
+	TrailerKey    string         `json:"trailer_key,omitempty"`
+	Director      string         `json:"director,omitempty"`
+	Cast          []CastMember   `json:"cast,omitempty"`
+	Similar       []DiscoverItem `json:"similar,omitempty"`
+	SeasonNumber  int            `json:"season_number,omitempty"`
 	EpisodeNumber int       `json:"episode_number,omitempty"`
 	EpisodeTitle  string    `json:"episode_title,omitempty"`
 	FileID        string    `json:"file_id,omitempty"`
@@ -691,10 +697,15 @@ type TVShowGroup struct {
 	Title        string                `json:"title"`
 	Year         int                   `json:"year"`
 	Overview     string                `json:"overview,omitempty"`
-	PosterURL    string                `json:"poster_url,omitempty"`
-	BackdropURL  string                `json:"backdrop_url,omitempty"`
-	VoteAverage  float64               `json:"vote_average"`
-	EpisodeCount int                   `json:"episode_count"`
+	PosterURL    string          `json:"poster_url,omitempty"`
+	BackdropURL  string          `json:"backdrop_url,omitempty"`
+	VoteAverage  float64         `json:"vote_average"`
+	Genres       []string        `json:"genres,omitempty"`
+	TrailerKey   string          `json:"trailer_key,omitempty"`
+	Director     string          `json:"director,omitempty"`
+	Cast         []CastMember    `json:"cast,omitempty"`
+	Similar      []DiscoverItem  `json:"similar,omitempty"`
+	EpisodeCount int             `json:"episode_count"`
 	LatestAdded  time.Time             `json:"latest_added"`
 	Seasons      []TVSeasonGroup       `json:"seasons"`
 }
@@ -871,4 +882,28 @@ type LibraryScanStatus struct {
 	StartedAt   *time.Time `json:"started_at,omitempty"`
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	LastError   string     `json:"last_error,omitempty"`
+}
+
+// UserUIPrefs stores persisted Cinema UI preferences shared across /tv, Web UI & PWA.
+type UserUIPrefs struct {
+	UserID           string    `json:"user_id,omitempty"`
+	AutoplayTrailers bool      `json:"autoplay_trailers"`
+	TrailerDelaySec  int       `json:"trailer_delay_sec"`
+	GridColumns      int       `json:"grid_columns"`
+	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// TrailerInfo is returned by GET /api/media/trailer (cached 30 days in core.discover_cache).
+type TrailerInfo struct {
+	MediaType   string `json:"media_type"`
+	TMDBID      int    `json:"tmdb_id"`
+	TrailerKey  string `json:"trailer_key"`
+	TrailerName string `json:"trailer_name,omitempty"`
+	EmbedURL    string `json:"embed_url,omitempty"`
+}
+
+// GenreLibraryRow groups local movies/TV shows under a top user library genre on Home.
+type GenreLibraryRow struct {
+	Genre string              `json:"genre"`
+	Items []CinemaLibraryItem `json:"items"`
 }

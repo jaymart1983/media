@@ -17,6 +17,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity() {
@@ -42,6 +43,7 @@ class MainActivity : AppCompatActivity() {
         setupErrorText = findViewById(R.id.setupErrorText)
 
         configureWebView()
+        registerBackNavigation()
 
         connectButton.setOnClickListener {
             val normalized = normalizeServerUrl(serverUrlInput.text.toString())
@@ -117,16 +119,28 @@ class MainActivity : AppCompatActivity() {
         return if (withScheme.length > 10 && withScheme.contains(".")) withScheme else null
     }
 
+    private fun registerBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (webView.visibility != View.VISIBLE) {
+                    finish()
+                    return
+                }
+                webView.evaluateJavascript(
+                    "(function(){ return typeof window.MediaTVHandleBack === 'function' ? window.MediaTVHandleBack() : 'exit'; })();"
+                ) { rawResult ->
+                    val cleaned = rawResult?.trim()?.trim('"')?.lowercase().orEmpty()
+                    if (cleaned == "exit") {
+                        finish()
+                    }
+                }
+            }
+        })
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             showSetupScreen(prefs.getString(KEY_SERVER_URL, "") ?: "")
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK && webView.visibility == View.VISIBLE) {
-            webView.evaluateJavascript(
-                "window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Backspace', bubbles: true }));",
-                null
-            )
             return true
         }
         return super.onKeyDown(keyCode, event)

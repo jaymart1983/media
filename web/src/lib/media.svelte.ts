@@ -77,6 +77,62 @@ export interface ArrOptions {
   root_folders: { id: number; path: string; free_space: number }[];
 }
 
+export interface CastMember {
+  name: string;
+  character?: string;
+  profile_url?: string;
+}
+
+export interface UserUIPrefs {
+  user_id?: string;
+  autoplay_trailers: boolean;
+  trailer_delay_sec: number;
+  grid_columns: number;
+}
+
+export interface TrailerInfo {
+  media_type: 'movie' | 'tv';
+  tmdb_id: number;
+  trailer_key: string;
+  trailer_name?: string;
+  embed_url?: string;
+}
+
+export interface GenreLibraryRow {
+  genre: string;
+  items: CinemaLibraryItem[];
+}
+
+export interface PreviewCandidate {
+  key: string;
+  media_type: 'movie' | 'tv';
+  tmdb_id: number;
+  title: string;
+  year?: number;
+  overview?: string;
+  poster_url?: string;
+  backdrop_url?: string;
+  vote_average?: number;
+  genres?: string[];
+  trailer_key?: string;
+  director?: string;
+  cast?: CastMember[];
+  similar?: DiscoverItem[];
+  local_status?: string;
+  library_item_id?: string;
+  height?: number;
+  hdr?: boolean;
+  video_codec?: string;
+  audio_codec?: string;
+  audio_channels?: number;
+  duration_sec?: number;
+  season_count?: number;
+  episode_count?: number;
+  release_date?: string;
+  show_group?: TVShowGroup;
+  library_item?: CinemaLibraryItem;
+}
+
 export interface TitleDetails {
   tmdb_id: number;
   media_type: 'movie' | 'tv';
@@ -93,7 +149,9 @@ export interface TitleDetails {
   episode_count?: number;
   status?: string;
   genres?: Genre[];
-  cast?: { name: string; character?: string; profile_url?: string }[];
+  director?: string;
+  cast?: CastMember[];
+  similar?: DiscoverItem[];
   watch_providers?: { id: number; name: string; logo_url?: string; category: string }[];
   local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
   local_detail?: string;
@@ -119,6 +177,10 @@ export interface CinemaLibraryItem {
   backdrop_url?: string;
   vote_average: number;
   genres?: string[];
+  trailer_key?: string;
+  director?: string;
+  cast?: CastMember[];
+  similar?: DiscoverItem[];
   season_number?: number;
   episode_number?: number;
   episode_title?: string;
@@ -149,6 +211,11 @@ export interface TVShowGroup {
   poster_url?: string;
   backdrop_url?: string;
   vote_average: number;
+  genres?: string[];
+  trailer_key?: string;
+  director?: string;
+  cast?: CastMember[];
+  similar?: DiscoverItem[];
   episode_count: number;
   latest_added: string;
   seasons: TVSeasonGroup[];
@@ -457,9 +524,32 @@ class MediaStore {
   activities = $state<DownloadActivity[]>([]);
   readyToast = $state<ReadyToast | null>(null);
   libraryScan = $state<LibraryScanStatus | null>(null);
+  uiPrefs = $state<UserUIPrefs>({
+    autoplay_trailers: true,
+    trailer_delay_sec: 5,
+    grid_columns: 6
+  });
 
   private hub: StreamHub | null = null;
   private listeners = new Set<(type: string, data: unknown) => void>();
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem('media.ui.prefs');
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<UserUIPrefs>;
+          this.uiPrefs = {
+            autoplay_trailers: parsed.autoplay_trailers ?? true,
+            trailer_delay_sec: Math.min(30, Math.max(1, Number(parsed.trailer_delay_sec) || 5)),
+            grid_columns: Math.min(8, Math.max(4, Number(parsed.grid_columns) || 6))
+          };
+        }
+      } catch {
+        // ignore localStorage errors
+      }
+    }
+  }
 
   get authenticated(): boolean {
     return Boolean(this.me?.authenticated && this.me?.user);
@@ -486,9 +576,70 @@ class MediaStore {
       void this.refreshBadges();
       void this.refreshActivities();
       void this.refreshScanStatus();
+      void this.refreshUIPrefs();
     } else {
       this.stopStream();
     }
+  }
+
+  async refreshUIPrefs(tvToken = ''): Promise<UserUIPrefs> {
+    try {
+      let data: UserUIPrefs;
+      if (tvToken) {
+        const res = await fetch('/api/ui-prefs', {
+          headers: { Authorization: `Bearer ${tvToken}` }
+        });
+        if (!res.ok) return this.uiPrefs;
+        data = (await res.json()) as UserUIPrefs;
+      } else {
+        data = await apiFetch<UserUIPrefs>('/api/ui-prefs');
+      }
+      this.uiPrefs = {
+        autoplay_trailers: data.autoplay_trailers ?? true,
+        trailer_delay_sec: Math.min(30, Math.max(1, Number(data.trailer_delay_sec) || 5)),
+        grid_columns: Math.min(8, Math.max(4, Number(data.grid_columns) || 6))
+      };
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem('media.ui.prefs', JSON.stringify(this.uiPrefs));
+      }
+    } catch {
+      // keep local defaults
+    }
+    return this.uiPrefs;
+  }
+
+  async saveUIPrefs(patch: Partial<UserUIPrefs>, tvToken = ''): Promise<UserUIPrefs> {
+    const next: UserUIPrefs = {
+      autoplay_trailers: patch.autoplay_trailers ?? this.uiPrefs.autoplay_trailers,
+      trailer_delay_sec: Math.min(30, Math.max(1, Number(patch.trailer_delay_sec ?? this.uiPrefs.trailer_delay_sec) || 5)),
+      grid_columns: Math.min(8, Math.max(4, Number(patch.grid_columns ?? this.uiPrefs.grid_columns) || 6))
+    };
+    this.uiPrefs = next;
+    if (typeof window !== 'undefined') {
+      window.localStorage.setItem('media.ui.prefs', JSON.stringify(next));
+    }
+    try {
+      if (tvToken) {
+        await fetch('/api/ui-prefs', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tvToken}` },
+          body: JSON.stringify(next)
+        });
+      } else {
+        await apiFetch<UserUIPrefs>('/api/ui-prefs', {
+          method: 'PUT',
+          body: JSON.stringify(next)
+        });
+      }
+    } catch {
+      // local state already updated
+    }
+    return next;
+  }
+
+  setGridColumns(cols: number, tvToken = ''): void {
+    const clamped = Math.min(8, Math.max(4, Math.round(cols)));
+    void this.saveUIPrefs({ grid_columns: clamped }, tvToken);
   }
 
   async refreshScanStatus(): Promise<LibraryScanStatus | null> {
@@ -608,6 +759,7 @@ interface CacheBox<T> {
 class DiscoverClientCache {
   private results = new Map<string, CacheBox<DiscoverResult>>();
   private details = new Map<string, CacheBox<TitleDetails>>();
+  private trailers = new Map<string, CacheBox<TrailerInfo>>();
   private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
 
   getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
@@ -648,9 +800,19 @@ class DiscoverClientCache {
     this.details.set(key, { data, fetchedAt: Date.now() });
   }
 
+  getTrailer(key: string): TrailerInfo | null {
+    const hit = this.trailers.get(key);
+    return hit ? hit.data : null;
+  }
+
+  setTrailer(key: string, data: TrailerInfo): void {
+    this.trailers.set(key, { data, fetchedAt: Date.now() });
+  }
+
   clear(): void {
     this.results.clear();
     this.details.clear();
+    this.trailers.clear();
     this.metaBox = null;
   }
 }

@@ -239,4 +239,19 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err != nil || gotDC.CacheKey != dc.CacheKey {
 		t.Fatalf("GetDiscoverCache: %+v err=%v", gotDC, err)
 	}
+
+	// 9. Phase 5 Trailers & User UI Preferences (0013_trailers_and_ui_prefs)
+	prefs := &UserUIPrefs{
+		UserID:           "pg-test",
+		AutoplayTrailers: true,
+		TrailerDelaySec:  5,
+		GridColumns:      7,
+	}
+	if err := store.UpsertUserUIPrefs(ctx, prefs); err != nil {
+		t.Fatalf("UpsertUserUIPrefs: %v", err)
+	}
+	gotPrefs, err := store.GetUserUIPrefs(ctx, "pg-test")
+	if err != nil || gotPrefs.GridColumns != 7 || !gotPrefs.AutoplayTrailers || gotPrefs.TrailerDelaySec != 5 {
+		t.Fatalf("GetUserUIPrefs: %+v err=%v", gotPrefs, err)
+	}
 }

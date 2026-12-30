@@ -144,4 +144,8 @@ type Store interface {
 	GetDiscoverCache(ctx context.Context, key string) (*DiscoverCacheEntry, error)
 	UpsertDiscoverCache(ctx context.Context, entry *DiscoverCacheEntry) error
 	PruneExpiredDiscoverCache(ctx context.Context) (int, error)
+
+	// Phase 5 (PR #7): Persisted Cinema UI Preferences
+	GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error)
+	UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error
 }
