@@ -1,0 +1,549 @@
+package domain
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	tmdbDefaultBaseURL = "https://api.themoviedb.org/3"
+	tmdbImageBaseW500  = "https://image.tmdb.org/t/p/w500"
+	tmdbImageBaseW1280 = "https://image.tmdb.org/t/p/w1280"
+	tmdbImageBaseW185  = "https://image.tmdb.org/t/p/w185"
+)
+
+// Major US streaming providers with canonical TMDB Watch Provider IDs.
+var defaultUSStreamingProviders = []StreamingProvider{
+	{ID: 8, Slug: "netflix", Name: "Netflix", Color: "#e50914"},
+	{ID: 9, Slug: "prime", Name: "Prime Video", Color: "#00a8e1"},
+	{ID: 337, Slug: "disney-plus", Name: "Disney+", Color: "#113ccf"},
+	{ID: 15, Slug: "hulu", Name: "Hulu", Color: "#1ce783"},
+	{ID: 1899, Slug: "max", Name: "Max", Color: "#002be7"},
+	{ID: 350, Slug: "apple-tv-plus", Name: "Apple TV+", Color: "#7c3aed"},
+	{ID: 386, Slug: "peacock", Name: "Peacock", Color: "#eab308"},
+	{ID: 531, Slug: "paramount-plus", Name: "Paramount+", Color: "#0064ff"},
+}
+
+type cacheEntry struct {
+	expiresAt time.Time
+	payload   []byte
+}
+
+// TMDBProvider implements CatalogProvider using TMDB v3 REST API.
+type TMDBProvider struct {
+	resolver   *SettingsResolver
+	httpClient *http.Client
+	baseURL    string
+
+	mu    sync.RWMutex
+	cache map[string]cacheEntry
+}
+
+// NewTMDBProvider creates a TMDB catalog provider.
+func NewTMDBProvider(resolver *SettingsResolver, httpClient *http.Client) *TMDBProvider {
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 12 * time.Second}
+	}
+	return &TMDBProvider{
+		resolver:   resolver,
+		httpClient: httpClient,
+		baseURL:    tmdbDefaultBaseURL,
+		cache:      make(map[string]cacheEntry),
+	}
+}
+
+// SetBaseURL overrides the TMDB base URL (used in unit tests).
+func (p *TMDBProvider) SetBaseURL(u string) {
+	p.baseURL = strings.TrimRight(u, "/")
+}
+
+func (p *TMDBProvider) Name() string { return "tmdb" }
+
+func (p *TMDBProvider) Configured(ctx context.Context) bool {
+	return p.resolver.Resolve(ctx).TMDBAPIKey != ""
+}
+
+func (p *TMDBProvider) Providers(_ context.Context) []StreamingProvider {
+	out := make([]StreamingProvider, len(defaultUSStreamingProviders))
+	copy(out, defaultUSStreamingProviders)
+	return out
+}
+
+func (p *TMDBProvider) doGet(ctx context.Context, path string, params url.Values, ttl time.Duration) ([]byte, error) {
+	cfg := p.resolver.Resolve(ctx)
+	if cfg.TMDBAPIKey == "" {
+		return nil, fmt.Errorf("TMDB API key not configured")
+	}
+	if params == nil {
+		params = url.Values{}
+	}
+	cacheKey := path + "?" + params.Encode()
+	if ttl > 0 {
+		p.mu.RLock()
+		if ent, ok := p.cache[cacheKey]; ok && time.Now().Before(ent.expiresAt) {
+			p.mu.RUnlock()
+			return ent.payload, nil
+		}
+		p.mu.RUnlock()
+	}
+
+	reqParams := url.Values{}
+	for k, vals := range params {
+		for _, v := range vals {
+			reqParams.Add(k, v)
+		}
+	}
+	reqParams.Set("api_key", cfg.TMDBAPIKey)
+	endpoint := p.baseURL + path + "?" + reqParams.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("tmdb HTTP %d on %s", resp.StatusCode, path)
+	}
+	var raw json.RawMessage
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	if ttl > 0 {
+		p.mu.Lock()
+		p.cache[cacheKey] = cacheEntry{expiresAt: time.Now().Add(ttl), payload: raw}
+		p.mu.Unlock()
+	}
+	return raw, nil
+}
+
+type tmdbListResponse struct {
+	Page         int            `json:"page"`
+	TotalPages   int            `json:"total_pages"`
+	TotalResults int            `json:"total_results"`
+	Results      []tmdbRawEntry `json:"results"`
+}
+
+type tmdbRawEntry struct {
+	ID           int     `json:"id"`
+	MediaType    string  `json:"media_type"`
+	Title        string  `json:"title"`
+	Name         string  `json:"name"`
+	ReleaseDate  string  `json:"release_date"`
+	FirstAirDate string  `json:"first_air_date"`
+	Overview     string  `json:"overview"`
+	PosterPath   string  `json:"poster_path"`
+	BackdropPath string  `json:"backdrop_path"`
+	VoteAverage  float64 `json:"vote_average"`
+	Popularity   float64 `json:"popularity"`
+	GenreIDs     []int   `json:"genre_ids"`
+}
+
+func (e tmdbRawEntry) toDiscoverItem(fallbackType string) DiscoverItem {
+	mt := e.MediaType
+	if mt == "" {
+		mt = fallbackType
+	}
+	title := e.Title
+	if title == "" {
+		title = e.Name
+	}
+	date := e.ReleaseDate
+	if date == "" {
+		date = e.FirstAirDate
+	}
+	year := 0
+	if len(date) >= 4 {
+		year, _ = strconv.Atoi(date[:4])
+	}
+	poster := ""
+	if e.PosterPath != "" {
+		poster = tmdbImageBaseW500 + e.PosterPath
+	}
+	backdrop := ""
+	if e.BackdropPath != "" {
+		backdrop = tmdbImageBaseW1280 + e.BackdropPath
+	}
+	return DiscoverItem{
+		TMDBID:      e.ID,
+		MediaType:   mt,
+		Title:       title,
+		Year:        year,
+		ReleaseDate: date,
+		Overview:    e.Overview,
+		PosterURL:   poster,
+		BackdropURL: backdrop,
+		VoteAverage: e.VoteAverage,
+		Popularity:  e.Popularity,
+		GenreIDs:    e.GenreIDs,
+		LocalStatus: LocalStatusNotInLibrary,
+	}
+}
+
+func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
+	cfg := p.resolver.Resolve(ctx)
+	region := strings.ToUpper(strings.TrimSpace(req.Region))
+	if region == "" {
+		region = cfg.TMDBRegion
+	}
+	if region == "" {
+		region = "US"
+	}
+	page := req.Page
+	if page < 1 {
+		page = 1
+	}
+	section := strings.ToLower(strings.TrimSpace(req.Section))
+	if section == "" {
+		section = "trending"
+	}
+
+	if cfg.TMDBAPIKey == "" {
+		return &DiscoverResult{
+			Section:    section,
+			Region:     region,
+			Page:       page,
+			Configured: false,
+			Notice:     "Add your TMDB API key in Settings -> Integrations (or TMDB_API_KEY env var) to browse streaming platforms.",
+			Items:      []DiscoverItem{},
+		}, nil
+	}
+
+	if strings.TrimSpace(req.Query) != "" {
+		return p.Search(ctx, req.Query, req.MediaType, page)
+	}
+
+	allProviderIDs := make([]string, 0, len(defaultUSStreamingProviders))
+	for _, sp := range defaultUSStreamingProviders {
+		allProviderIDs = append(allProviderIDs, strconv.Itoa(sp.ID))
+	}
+	providerFilter := strings.Join(allProviderIDs, "|")
+	if req.ProviderID > 0 {
+		providerFilter = strconv.Itoa(req.ProviderID)
+	}
+
+	params := url.Values{}
+	params.Set("page", strconv.Itoa(page))
+	params.Set("language", "en-US")
+
+	// When a specific provider or genre is chosen on trending/new, use /discover endpoint.
+	if section == "trending" && req.ProviderID == 0 && req.GenreID == 0 {
+		endpoint := "/trending/all/week"
+		fallbackType := "movie"
+		if req.MediaType == "movie" {
+			endpoint = "/trending/movie/week"
+			fallbackType = "movie"
+		} else if req.MediaType == "tv" {
+			endpoint = "/trending/tv/week"
+			fallbackType = "tv"
+		}
+		raw, err := p.doGet(ctx, endpoint, params, 10*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		var parsed tmdbListResponse
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+		items := make([]DiscoverItem, 0, len(parsed.Results))
+		for _, r := range parsed.Results {
+			if r.MediaType == "person" {
+				continue
+			}
+			items = append(items, r.toDiscoverItem(fallbackType))
+		}
+		return &DiscoverResult{
+			Section:      section,
+			Region:       region,
+			Page:         parsed.Page,
+			TotalPages:   parsed.TotalPages,
+			TotalResults: parsed.TotalResults,
+			Configured:   true,
+			Items:        items,
+		}, nil
+	}
+
+	mediaType := "movie"
+	if section == "tv" || req.MediaType == "tv" {
+		mediaType = "tv"
+	}
+	params.Set("watch_region", region)
+	params.Set("with_watch_providers", providerFilter)
+	params.Set("with_watch_monetization_types", "flatrate")
+	if req.GenreID > 0 {
+		params.Set("with_genres", strconv.Itoa(req.GenreID))
+	}
+	if section == "new" {
+		cutoff := time.Now().UTC().AddDate(0, -4, 0).Format("2006-01-02")
+		if mediaType == "movie" {
+			params.Set("sort_by", "primary_release_date.desc")
+			params.Set("primary_release_date.gte", cutoff)
+			params.Set("vote_count.gte", "20")
+		} else {
+			params.Set("sort_by", "first_air_date.desc")
+			params.Set("first_air_date.gte", cutoff)
+			params.Set("vote_count.gte", "15")
+		}
+	} else {
+		params.Set("sort_by", "popularity.desc")
+	}
+
+	endpoint := "/discover/" + mediaType
+	raw, err := p.doGet(ctx, endpoint, params, 10*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	var parsed tmdbListResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	items := make([]DiscoverItem, 0, len(parsed.Results))
+	for _, r := range parsed.Results {
+		items = append(items, r.toDiscoverItem(mediaType))
+	}
+	return &DiscoverResult{
+		Section:      section,
+		Region:       region,
+		Page:         parsed.Page,
+		TotalPages:   parsed.TotalPages,
+		TotalResults: parsed.TotalResults,
+		Configured:   true,
+		Items:        items,
+	}, nil
+}
+
+func (p *TMDBProvider) Search(ctx context.Context, query string, mediaType string, page int) (*DiscoverResult, error) {
+	cfg := p.resolver.Resolve(ctx)
+	if cfg.TMDBAPIKey == "" {
+		return &DiscoverResult{Section: "search", Region: cfg.TMDBRegion, Page: 1, Configured: false, Items: []DiscoverItem{}}, nil
+	}
+	if page < 1 {
+		page = 1
+	}
+	params := url.Values{}
+	params.Set("query", strings.TrimSpace(query))
+	params.Set("page", strconv.Itoa(page))
+	params.Set("include_adult", "false")
+	params.Set("language", "en-US")
+
+	endpoint := "/search/multi"
+	fallbackType := "movie"
+	if mediaType == "movie" {
+		endpoint = "/search/movie"
+		fallbackType = "movie"
+	} else if mediaType == "tv" {
+		endpoint = "/search/tv"
+		fallbackType = "tv"
+	}
+	raw, err := p.doGet(ctx, endpoint, params, 3*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	var parsed tmdbListResponse
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	items := make([]DiscoverItem, 0, len(parsed.Results))
+	for _, r := range parsed.Results {
+		if r.MediaType == "person" {
+			continue
+		}
+		items = append(items, r.toDiscoverItem(fallbackType))
+	}
+	return &DiscoverResult{
+		Section:      "search",
+		Region:       cfg.TMDBRegion,
+		Page:         parsed.Page,
+		TotalPages:   parsed.TotalPages,
+		TotalResults: parsed.TotalResults,
+		Configured:   true,
+		Items:        items,
+	}, nil
+}
+
+func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int) (*TitleDetails, error) {
+	cfg := p.resolver.Resolve(ctx)
+	region := cfg.TMDBRegion
+	if region == "" {
+		region = "US"
+	}
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	params := url.Values{}
+	params.Set("append_to_response", "credits,watch/providers,external_ids")
+	params.Set("language", "en-US")
+	raw, err := p.doGet(ctx, fmt.Sprintf("/%s/%d", mediaType, tmdbID), params, 15*time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
+	var parsed struct {
+		ID               int     `json:"id"`
+		Title            string  `json:"title"`
+		Name             string  `json:"name"`
+		Tagline          string  `json:"tagline"`
+		Overview         string  `json:"overview"`
+		ReleaseDate      string  `json:"release_date"`
+		FirstAirDate     string  `json:"first_air_date"`
+		PosterPath       string  `json:"poster_path"`
+		BackdropPath     string  `json:"backdrop_path"`
+		VoteAverage      float64 `json:"vote_average"`
+		Runtime          int     `json:"runtime"`
+		EpisodeRunTime   []int   `json:"episode_run_time"`
+		NumberOfSeasons  int     `json:"number_of_seasons"`
+		NumberOfEpisodes int     `json:"number_of_episodes"`
+		Status           string  `json:"status"`
+		Genres           []Genre `json:"genres"`
+		ExternalIDs      struct {
+			IMDBID string `json:"imdb_id"`
+			TVDBID int    `json:"tvdb_id"`
+		} `json:"external_ids"`
+		Credits struct {
+			Cast []struct {
+				Name        string `json:"name"`
+				Character   string `json:"character"`
+				ProfilePath string `json:"profile_path"`
+			} `json:"cast"`
+		} `json:"credits"`
+		WatchProviders struct {
+			Results map[string]struct {
+				Flatrate []struct {
+					ProviderID   int    `json:"provider_id"`
+					ProviderName string `json:"provider_name"`
+					LogoPath     string `json:"logo_path"`
+				} `json:"flatrate"`
+				Free []struct {
+					ProviderID   int    `json:"provider_id"`
+					ProviderName string `json:"provider_name"`
+					LogoPath     string `json:"logo_path"`
+				} `json:"free"`
+				Rent []struct {
+					ProviderID   int    `json:"provider_id"`
+					ProviderName string `json:"provider_name"`
+					LogoPath     string `json:"logo_path"`
+				} `json:"rent"`
+			} `json:"results"`
+		} `json:"watch/providers"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+
+	title := parsed.Title
+	if title == "" {
+		title = parsed.Name
+	}
+	date := parsed.ReleaseDate
+	if date == "" {
+		date = parsed.FirstAirDate
+	}
+	year := 0
+	if len(date) >= 4 {
+		year, _ = strconv.Atoi(date[:4])
+	}
+	runtime := parsed.Runtime
+	if runtime == 0 && len(parsed.EpisodeRunTime) > 0 {
+		runtime = parsed.EpisodeRunTime[0]
+	}
+
+	cast := make([]CastMember, 0, 8)
+	for i, c := range parsed.Credits.Cast {
+		if i >= 8 {
+			break
+		}
+		prof := ""
+		if c.ProfilePath != "" {
+			prof = tmdbImageBaseW185 + c.ProfilePath
+		}
+		cast = append(cast, CastMember{Name: c.Name, Character: c.Character, ProfileURL: prof})
+	}
+
+	providers := make([]WatchProviderBadge, 0)
+	if reg, ok := parsed.WatchProviders.Results[region]; ok {
+		for _, wp := range reg.Flatrate {
+			logo := ""
+			if wp.LogoPath != "" {
+				logo = tmdbImageBaseW185 + wp.LogoPath
+			}
+			providers = append(providers, WatchProviderBadge{ID: wp.ProviderID, Name: wp.ProviderName, LogoURL: logo, Category: "flatrate"})
+		}
+		for _, wp := range reg.Free {
+			logo := ""
+			if wp.LogoPath != "" {
+				logo = tmdbImageBaseW185 + wp.LogoPath
+			}
+			providers = append(providers, WatchProviderBadge{ID: wp.ProviderID, Name: wp.ProviderName, LogoURL: logo, Category: "free"})
+		}
+		for _, wp := range reg.Rent {
+			logo := ""
+			if wp.LogoPath != "" {
+				logo = tmdbImageBaseW185 + wp.LogoPath
+			}
+			providers = append(providers, WatchProviderBadge{ID: wp.ProviderID, Name: wp.ProviderName, LogoURL: logo, Category: "rent"})
+		}
+	}
+
+	poster := ""
+	if parsed.PosterPath != "" {
+		poster = tmdbImageBaseW500 + parsed.PosterPath
+	}
+	backdrop := ""
+	if parsed.BackdropPath != "" {
+		backdrop = tmdbImageBaseW1280 + parsed.BackdropPath
+	}
+	return &TitleDetails{
+		TMDBID:         parsed.ID,
+		MediaType:      mediaType,
+		Title:          title,
+		Tagline:        parsed.Tagline,
+		Year:           year,
+		ReleaseDate:    date,
+		Overview:       parsed.Overview,
+		PosterURL:      poster,
+		BackdropURL:    backdrop,
+		VoteAverage:    parsed.VoteAverage,
+		RuntimeMinutes: runtime,
+		SeasonCount:    parsed.NumberOfSeasons,
+		EpisodeCount:   parsed.NumberOfEpisodes,
+		Status:         parsed.Status,
+		IMDBID:         parsed.ExternalIDs.IMDBID,
+		TVDBID:         parsed.ExternalIDs.TVDBID,
+		Genres:         parsed.Genres,
+		Cast:           cast,
+		WatchProviders: providers,
+		LocalStatus:    LocalStatusNotInLibrary,
+	}, nil
+}
+
+func (p *TMDBProvider) Genres(ctx context.Context, mediaType string) ([]Genre, error) {
+	if !p.Configured(ctx) {
+		return []Genre{}, nil
+	}
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	raw, err := p.doGet(ctx, "/genre/"+mediaType+"/list", url.Values{"language": {"en-US"}}, 24*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Genres []Genre `json:"genres"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	return parsed.Genres, nil
+}

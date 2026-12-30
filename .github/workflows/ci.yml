@@ -1,0 +1,170 @@
+name: CI & Publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Public-safe secret & privacy hygiene check
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess, sys
+
+          SKIP_PREFIXES = (".git/", "vendor/", "web/node_modules/", "web/.svelte-kit/", "web/build/")
+          SKIP_FILES = {"go.sum", "web/package-lock.json", "package-lock.json"}
+          RULES = [
+              ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("google_oauth_secret", re.compile(r"\bGOCSPX-[A-Za-z0-9_-]{20,}\b")),
+              ("gcp_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+              ("github_pat", re.compile(r"\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{40,})\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("app_pat", re.compile(r"\bmedia_pat_[A-Za-z0-9_-]{16,}\b")),
+          ]
+
+          files = subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")
+          findings = []
+          for rel in files:
+              if not rel or rel in SKIP_FILES or rel.startswith(SKIP_PREFIXES):
+                  continue
+              base = os.path.basename(rel)
+              if (base == ".env" or base.endswith(".env")) and not base.endswith((".env.example", ".env.sample")):
+                  findings.append(("committed_env_file", rel, 0))
+                  continue
+              try:
+                  with open(rel, "rb") as f:
+                      raw = f.read()
+              except OSError:
+                  continue
+              if b"\x00" in raw:
+                  continue
+              text = raw.decode("utf-8", errors="replace")
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for rule_id, rx in RULES:
+                      if rx.search(line):
+                          findings.append((rule_id, rel, lineno))
+
+          if findings:
+              for rule_id, rel, lineno in findings:
+                  print(f"FAIL [{rule_id}] {rel}:{lineno}")
+              sys.exit(1)
+          print("Public-safe privacy & secret hygiene check passed (0 findings).")
+          PY
+      - name: Optional private blocked-terms scan
+        if: env.HAS_OPS_TOKEN == 'true'
+        env:
+          HAS_OPS_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN != '' }}
+          HOMELAB_OPS_READ_TOKEN: ${{ secrets.HOMELAB_OPS_READ_TOKEN }}
+        run: |
+          TMP_OPS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OPS"' EXIT
+          git clone --depth 1 --quiet \
+            "https://x-access-token:${HOMELAB_OPS_READ_TOKEN}@github.com/jaymart1983/homelab-ops.git" \
+            "$TMP_OPS"
+          python3 "$TMP_OPS/bin/privacy-scan" --working-tree .
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm --prefix web ci || npm --prefix web install
+      - run: npm --prefix web run lint
+      - run: npm --prefix web run check
+      - run: npm --prefix web run build
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-bookworm
+        env:
+          POSTGRES_USER: media_owner
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: media_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U media_owner -d media_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Install dbmate
+        run: |
+          curl -fsSL --max-time 60 -o /tmp/dbmate https://github.com/amacneil/dbmate/releases/latest/download/dbmate-linux-amd64
+          chmod +x /tmp/dbmate
+      - name: Apply PostgreSQL 16 migrations & verify 5-role isolation
+        env:
+          DATABASE_URL: postgres://media_owner:testpassword@127.0.0.1:5432/media_test?sslmode=disable
+        run: |
+          /tmp/dbmate --no-dump-schema --migrations-dir db/migrations up
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "
+            DO \$\$
+            BEGIN
+              IF has_schema_privilege('media_readonly', 'auth', 'USAGE') THEN
+                RAISE EXCEPTION 'media_readonly must NOT have USAGE on schema auth';
+              END IF;
+              IF has_schema_privilege('media_explorer', 'auth', 'USAGE') THEN
+                RAISE EXCEPTION 'media_explorer must NOT have USAGE on schema auth';
+              END IF;
+              IF has_schema_privilege('media_worker', 'auth', 'USAGE') THEN
+                RAISE EXCEPTION 'media_worker must NOT have USAGE on schema auth';
+              END IF;
+              IF has_table_privilege('media_readonly', 'core.integration_settings', 'SELECT') THEN
+                RAISE EXCEPTION 'media_readonly must NOT have SELECT on core.integration_settings';
+              END IF;
+              IF has_table_privilege('media_explorer', 'core.integration_settings', 'SELECT') THEN
+                RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.integration_settings';
+              END IF;
+            END
+            \$\$;
+          "
+      - run: go vet -mod=vendor ./cmd/... ./internal/...
+      - name: Run Go race tests (including live PostgreSQL 16 store tests)
+        env:
+          TEST_DATABASE_URL: postgres://media_owner:testpassword@127.0.0.1:5432/media_test?sslmode=disable
+        run: go test -mod=vendor -race -v ./cmd/... ./internal/...
+
+  image:
+    runs-on: ubuntu-latest
+    needs: [privacy, test, web]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Compute short SHA tag
+        id: meta
+        run: echo "short_sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push container image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          build-args: |
+            APP_COMMIT=${{ github.sha }}
+          tags: |
+            ghcr.io/${{ github.repository }}:main
+            ghcr.io/${{ github.repository }}:sha-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

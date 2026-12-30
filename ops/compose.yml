@@ -1,0 +1,106 @@
+name: media
+
+services:
+  db:
+    image: postgres:16-alpine
+    profiles: ["standalone"]
+    restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/postgres.png"
+    environment:
+      POSTGRES_DB: media
+      POSTGRES_USER: media_owner
+      POSTGRES_PASSWORD: ${MEDIA_DB_PASSWORD:-}
+    volumes:
+      - ${MEDIA_PGDATA_PATH:-./data/pgdata}:/var/lib/postgresql/data
+    networks:
+      - homelab-db
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U media_owner -d media"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    image: ghcr.io/jaymart1983/media:main
+    restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "${MEDIA_APP_URL}/icon-192.png"
+      net.unraid.docker.webui: "${MEDIA_APP_URL}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      homelab-db: {}
+      homelab-ingress:
+        aliases:
+          - media-app
+    environment:
+      APP_SLUG: media
+      APP_NAME: "Media"
+      APP_PUBLIC_ORIGIN: ${MEDIA_APP_URL:?}
+      APP_SESSION_KEY: ${MEDIA_SESSION_SECRET:?}
+      MEDIA_TOKEN_ENCRYPTION_KEY: ${MEDIA_TOKEN_ENCRYPTION_KEY:-}
+      GOOGLE_CLIENT_ID: ${HOMELAB_GOOGLE_CLIENT_ID:?}
+      GOOGLE_CLIENT_SECRET: ${HOMELAB_GOOGLE_CLIENT_SECRET:?}
+      AUTH_ALLOWED_EMAILS: ${MEDIA_AUTH_ALLOWED_EMAILS:?}
+      AUTH_ADMIN_EMAILS: ${MEDIA_AUTH_ADMIN_EMAILS:?}
+      AUTH_PASSKEY_ENABLED: ${MEDIA_AUTH_PASSKEY_ENABLED:-true}
+      AUTH_EMAIL_OTP_ENABLED: ${MEDIA_AUTH_EMAIL_OTP_ENABLED:-true}
+      AUTH_SMS_OTP_ENABLED: ${MEDIA_AUTH_SMS_OTP_ENABLED:-false}
+      AUTH_TOTP_ENABLED: ${MEDIA_AUTH_TOTP_ENABLED:-true}
+      AUTH_PASSWORD_ENABLED: ${MEDIA_AUTH_PASSWORD_ENABLED:-false}
+      AUTH_ALLOW_PUBLIC_SIGNUP: ${MEDIA_AUTH_ALLOW_PUBLIC_SIGNUP:-false}
+      AUTH_DEFAULT_ROLE: ${MEDIA_AUTH_DEFAULT_ROLE:-member}
+      AUTH_SESSION_DAYS: ${MEDIA_AUTH_SESSION_DAYS:-60}
+      AUTH_SSO_TRUSTED_ISSUERS: ${MEDIA_AUTH_SSO_TRUSTED_ISSUERS:-}
+      TURNSTILE_SITE_KEY: ${MEDIA_TURNSTILE_SITE_KEY:-}
+      TURNSTILE_SECRET_KEY: ${MEDIA_TURNSTILE_SECRET_KEY:-}
+      MCP_GATEWAY_ISSUER: ${MEDIA_MCP_GATEWAY_ISSUER:-}
+      DATABASE_URL: postgres://media_app:${MEDIA_DB_APP_PASSWORD:?}@${MEDIA_DB_HOST:-homelab-postgres}:5432/media?sslmode=disable
+      GEMINI_API_KEY: ${MEDIA_GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${MEDIA_GEMINI_MODEL:-gemini-2.5-flash}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_REGION: ${TMDB_REGION:-US}
+      PLEX_URL: ${PLEX_URL:-}
+      PLEX_TOKEN: ${PLEX_TOKEN:-}
+      SONARR_URL: ${SONARR_URL:-}
+      SONARR_API_KEY: ${SONARR_API_KEY:-}
+      RADARR_URL: ${RADARR_URL:-}
+      RADARR_API_KEY: ${RADARR_API_KEY:-}
+      NZBGET_URL: ${NZBGET_URL:-}
+      NZBGET_USERNAME: ${NZBGET_USERNAME:-}
+      NZBGET_PASSWORD: ${NZBGET_PASSWORD:-}
+      MEDIA_ROOT: /media
+      MEDIA_SUBFOLDERS: ${MEDIA_SUBFOLDERS:-}
+      TRANSCODE_TEMP_DIR: /temp
+      TRANSCODE_CONCURRENCY: ${TRANSCODE_CONCURRENCY:-1}
+      TRANSCODE_KEEP_BACKUP: ${TRANSCODE_KEEP_BACKUP:-false}
+      VAPID_PUBLIC_KEY: ${MEDIA_VAPID_PUBLIC_KEY:-}
+      VAPID_PRIVATE_KEY: ${MEDIA_VAPID_PRIVATE_KEY:-}
+      VAPID_SUBJECT: ${MEDIA_VAPID_SUBJECT:-}
+    volumes:
+      - ${MEDIA_HOST_PATH:-./data/media}:/media
+      - ${TRANSCODE_TEMP_HOST_PATH:-./data/temp}:/temp
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["standalone"]
+    restart: unless-stopped
+    labels:
+      net.unraid.docker.icon: "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/cloudflare.png"
+    depends_on:
+      - app
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${MEDIA_CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - homelab-ingress
+
+networks:
+  homelab-db:
+    external: true
+  homelab-ingress:
+    external: true

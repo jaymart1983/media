@@ -1,0 +1,342 @@
+import { apiFetch, createStreamHub, type MeResponse, type StreamHub } from '@mwap/ui';
+
+export interface StreamingProvider {
+  id: number;
+  slug: string;
+  name: string;
+  color: string;
+}
+
+export interface Genre {
+  id: number;
+  name: string;
+}
+
+export interface DiscoverItem {
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  year?: number;
+  release_date?: string;
+  overview?: string;
+  poster_url?: string;
+  backdrop_url?: string;
+  vote_average: number;
+  local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
+  local_detail?: string;
+}
+
+export interface DiscoverResult {
+  section: string;
+  region: string;
+  page: number;
+  total_pages: number;
+  total_results: number;
+  configured: boolean;
+  notice?: string;
+  items: DiscoverItem[];
+}
+
+export interface ArrOptions {
+  service: string;
+  configured: boolean;
+  quality_profiles: { id: number; name: string }[];
+  root_folders: { id: number; path: string; free_space: number }[];
+}
+
+export interface TitleDetails {
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  tagline?: string;
+  year?: number;
+  release_date?: string;
+  overview?: string;
+  poster_url?: string;
+  backdrop_url?: string;
+  vote_average: number;
+  runtime_minutes?: number;
+  season_count?: number;
+  episode_count?: number;
+  status?: string;
+  genres?: Genre[];
+  cast?: { name: string; character?: string; profile_url?: string }[];
+  watch_providers?: { id: number; name: string; logo_url?: string; category: string }[];
+  local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
+  local_detail?: string;
+  can_request: boolean;
+  request_service?: string;
+  arr_options?: ArrOptions;
+}
+
+export interface AudioStreamInfo {
+  stream_index: number;
+  audio_index: number;
+  codec: string;
+  profile?: string;
+  channels: number;
+  channel_layout?: string;
+  language?: string;
+  title?: string;
+  is_default: boolean;
+  is_he_aac: boolean;
+}
+
+export interface MediaFile {
+  id: string;
+  file_path: string;
+  rel_path: string;
+  library_folder: string;
+  file_name: string;
+  container: string;
+  size_bytes: number;
+  duration_sec: number;
+  video_codec: string;
+  video_profile?: string;
+  width: number;
+  height: number;
+  hdr: boolean;
+  audio_codec: string;
+  audio_profile?: string;
+  audio_channels: number;
+  audio_default_ok: boolean;
+  audio_streams: AudioStreamInfo[];
+  probe_json?: Record<string, unknown>;
+  compliance_flags: string[];
+  needs_transcode: boolean;
+  last_scanned_at: string;
+}
+
+export interface TranscodeProfile {
+  id: string;
+  name: string;
+  description: string;
+  is_default: boolean;
+  enabled: boolean;
+  target_video_codec: string;
+  prefer_qsv: boolean;
+  cpu_fallback: boolean;
+  video_crf: number;
+  qsv_global_quality: number;
+  skip_if_hevc: boolean;
+  normalize_audio: boolean;
+  target_audio_codec: string;
+  target_audio_bitrate: string;
+  target_audio_channels: number;
+  incompatible_audio_codecs: string[];
+  enforce_english_default_audio: boolean;
+  keep_backup: boolean;
+  output_container: string;
+}
+
+export interface TranscodeJob {
+  id: string;
+  file_id?: string;
+  file_path: string;
+  profile_id?: string;
+  status: string;
+  mode: 'execute' | 'dry_run';
+  planned_action: string;
+  ffmpeg_command: string;
+  encoder_used: string;
+  progress_pct: number;
+  fps: number;
+  eta_seconds: number;
+  original_bytes: number;
+  output_bytes: number;
+  bytes_saved: number;
+  error_message?: string;
+  created_at: string;
+}
+
+export interface TranscodeCapabilities {
+  ffmpeg_available: boolean;
+  ffprobe_available: boolean;
+  dri_available: boolean;
+  dri_device?: string;
+  qsv_available: boolean;
+  active_encoder: string;
+  ffmpeg_version?: string;
+}
+
+export interface TranscodeStats {
+  total_files: number;
+  needs_transcode_count: number;
+  non_hevc_count: number;
+  he_aac_51_count: number;
+  missing_default_count: number;
+  total_library_bytes: number;
+  queued_jobs: number;
+  running_jobs: number;
+  completed_jobs: number;
+  failed_jobs: number;
+  total_bytes_saved: number;
+  total_original_encoded: number;
+}
+
+export interface WorkerState {
+  paused: boolean;
+  concurrency: number;
+  active_count: number;
+  scanning: boolean;
+  scan_scanned: number;
+  scan_total: number;
+  scan_last_note?: string;
+}
+
+export interface AuditRun {
+  id: string;
+  trigger: string;
+  status: string;
+  ai_provider: string;
+  executive_summary: string;
+  recommendations: string[];
+  metrics: Record<string, unknown>;
+  findings_count: number;
+  critical_count: number;
+  warning_count: number;
+  started_at: string;
+  completed_at?: string;
+}
+
+export interface AuditFinding {
+  id: string;
+  run_id: string;
+  category: string;
+  severity: 'critical' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  target_ref?: string;
+  fix_action: string;
+  fix_payload?: Record<string, unknown>;
+  resolved: boolean;
+  resolved_at?: string;
+}
+
+export interface SettingView {
+  key: string;
+  label: string;
+  group: string;
+  is_secret: boolean;
+  configured: boolean;
+  source: string;
+  value: string;
+  env_var: string;
+  placeholder?: string;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes === 0) return '0 B';
+  const sign = bytes < 0 ? '-' : '';
+  const abs = Math.abs(bytes);
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let idx = 0;
+  let val = abs;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${sign}${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
+}
+
+export function formatDuration(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '—';
+  const s = Math.floor(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+export function localStatusMeta(status: string): { label: string; tone: 'ok' | 'info' | 'warn' | 'muted' } {
+  switch (status) {
+    case 'in_library':
+      return { label: 'In Library', tone: 'ok' };
+    case 'downloading':
+      return { label: 'Downloading', tone: 'info' };
+    case 'monitored':
+      return { label: 'Monitored', tone: 'warn' };
+    default:
+      return { label: 'Not in Library', tone: 'muted' };
+  }
+}
+
+class MediaStore {
+  loaded = $state(false);
+  me = $state<MeResponse | null>(null);
+  transcodeBadge = $state(0);
+  auditBadge = $state(0);
+
+  private hub: StreamHub | null = null;
+  private listeners = new Set<(type: string, data: unknown) => void>();
+
+  get authenticated(): boolean {
+    return Boolean(this.me?.authenticated && this.me?.user);
+  }
+
+  get isAdmin(): boolean {
+    return this.me?.user?.role === 'admin';
+  }
+
+  async refresh(): Promise<void> {
+    try {
+      this.me = await apiFetch<MeResponse>('/api/me');
+    } catch {
+      this.me = null;
+    } finally {
+      this.loaded = true;
+    }
+    if (this.authenticated) {
+      this.ensureStream();
+      void this.refreshBadges();
+    } else {
+      this.stopStream();
+    }
+  }
+
+  async refreshBadges(): Promise<void> {
+    try {
+      const ov = await apiFetch<{ stats: TranscodeStats }>('/api/transcode/overview');
+      this.transcodeBadge = (ov.stats?.running_jobs || 0) + (ov.stats?.queued_jobs || 0);
+    } catch {
+      // ignore
+    }
+    try {
+      const au = await apiFetch<{ run: AuditRun | null }>('/api/audit/latest');
+      this.auditBadge = au.run?.critical_count || 0;
+    } catch {
+      // ignore
+    }
+  }
+
+  subscribe(fn: (type: string, data: unknown) => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private ensureStream(): void {
+    if (this.hub || typeof window === 'undefined') return;
+    this.hub = createStreamHub('/api/events/stream', 'media-sse');
+    this.hub.subscribe((msg) => {
+      for (const fn of this.listeners) {
+        fn(msg.type, msg.data);
+      }
+      if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
+        void this.refreshBadges();
+      }
+    });
+  }
+
+  private stopStream(): void {
+    if (this.hub) {
+      this.hub.close();
+      this.hub = null;
+    }
+  }
+}
+
+export const mediaStore = new MediaStore();
