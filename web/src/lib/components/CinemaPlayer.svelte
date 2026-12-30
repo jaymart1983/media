@@ -1,0 +1,786 @@
+<script lang="ts">
+  import Hls from 'hls.js';
+  import { apiFetch } from '@mwap/ui';
+  import { formatDuration, type StreamInfo } from '$lib/media.svelte';
+
+  interface MediaTVBridge {
+    play?: (
+      streamUrl: string,
+      title: string,
+      resumeSec: number,
+      headersJson: string,
+      subtitlesJson: string,
+      itemId?: string,
+      tvToken?: string
+    ) => void;
+    checkForUpdate?: () => void;
+  }
+
+  interface CastSession {
+    loadMedia: (req: unknown) => Promise<void>;
+  }
+
+  interface CastContext {
+    setOptions: (opts: Record<string, unknown>) => void;
+    getCurrentSession: () => CastSession | null;
+    requestSession: () => Promise<void>;
+  }
+
+  interface WebkitVideoElement extends HTMLVideoElement {
+    webkitShowPlaybackTargetPicker?: () => void;
+  }
+
+  let {
+    itemId,
+    tvToken = '',
+    onClose,
+    onPlayNext
+  }: {
+    itemId: string;
+    tvToken?: string;
+    onClose: () => void;
+    onPlayNext?: (nextId: string) => void;
+  } = $props();
+
+  let containerEl = $state<HTMLDivElement | null>(null);
+  let videoEl = $state<WebkitVideoElement | null>(null);
+  let info = $state<StreamInfo | null>(null);
+  let loading = $state(true);
+  let errorMsg = $state('');
+
+  let mode = $state<'direct' | 'hls'>('hls');
+  let selectedAudio = $state(0);
+  let selectedSub = $state(-1);
+  let playbackRate = $state(1);
+
+  let playing = $state(false);
+  let currentTime = $state(0);
+  let duration = $state(0);
+  let muted = $state(false);
+  let airPlaySupported = $state(false);
+  let castReady = $state(false);
+  let castStatus = $state('');
+  let nativeHandedOff = $state(false);
+  let showNextOverlay = $state(false);
+
+  let hlsInstance: Hls | null = null;
+  let lastSavedSec = 0;
+
+  function authHeaders(): Record<string, string> {
+    const h: Record<string, string> = {};
+    if (tvToken) {
+      h['Authorization'] = `Bearer ${tvToken}`;
+    }
+    return h;
+  }
+
+  async function fetchJSON<T>(url: string, init?: globalThis.RequestInit): Promise<T> {
+    if (!tvToken) {
+      return apiFetch<T>(url, init);
+    }
+    const res = await fetch(url, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+        ...(init?.headers as Record<string, string> | undefined)
+      }
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      throw new Error(txt || `HTTP ${res.status}`);
+    }
+    return res.json() as Promise<T>;
+  }
+
+  function absUrl(path: string): string {
+    if (!path) return '';
+    if (path.startsWith('http://') || path.startsWith('https://')) return path;
+    return `${window.location.origin}${path}`;
+  }
+
+  function displayTitle(): string {
+    if (!info) return 'Cinema Player';
+    const it = info.item;
+    if (it.media_type === 'tv' && it.season_number && it.episode_number) {
+      const code = `S${String(it.season_number).padStart(2, '0')}E${String(it.episode_number).padStart(2, '0')}`;
+      return `${it.title} · ${code}${it.episode_title ? ` — ${it.episode_title}` : ''}`;
+    }
+    return `${it.title}${it.year ? ` (${it.year})` : ''}`;
+  }
+
+  function currentStreamURL(): string {
+    if (!info) return '';
+    if (mode === 'direct') {
+      return info.direct_play_url;
+    }
+    const sep = info.hls_url.includes('?') ? '&' : '?';
+    return `${info.hls_url}${sep}audio=${selectedAudio}`;
+  }
+
+  async function saveProgress(force = false) {
+    if (!info) return;
+    const pos = videoEl ? videoEl.currentTime : currentTime;
+    const dur = videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : info.item.duration_sec || duration;
+    if (!force && Math.abs(pos - lastSavedSec) < 8) return;
+    lastSavedSec = pos;
+    try {
+      await fetchJSON(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          position_sec: Math.floor(pos),
+          duration_sec: Math.floor(dur || 0),
+          audio_track: selectedAudio,
+          subtitle_track: selectedSub
+        })
+      });
+    } catch {
+      // non-fatal progress sync error
+    }
+  }
+
+  function destroyHls() {
+    if (hlsInstance) {
+      hlsInstance.destroy();
+      hlsInstance = null;
+    }
+  }
+
+  function attachVideoSource(resumeAt?: number) {
+    if (!videoEl || !info) return;
+    destroyHls();
+    const src = currentStreamURL();
+    const seekTarget = resumeAt ?? (info.progress && !info.progress.completed ? info.progress.position_sec : 0);
+
+    const onLoaded = () => {
+      if (!videoEl) return;
+      if (seekTarget > 5 && Number.isFinite(videoEl.duration) && seekTarget < videoEl.duration - 15) {
+        videoEl.currentTime = seekTarget;
+      }
+      videoEl.playbackRate = playbackRate;
+      applySubtitleSelection();
+      void videoEl.play().catch(() => {});
+    };
+
+    if (mode === 'direct') {
+      videoEl.src = src;
+      videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
+      videoEl.load();
+      return;
+    }
+
+    // Native HLS (Safari / iOS / AirPlay)
+    if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+      videoEl.src = src;
+      videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
+      videoEl.load();
+      return;
+    }
+
+    if (Hls.isSupported()) {
+      const hls = new Hls({
+        enableWorker: true,
+        lowLatencyMode: false,
+        xhrSetup: (xhr) => {
+          if (tvToken) {
+            xhr.setRequestHeader('Authorization', `Bearer ${tvToken}`);
+          }
+        }
+      });
+      hlsInstance = hls;
+      hls.loadSource(src);
+      hls.attachMedia(videoEl);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        onLoaded();
+      });
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        if (data.fatal) {
+          errorMsg = `Playback interrupted (${data.details}). Try switching between HLS and Direct Play.`;
+        }
+      });
+    } else {
+      // Fallback to direct
+      mode = 'direct';
+      videoEl.src = info.direct_play_url;
+      videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
+      videoEl.load();
+    }
+  }
+
+  function applySubtitleSelection() {
+    if (!videoEl) return;
+    const tracks = videoEl.textTracks;
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+      track.mode = i === selectedSub ? 'showing' : 'disabled';
+    }
+  }
+
+  function switchAudioTrack(idx: number) {
+    selectedAudio = idx;
+    mode = 'hls';
+    const cur = videoEl ? videoEl.currentTime : 0;
+    attachVideoSource(cur);
+  }
+
+  function switchStreamMode(next: 'direct' | 'hls') {
+    if (mode === next) return;
+    mode = next;
+    const cur = videoEl ? videoEl.currentTime : 0;
+    attachVideoSource(cur);
+  }
+
+  function togglePlay() {
+    if (!videoEl) return;
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    } else {
+      videoEl.pause();
+      void saveProgress(true);
+    }
+  }
+
+  function skipBy(delta: number) {
+    if (!videoEl) return;
+    const target = Math.max(0, Math.min(videoEl.duration || Infinity, videoEl.currentTime + delta));
+    videoEl.currentTime = target;
+    currentTime = target;
+  }
+
+  function toggleFullscreen() {
+    if (!containerEl) return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void containerEl.requestFullscreen().catch(() => {});
+    }
+  }
+
+  function triggerAirPlay() {
+    if (videoEl?.webkitShowPlaybackTargetPicker) {
+      videoEl.webkitShowPlaybackTargetPicker();
+    }
+  }
+
+  function initGoogleCastSDK() {
+    if (typeof window === 'undefined') return;
+    const w = window as unknown as Record<string, unknown>;
+    const setupCast = () => {
+      try {
+        const castObj = w.cast as { framework?: { CastContext: { getInstance: () => CastContext } } } | undefined;
+        const chromeObj = w.chrome as { cast?: { AutoJoinPolicy: { ORIGIN_SCOPED: string } } } | undefined;
+        if (!castObj?.framework || !chromeObj?.cast) return;
+        const ctx = castObj.framework.CastContext.getInstance();
+        ctx.setOptions({
+          receiverApplicationId: 'CC1AD845',
+          autoJoinPolicy: chromeObj.cast.AutoJoinPolicy.ORIGIN_SCOPED
+        });
+        castReady = true;
+      } catch {
+        // Cast unavailable in this browser
+      }
+    };
+
+    if (w.cast) {
+      setupCast();
+      return;
+    }
+
+    w.__onGCastApiAvailable = (isAvailable: boolean) => {
+      if (isAvailable) setupCast();
+    };
+    if (!document.querySelector('script[data-media-cast-sdk]')) {
+      const s = document.createElement('script');
+      s.src = 'https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1';
+      s.async = true;
+      s.dataset.mediaCastSdk = '1';
+      document.head.appendChild(s);
+    }
+  }
+
+  async function startGoogleCast() {
+    if (!info) return;
+    castStatus = '';
+    try {
+      const w = window as unknown as Record<string, unknown>;
+      const castObj = w.cast as { framework?: { CastContext: { getInstance: () => CastContext } } } | undefined;
+      const chromeObj = w.chrome as {
+        cast?: {
+          media?: {
+            MediaInfo: new (url: string, contentType: string) => Record<string, unknown>;
+            GenericMediaMetadata: new () => Record<string, unknown>;
+            LoadRequest: new (mediaInfo: Record<string, unknown>) => Record<string, unknown>;
+          };
+        };
+      } | undefined;
+      if (!castObj?.framework || !chromeObj?.cast?.media) {
+        castStatus = 'Google Cast requires Chrome or a Cast-enabled browser.';
+        return;
+      }
+      const ctx = castObj.framework.CastContext.getInstance();
+      let session = ctx.getCurrentSession();
+      if (!session) {
+        await ctx.requestSession();
+        session = ctx.getCurrentSession();
+      }
+      if (!session) return;
+
+      const castUrl = absUrl(mode === 'direct' ? info.direct_play_url : currentStreamURL());
+      const contentType = mode === 'direct' ? 'video/mp4' : 'application/x-mpegURL';
+      const mediaInfo = new chromeObj.cast.media.MediaInfo(castUrl, contentType);
+      const metadata = new chromeObj.cast.media.GenericMediaMetadata();
+      metadata.title = displayTitle();
+      if (info.item.poster_url) {
+        metadata.images = [{ url: info.item.poster_url }];
+      }
+      mediaInfo.metadata = metadata;
+      const req = new chromeObj.cast.media.LoadRequest(mediaInfo);
+      req.currentTime = videoEl ? videoEl.currentTime : 0;
+      await session.loadMedia(req);
+      videoEl?.pause();
+      castStatus = 'Casting to Chromecast receiver.';
+    } catch (e) {
+      castStatus = e instanceof Error ? e.message : 'Cast cancelled';
+    }
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' || e.key === 'Backspace') {
+      if ((e.target as HTMLElement)?.tagName === 'SELECT') return;
+      e.preventDefault();
+      void closePlayer();
+    } else if (e.key === ' ' || e.key === 'k') {
+      e.preventDefault();
+      togglePlay();
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      skipBy(-10);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      skipBy(30);
+    } else if (e.key === 'f' || e.key === 'F') {
+      e.preventDefault();
+      toggleFullscreen();
+    }
+  }
+
+  async function closePlayer() {
+    await saveProgress(true);
+    destroyHls();
+    onClose();
+  }
+
+  async function loadStream() {
+    loading = true;
+    errorMsg = '';
+    nativeHandedOff = false;
+    showNextOverlay = false;
+    try {
+      const data = await fetchJSON<StreamInfo>(`/api/stream/${encodeURIComponent(itemId)}/info`);
+      info = data;
+      mode = data.prefer_direct ? 'direct' : 'hls';
+      selectedAudio = data.progress?.audio_track ?? 0;
+      selectedSub = data.progress?.subtitle_track ?? -1;
+      duration = data.item.duration_sec || 0;
+
+      // Native Hybrid APK / desktop mpv bridge handoff (4K HDR / HEVC / EAC3 5.1)
+      const bridge = (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge;
+      if (bridge?.play) {
+        const resumeSec = data.progress && !data.progress.completed ? data.progress.position_sec : 0;
+        const headersJson = JSON.stringify(authHeaders());
+        const subsJson = JSON.stringify(
+          (data.subtitle_tracks || []).map((st) => ({
+            index: st.index,
+            language: st.language,
+            label: st.label,
+            url: absUrl(st.url || '')
+          }))
+        );
+        // Native Media3/ExoPlayer supports Direct Play MKV/HEVC/EAC3 5.1 natively!
+        bridge.play(
+          absUrl(data.direct_play_url),
+          displayTitle(),
+          resumeSec,
+          headersJson,
+          subsJson,
+          data.item.id,
+          tvToken
+        );
+        nativeHandedOff = true;
+        loading = false;
+        return;
+      }
+
+      loading = false;
+      queueMicrotask(() => {
+        if (videoEl) {
+          videoEl.setAttribute('x-webkit-airplay', 'allow');
+          videoEl.setAttribute('airplay', 'allow');
+          airPlaySupported = typeof videoEl.webkitShowPlaybackTargetPicker === 'function';
+          attachVideoSource();
+        }
+      });
+    } catch (e) {
+      errorMsg = e instanceof Error ? e.message : 'Failed to load stream';
+      loading = false;
+    }
+  }
+
+  $effect(() => {
+    void itemId;
+    initGoogleCastSDK();
+    void loadStream();
+
+    const interval = window.setInterval(() => {
+      if (playing) void saveProgress(false);
+    }, 10000);
+
+    return () => {
+      window.clearInterval(interval);
+      destroyHls();
+    };
+  });
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+<div
+  bind:this={containerEl}
+  class="cinema-player-backdrop"
+  role="dialog"
+  aria-modal="true"
+  aria-label={displayTitle()}
+>
+  <header class="cinema-player-topbar">
+    <div style="min-width:0;">
+      <strong style="font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
+        {displayTitle()}
+      </strong>
+      {#if info}
+        <span style="font-size:0.76rem;color:#94a3b8;">
+          {info.item.height && info.item.height >= 2000 ? '4K UHD' : info.item.height ? `${info.item.height}p` : 'HD'}
+          {info.item.hdr ? ' · HDR' : ''}
+          {info.item.video_codec ? ` · ${info.item.video_codec.toUpperCase()}` : ''}
+          {info.item.audio_codec ? ` · ${info.item.audio_codec.toUpperCase()} ${info.item.audio_channels || 2}ch` : ''}
+          · {mode === 'direct' ? 'Direct Play' : 'HLS Adaptive'}
+        </span>
+      {/if}
+    </div>
+
+    <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+      {#if airPlaySupported}
+        <button type="button" class="player-btn" onclick={triggerAirPlay} title="Stream via AirPlay">
+          AirPlay
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="player-btn"
+        onclick={() => void startGoogleCast()}
+        title={castReady ? 'Cast to Chromecast' : 'Cast via Chrome'}
+      >
+        Cast
+      </button>
+      <button type="button" class="player-btn" onclick={() => switchStreamMode(mode === 'direct' ? 'hls' : 'direct')}>
+        {mode === 'direct' ? 'Use HLS' : 'Direct Play'}
+      </button>
+      <button type="button" class="player-btn" onclick={toggleFullscreen}>Fullscreen</button>
+      <button type="button" class="player-btn player-btn-primary" onclick={() => void closePlayer()}>
+        Close
+      </button>
+    </div>
+  </header>
+
+  <div class="cinema-player-stage">
+    {#if loading}
+      <div style="color:#cbd5e1;font-size:1rem;">Preparing cinema stream…</div>
+    {:else if errorMsg}
+      <div style="max-width:460px;text-align:center;color:#fca5a5;display:grid;gap:0.75rem;">
+        <p style="margin:0;">{errorMsg}</p>
+        <div style="display:flex;gap:0.5rem;justify-content:center;">
+          <button type="button" class="player-btn player-btn-primary" onclick={() => void loadStream()}>
+            Retry
+          </button>
+          <button type="button" class="player-btn" onclick={() => switchStreamMode(mode === 'direct' ? 'hls' : 'direct')}>
+            Switch to {mode === 'direct' ? 'HLS' : 'Direct Play'}
+          </button>
+        </div>
+      </div>
+    {:else if nativeHandedOff}
+      <div style="max-width:480px;text-align:center;color:#e2e8f0;display:grid;gap:0.75rem;">
+        <h3 style="margin:0;">Playing in Native TV ExoPlayer</h3>
+        <p style="margin:0;color:#94a3b8;font-size:0.9rem;">
+          4K HDR / HEVC / EAC3 5.1 playback was handed off to the native Google TV player.
+        </p>
+        <div>
+          <button type="button" class="player-btn player-btn-primary" onclick={() => void closePlayer()}>
+            Return to Library
+          </button>
+        </div>
+      </div>
+    {:else}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video
+        bind:this={videoEl}
+        class="cinema-video"
+        playsinline
+        crossorigin="anonymous"
+        onclick={togglePlay}
+        onplay={() => (playing = true)}
+        onpause={() => {
+          playing = false;
+          void saveProgress(true);
+        }}
+        ontimeupdate={() => {
+          if (!videoEl) return;
+          currentTime = videoEl.currentTime;
+          if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+            duration = videoEl.duration;
+            if (info?.next_episode && duration - currentTime <= 45 && duration > 60) {
+              showNextOverlay = true;
+            }
+          }
+        }}
+        onended={() => {
+          void saveProgress(true);
+          if (info?.next_episode) showNextOverlay = true;
+        }}
+      >
+        {#if info}
+          {#each info.subtitle_tracks as sub, idx (sub.index)}
+            <track
+              kind="subtitles"
+              src={sub.url}
+              srclang={sub.language || 'en'}
+              label={sub.label}
+              default={idx === selectedSub}
+            />
+          {/each}
+        {/if}
+      </video>
+
+      {#if showNextOverlay && info?.next_episode && onPlayNext}
+        {@const nextEp = info.next_episode}
+        <div class="next-ep-card">
+          <div style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.05em;color:#a78bfa;font-weight:700;">
+            Up Next
+          </div>
+          <div style="font-weight:600;font-size:0.95rem;">
+            S{String(nextEp.season_number || 1).padStart(2, '0')}E{String(nextEp.episode_number || 1).padStart(2, '0')}
+            {nextEp.episode_title ? ` — ${nextEp.episode_title}` : ''}
+          </div>
+          <div style="display:flex;gap:0.45rem;margin-top:0.25rem;">
+            <button
+              type="button"
+              class="player-btn player-btn-primary"
+              onclick={() => {
+                void saveProgress(true);
+                onPlayNext(nextEp.id);
+              }}
+            >
+              ▶ Play Next Episode
+            </button>
+            <button type="button" class="player-btn" onclick={() => (showNextOverlay = false)}>
+              Dismiss
+            </button>
+          </div>
+        </div>
+      {/if}
+    {/if}
+  </div>
+
+  {#if !loading && !nativeHandedOff && info}
+    <footer class="cinema-player-controls">
+      <div style="display:flex;align-items:center;gap:0.65rem;">
+        <span style="font-size:0.78rem;color:#cbd5e1;min-width:52px;">{formatDuration(currentTime)}</span>
+        <input
+          type="range"
+          min={0}
+          max={Math.max(duration, 1)}
+          step={1}
+          value={currentTime}
+          aria-label="Seek timeline"
+          style="flex:1;accent-color:#7c3aed;"
+          oninput={(e) => {
+            const val = Number((e.currentTarget as HTMLInputElement).value);
+            currentTime = val;
+            if (videoEl) videoEl.currentTime = val;
+          }}
+        />
+        <span style="font-size:0.78rem;color:#cbd5e1;min-width:52px;text-align:right;">
+          {formatDuration(duration)}
+        </span>
+      </div>
+
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;">
+        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="player-btn player-btn-primary" onclick={togglePlay}>
+            {playing ? 'Pause' : 'Play'}
+          </button>
+          <button type="button" class="player-btn" onclick={() => skipBy(-10)}>-10s</button>
+          <button type="button" class="player-btn" onclick={() => skipBy(30)}>+30s</button>
+          <button
+            type="button"
+            class="player-btn"
+            onclick={() => {
+              muted = !muted;
+              if (videoEl) videoEl.muted = muted;
+            }}
+          >
+            {muted ? 'Unmute' : 'Mute'}
+          </button>
+        </div>
+
+        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
+          {#if info.audio_tracks.length > 0}
+            <select
+              class="player-select"
+              aria-label="Audio track"
+              value={selectedAudio}
+              onchange={(e) => switchAudioTrack(Number((e.currentTarget as HTMLSelectElement).value))}
+            >
+              {#each info.audio_tracks as tr (tr.index)}
+                <option value={tr.index}>Audio: {tr.label}</option>
+              {/each}
+            </select>
+          {/if}
+
+          {#if info.subtitle_tracks.length > 0}
+            <select
+              class="player-select"
+              aria-label="Subtitle track"
+              value={selectedSub}
+              onchange={(e) => {
+                selectedSub = Number((e.currentTarget as HTMLSelectElement).value);
+                applySubtitleSelection();
+                void saveProgress(true);
+              }}
+            >
+              <option value={-1}>Subtitles: Off</option>
+              {#each info.subtitle_tracks as sub, idx (sub.index)}
+                <option value={idx}>CC: {sub.label}</option>
+              {/each}
+            </select>
+          {/if}
+
+          <select
+            class="player-select"
+            aria-label="Playback speed"
+            value={playbackRate}
+            onchange={(e) => {
+              playbackRate = Number((e.currentTarget as HTMLSelectElement).value) || 1;
+              if (videoEl) videoEl.playbackRate = playbackRate;
+            }}
+          >
+            <option value={0.75}>0.75x</option>
+            <option value={1}>1.0x</option>
+            <option value={1.25}>1.25x</option>
+            <option value={1.5}>1.5x</option>
+            <option value={2}>2.0x</option>
+          </select>
+        </div>
+      </div>
+
+      {#if castStatus}
+        <div style="font-size:0.78rem;color:#38bdf8;">{castStatus}</div>
+      {/if}
+    </footer>
+  {/if}
+</div>
+
+<style>
+  .cinema-player-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: #05070d;
+    color: #f8fafc;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .cinema-player-topbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem;
+    padding: 0.75rem 1.1rem;
+    background: linear-gradient(180deg, rgba(5, 7, 13, 0.96), rgba(5, 7, 13, 0.72));
+    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .cinema-player-stage {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    place-items: center;
+    background: #000;
+  }
+
+  .cinema-video {
+    width: 100%;
+    height: 100%;
+    max-height: 100%;
+    object-fit: contain;
+    background: #000;
+  }
+
+  .cinema-player-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 0.75rem 1.1rem 1rem;
+    background: linear-gradient(0deg, rgba(5, 7, 13, 0.98), rgba(5, 7, 13, 0.8));
+    border-top: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .player-btn {
+    background: rgba(30, 41, 59, 0.85);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 8px;
+    padding: 0.4rem 0.75rem;
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .player-btn:hover,
+  .player-btn:focus-visible {
+    border-color: #a78bfa;
+    outline: 2px solid #7c3aed;
+    outline-offset: 2px;
+  }
+
+  .player-btn-primary {
+    background: #7c3aed;
+    border-color: #7c3aed;
+  }
+
+  .player-select {
+    background: rgba(15, 23, 42, 0.92);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 8px;
+    padding: 0.38rem 0.6rem;
+    font: inherit;
+    font-size: 0.8rem;
+  }
+
+  .next-ep-card {
+    position: absolute;
+    right: 1.25rem;
+    bottom: 1.25rem;
+    background: rgba(15, 23, 42, 0.94);
+    border: 1px solid #7c3aed;
+    border-radius: 14px;
+    padding: 0.9rem 1.05rem;
+    max-width: 320px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.6);
+  }
+</style>

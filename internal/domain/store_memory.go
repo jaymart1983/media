@@ -27,6 +27,9 @@ type MemoryStore struct {
 	libraryItems map[string]CinemaLibraryItem
 	watchlist    map[string]WatchlistItem
 	activities   map[string]DownloadActivity
+	progress     map[string]WatchProgress
+	pairCodes    map[string]TVPairingCode
+	tvDevices    map[string]TVDevice
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.
@@ -44,6 +47,9 @@ func NewMemoryStore() *MemoryStore {
 		libraryItems: make(map[string]CinemaLibraryItem),
 		watchlist:    make(map[string]WatchlistItem),
 		activities:   make(map[string]DownloadActivity),
+		progress:     make(map[string]WatchProgress),
+		pairCodes:    make(map[string]TVPairingCode),
+		tvDevices:    make(map[string]TVDevice),
 	}
 	m.profiles[defaultID] = TranscodeProfile{
 		ID:                         defaultID,

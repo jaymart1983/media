@@ -324,8 +324,20 @@
 
 {#snippet appearanceTab()}
   <div style="display:flex;flex-direction:column;gap:0.75rem;">
-    <h2 style="margin:0;font-size:1.1rem;">Appearance</h2>
+    <h2 style="margin:0;font-size:1.1rem;">Appearance &amp; TV Devices</h2>
     <ThemePicker />
+    <div class="mwap-card" style="padding:1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.75rem;">
+      <div>
+        <strong style="font-size:0.95rem;">10-Foot TV Mode &amp; Device Pairing</strong>
+        <p style="margin:0.2rem 0 0;font-size:0.84rem;color:var(--text-muted);">
+          Link a Chromecast / Google TV with a 6-character pairing code or revoke existing TV sessions.
+        </p>
+      </div>
+      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <a href="/pair" class="mwap-btn mwap-btn-primary">Pair &amp; Manage TVs</a>
+        <a href="/tv" class="mwap-btn">Open /tv Mode</a>
+      </div>
+    </div>
   </div>
 {/snippet}
 

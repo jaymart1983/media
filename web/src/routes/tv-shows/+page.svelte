@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { apiFetch, Dialog } from '@mwap/ui';
+  import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import {
     formatBytes,
     formatDuration,
@@ -14,6 +16,8 @@
   let selectedShow = $state<TVShowGroup | null>(null);
   let activeSeasonIdx = $state(0);
   let modalOpen = $state(false);
+  let playingItemId = $state<string | null>(null);
+  let queryHandled = $state(false);
 
   async function loadTV() {
     loading = true;
@@ -55,7 +59,20 @@
   }
 
   $effect(() => {
-    void loadTV();
+    void loadTV().then(() => {
+      if (queryHandled) return;
+      queryHandled = true;
+      const playParam = page.url.searchParams.get('play');
+      if (playParam) {
+        playingItemId = playParam;
+        return;
+      }
+      const showParam = page.url.searchParams.get('show');
+      if (showParam) {
+        const match = shows.find((s) => s.key === showParam);
+        if (match) openShow(match);
+      }
+    });
   });
 </script>
 
@@ -171,7 +188,16 @@
                     <span>· {formatBytes(ep.size_bytes)}</span>
                   </div>
                 </div>
-                <a href="/movies?play={ep.id}" class="mwap-btn mwap-btn-primary">Watch Now</a>
+                <button
+                  type="button"
+                  class="mwap-btn mwap-btn-primary"
+                  onclick={() => {
+                    modalOpen = false;
+                    playingItemId = ep.id;
+                  }}
+                >
+                  ▶ Watch Now
+                </button>
               </div>
             {/each}
           </div>
@@ -180,3 +206,11 @@
     </div>
   {/if}
 </Dialog>
+
+{#if playingItemId}
+  <CinemaPlayer
+    itemId={playingItemId}
+    onClose={() => (playingItemId = null)}
+    onPlayNext={(nextId) => (playingItemId = nextId)}
+  />
+{/if}

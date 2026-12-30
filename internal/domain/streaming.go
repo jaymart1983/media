@@ -1,0 +1,512 @@
+package domain
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type hlsSession struct {
+	key        string
+	dir        string
+	cancel     context.CancelFunc
+	lastAccess time.Time
+	done       chan struct{}
+}
+
+// StreamEngine serves HTTP 206 Direct Play, on-the-fly Intel QSV (or CPU fallback) HLS transcoding
+// under /temp/hls/<session> with idle reaper cleanup, and on-demand WebVTT subtitle extraction.
+type StreamEngine struct {
+	store    Store
+	resolver *SettingsResolver
+	engine   TranscodeEngine
+	logger   *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]*hlsSession
+}
+
+// NewStreamEngine initializes the built-in streaming engine.
+func NewStreamEngine(store Store, resolver *SettingsResolver, engine TranscodeEngine, logger *slog.Logger) *StreamEngine {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &StreamEngine{
+		store:    store,
+		resolver: resolver,
+		engine:   engine,
+		logger:   logger,
+		sessions: make(map[string]*hlsSession),
+	}
+}
+
+// Start launches the periodic idle HLS session reaper (cleans up /temp/hls/<session> after 10m idle).
+func (se *StreamEngine) Start(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				se.stopAll()
+				return
+			case <-ticker.C:
+				se.reapIdle(10 * time.Minute)
+			}
+		}
+	}()
+}
+
+func (se *StreamEngine) hlsRootDir(ctx context.Context) string {
+	cfg := se.resolver.Resolve(ctx)
+	base := cfg.TranscodeTempDir
+	if base == "" {
+		base = os.TempDir()
+	}
+	return filepath.Join(base, "hls")
+}
+
+func (se *StreamEngine) stopAll() {
+	se.mu.Lock()
+	defer se.mu.Unlock()
+	for k, s := range se.sessions {
+		s.cancel()
+		_ = os.RemoveAll(s.dir)
+		delete(se.sessions, k)
+	}
+}
+
+func (se *StreamEngine) reapIdle(maxIdle time.Duration) {
+	cutoff := time.Now().Add(-maxIdle)
+	se.mu.Lock()
+	defer se.mu.Unlock()
+	for k, s := range se.sessions {
+		if s.lastAccess.Before(cutoff) {
+			s.cancel()
+			_ = os.RemoveAll(s.dir)
+			delete(se.sessions, k)
+		}
+	}
+}
+
+func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, startSec int) (*hlsSession, error) {
+	if startSec < 0 {
+		startSec = 0
+	}
+	if audioTrack < 0 {
+		audioTrack = 0
+	}
+	h := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", item.ID, audioTrack, startSec)))
+	key := hex.EncodeToString(h[:8])
+
+	se.mu.Lock()
+	if existing, ok := se.sessions[key]; ok {
+		existing.lastAccess = time.Now()
+		se.mu.Unlock()
+		return existing, nil
+	}
+
+	sessDir := filepath.Join(se.hlsRootDir(ctx), key)
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		se.mu.Unlock()
+		return nil, err
+	}
+	sessCtx, cancel := context.WithCancel(context.Background())
+	sess := &hlsSession{
+		key:        key,
+		dir:        sessDir,
+		cancel:     cancel,
+		lastAccess: time.Now(),
+		done:       make(chan struct{}),
+	}
+	se.sessions[key] = sess
+	se.mu.Unlock()
+
+	caps := se.engine.Capabilities(ctx)
+	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
+	if startSec > 0 {
+		args = append(args, "-ss", strconv.Itoa(startSec))
+	}
+	args = append(args, "-i", item.FilePath, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", audioTrack))
+
+	// Choose fast Intel QSV H.264 for universal browser/AirPlay/Cast HLS, or direct video copy if already H.264, else CPU libx264
+	vc := strings.ToLower(item.VideoCodec)
+	if vc == "h264" || vc == "avc" {
+		args = append(args, "-c:v", "copy")
+	} else if caps.QSVAvailable {
+		args = append(args, "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw", "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12")
+	} else {
+		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p")
+	}
+
+	// Universal AAC stereo/5.1 audio for HLS compatibility across browsers, Safari AirPlay & Chromecast
+	args = append(args,
+		"-c:a", "aac", "-ac", "2", "-b:a", "192k",
+		"-f", "hls",
+		"-hls_time", "4",
+		"-hls_list_size", "0",
+		"-hls_playlist_type", "event",
+		"-hls_segment_filename", filepath.Join(sessDir, "seg_%05d.ts"),
+		filepath.Join(sessDir, "index.m3u8"),
+	)
+
+	go func() {
+		defer close(sess.done)
+		cmd := exec.CommandContext(sessCtx, "ffmpeg", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil && sessCtx.Err() == nil {
+			se.logger.Warn("hls ffmpeg transcode exited", "item", item.ID, "err", err, "stderr", strings.TrimSpace(stderr.String()))
+		}
+	}()
+
+	// Wait briefly (up to 6s) for initial playlist to appear so client playback starts immediately
+	playlistPath := filepath.Join(sessDir, "index.m3u8")
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(playlistPath); err == nil && info.Size() > 0 {
+			break
+		}
+		select {
+		case <-sess.done:
+			break
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+	return sess, nil
+}
+
+func (s *Service) registerStreamingRoutes(mux *http.ServeMux) {
+	reqStreamAuth := s.requireMediaOrTVAuth
+
+	mux.Handle("GET /api/stream/{id}/info", reqStreamAuth(s.handleStreamInfo))
+	mux.Handle("GET /api/stream/{id}/direct", reqStreamAuth(s.handleStreamDirect))
+	mux.Handle("GET /api/stream/{id}/master.m3u8", reqStreamAuth(s.handleStreamHLSMaster))
+	mux.Handle("GET /api/stream/{id}/playlist.m3u8", reqStreamAuth(s.handleStreamHLSPlaylist))
+	mux.Handle("GET /api/stream/{id}/seg/{session}/{file}", reqStreamAuth(s.handleStreamHLSSegment))
+	mux.Handle("GET /api/stream/{id}/subs/{track}", reqStreamAuth(s.handleStreamSubtitleVTT))
+
+	mux.Handle("GET /api/watch-progress", reqStreamAuth(s.handleListWatchProgress))
+	mux.Handle("PUT /api/watch-progress/{id}", reqStreamAuth(s.handleSaveWatchProgress))
+}
+
+func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	item, err := s.store.GetLibraryItem(ctx, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "library item not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	tvTokenQuery := ""
+	if tok := extractTVToken(r); tok != "" {
+		tvTokenQuery = "?tv_token=" + tok
+	}
+
+	audioTracks := make([]StreamTrackOption, 0)
+	subTracks := make([]StreamTrackOption, 0)
+	if item.FilePath != "" {
+		var probe *ProbeResult
+		if mf, err := s.store.GetMediaFileByPath(ctx, item.FilePath); err == nil && mf != nil {
+			probe = &ProbeResult{
+				AudioStreams:    mf.AudioStreams,
+				SubtitleStreams: ExtractSubtitleStreamsFromProbe(mf.ProbeJSON),
+			}
+		} else if s.engine != nil {
+			probe, _ = s.engine.ProbeFile(ctx, item.FilePath)
+		}
+		if probe != nil {
+			for _, a := range probe.AudioStreams {
+				lbl := strings.ToUpper(a.Language)
+				if lbl == "" {
+					lbl = fmt.Sprintf("Track %d", a.AudioIndex+1)
+				}
+				if a.Title != "" {
+					lbl += " — " + a.Title
+				}
+				lbl += fmt.Sprintf(" (%s %dch)", strings.ToUpper(a.Codec), a.Channels)
+				audioTracks = append(audioTracks, StreamTrackOption{
+					Index:    a.AudioIndex,
+					Language: a.Language,
+					Label:    lbl,
+					Codec:    a.Codec,
+					Channels: a.Channels,
+					Default:  a.IsDefault,
+				})
+			}
+			for _, sub := range probe.SubtitleStreams {
+				lbl := strings.ToUpper(sub.Language)
+				if lbl == "" {
+					lbl = fmt.Sprintf("Subtitle %d", sub.SubIndex+1)
+				}
+				if sub.Title != "" {
+					lbl += " — " + sub.Title
+				} else if sub.IsForced {
+					lbl += " (Forced)"
+				}
+				subTracks = append(subTracks, StreamTrackOption{
+					Index:    sub.SubIndex,
+					Language: sub.Language,
+					Label:    lbl,
+					Codec:    sub.Codec,
+					Default:  sub.IsDefault,
+					Forced:   sub.IsForced,
+					URL:      fmt.Sprintf("/api/stream/%s/subs/%d.vtt%s", item.ID, sub.SubIndex, tvTokenQuery),
+				})
+			}
+		}
+	}
+
+	ext := strings.ToLower(filepath.Ext(item.FilePath))
+	vc := strings.ToLower(item.VideoCodec)
+	ac := strings.ToLower(item.AudioCodec)
+	preferDirect := (ext == ".mp4" || ext == ".m4v" || ext == ".webm") && (vc == "h264" || vc == "avc" || vc == "hevc") && (ac == "aac" || ac == "mp3" || ac == "opus")
+
+	uid := userIDFromReq(r)
+	wp, _ := s.store.GetWatchProgress(ctx, uid, item.ID)
+
+	// Find Next Episode if TV show
+	var nextEp *CinemaLibraryItem
+	if item.MediaType == "tv" {
+		if allEps, err := s.store.ListLibraryItems(ctx, "tv", item.Title, 500); err == nil {
+			shows := GroupTVShows(allEps)
+			for _, sh := range shows {
+				for si, sea := range sh.Seasons {
+					for ei, ep := range sea.Episodes {
+						if ep.ID == item.ID {
+							if ei+1 < len(sea.Episodes) {
+								cp := sea.Episodes[ei+1]
+								nextEp = &cp
+							} else if si+1 < len(sh.Seasons) && len(sh.Seasons[si+1].Episodes) > 0 {
+								cp := sh.Seasons[si+1].Episodes[0]
+								nextEp = &cp
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, StreamInfo{
+		Item:           *item,
+		DirectPlayURL:  fmt.Sprintf("/api/stream/%s/direct%s", item.ID, tvTokenQuery),
+		HLSURL:         fmt.Sprintf("/api/stream/%s/master.m3u8%s", item.ID, tvTokenQuery),
+		PreferDirect:   preferDirect,
+		AudioTracks:    audioTracks,
+		SubtitleTracks: subTracks,
+		Progress:       wp,
+		NextEpisode:    nextEp,
+	})
+}
+
+func (s *Service) handleStreamDirect(w http.ResponseWriter, r *http.Request) {
+	item, err := s.store.GetLibraryItem(r.Context(), r.PathValue("id"))
+	if err != nil || item.FilePath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(item.FilePath)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	switch strings.ToLower(filepath.Ext(item.FilePath)) {
+	case ".mp4", ".m4v":
+		w.Header().Set("Content-Type", "video/mp4")
+	case ".webm":
+		w.Header().Set("Content-Type", "video/webm")
+	case ".mkv":
+		w.Header().Set("Content-Type", "video/x-matroska")
+	default:
+		w.Header().Set("Content-Type", "application/octet-stream")
+	}
+	w.Header().Set("Accept-Ranges", "bytes")
+	http.ServeContent(w, r, filepath.Base(item.FilePath), info.ModTime(), f)
+}
+
+func (s *Service) handleStreamHLSMaster(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	audio := r.URL.Query().Get("audio")
+	start := r.URL.Query().Get("start")
+	tvTok := extractTVToken(r)
+	q := []string{}
+	if audio != "" {
+		q = append(q, "audio="+audio)
+	}
+	if start != "" {
+		q = append(q, "start="+start)
+	}
+	if tvTok != "" {
+		q = append(q, "tv_token="+tvTok)
+	}
+	qs := ""
+	if len(q) > 0 {
+		qs = "?" + strings.Join(q, "&")
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n/api/stream/%s/playlist.m3u8%s\n", id, qs)
+}
+
+func (s *Service) handleStreamHLSPlaylist(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	item, err := s.store.GetLibraryItem(ctx, r.PathValue("id"))
+	if err != nil || item.FilePath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	audioIdx, _ := strconv.Atoi(r.URL.Query().Get("audio"))
+	startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
+	sess, err := s.streamEngine.ensureHLSSession(ctx, item, audioIdx, startSec)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(sess.dir, "index.m3u8"))
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "HLS stream warming up; retry shortly")
+		return
+	}
+	tvSuffix := ""
+	if tok := extractTVToken(r); tok != "" {
+		tvSuffix = "?tv_token=" + tok
+	}
+	lines := strings.Split(string(raw), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasSuffix(trimmed, ".ts") || strings.HasSuffix(trimmed, ".m4s") {
+			lines[i] = fmt.Sprintf("/api/stream/%s/seg/%s/%s%s", item.ID, sess.key, trimmed, tvSuffix)
+		}
+	}
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
+}
+
+func (s *Service) handleStreamHLSSegment(w http.ResponseWriter, r *http.Request) {
+	sessKey := r.PathValue("session")
+	fileName := filepath.Base(r.PathValue("file"))
+	if strings.Contains(sessKey, "/") || strings.Contains(sessKey, "..") || (!strings.HasSuffix(fileName, ".ts") && !strings.HasSuffix(fileName, ".m4s")) {
+		http.NotFound(w, r)
+		return
+	}
+	s.streamEngine.mu.Lock()
+	sess, ok := s.streamEngine.sessions[sessKey]
+	if ok {
+		sess.lastAccess = time.Now()
+	}
+	s.streamEngine.mu.Unlock()
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	segPath := filepath.Join(sess.dir, fileName)
+	w.Header().Set("Content-Type", "video/mp2t")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	http.ServeFile(w, r, segPath)
+}
+
+func (s *Service) handleStreamSubtitleVTT(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	item, err := s.store.GetLibraryItem(ctx, r.PathValue("id"))
+	if err != nil || item.FilePath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	rawTrack := strings.TrimSuffix(strings.TrimSpace(r.PathValue("track")), ".vtt")
+	trackIdx, err := strconv.Atoi(rawTrack)
+	if err != nil || trackIdx < 0 {
+		http.Error(w, "invalid track index", http.StatusBadRequest)
+		return
+	}
+
+	subsDir := filepath.Join(s.streamEngine.hlsRootDir(ctx), "subs")
+	_ = os.MkdirAll(subsDir, 0o755)
+	cacheFile := filepath.Join(subsDir, fmt.Sprintf("%s_%d.vtt", item.ID, trackIdx))
+	if data, err := os.ReadFile(cacheFile); err == nil && len(data) > 0 {
+		w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		_, _ = w.Write(data)
+		return
+	}
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-loglevel", "error", "-i", item.FilePath, "-map", fmt.Sprintf("0:s:%d", trackIdx), "-f", "webvtt", "pipe:1")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	if err := cmd.Run(); err != nil || out.Len() == 0 {
+		http.NotFound(w, r)
+		return
+	}
+	_ = os.WriteFile(cacheFile, out.Bytes(), 0o644)
+	w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(out.Bytes())
+}
+
+func (s *Service) handleListWatchProgress(w http.ResponseWriter, r *http.Request) {
+	uid := userIDFromReq(r)
+	list, err := s.store.ListWatchProgress(r.Context(), uid, 30)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"progress": list})
+}
+
+func (s *Service) handleSaveWatchProgress(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		PositionSec   float64 `json:"position_sec"`
+		DurationSec   float64 `json:"duration_sec"`
+		Completed     *bool   `json:"completed"`
+		AudioTrack    int     `json:"audio_track"`
+		SubtitleTrack int     `json:"subtitle_track"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid watch progress payload")
+		return
+	}
+	completed := false
+	if in.Completed != nil {
+		completed = *in.Completed
+	} else if in.DurationSec > 30 && (in.PositionSec/in.DurationSec) >= 0.90 {
+		completed = true
+	}
+	wp := &WatchProgress{
+		UserID:        userIDFromReq(r),
+		LibraryItemID: r.PathValue("id"),
+		PositionSec:   in.PositionSec,
+		DurationSec:   in.DurationSec,
+		Completed:     completed,
+		AudioTrack:    in.AudioTrack,
+		SubtitleTrack: in.SubtitleTrack,
+	}
+	if err := s.store.UpsertWatchProgress(r.Context(), wp); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"progress": wp})
+}

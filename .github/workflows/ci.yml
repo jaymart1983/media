@@ -137,6 +137,18 @@ jobs:
               IF has_table_privilege('media_explorer', 'core.newznab_indexers', 'SELECT') THEN
                 RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.newznab_indexers';
               END IF;
+              IF has_table_privilege('media_readonly', 'core.tv_pairing_codes', 'SELECT') THEN
+                RAISE EXCEPTION 'media_readonly must NOT have SELECT on core.tv_pairing_codes';
+              END IF;
+              IF has_table_privilege('media_explorer', 'core.tv_pairing_codes', 'SELECT') THEN
+                RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.tv_pairing_codes';
+              END IF;
+              IF has_table_privilege('media_readonly', 'core.tv_devices', 'SELECT') THEN
+                RAISE EXCEPTION 'media_readonly must NOT have SELECT on core.tv_devices';
+              END IF;
+              IF has_table_privilege('media_explorer', 'core.tv_devices', 'SELECT') THEN
+                RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.tv_devices';
+              END IF;
             END
             \$\$;
           "

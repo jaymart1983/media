@@ -116,4 +116,19 @@ type Store interface {
 	UpdateDownloadActivity(ctx context.Context, act *DownloadActivity) error
 	GetDownloadActivity(ctx context.Context, id string) (*DownloadActivity, error)
 	ListDownloadActivities(ctx context.Context, limit int) ([]DownloadActivity, error)
+
+	// Phase 2/3: Watch Progress & 6-Char TV Pairing
+	UpsertWatchProgress(ctx context.Context, wp *WatchProgress) error
+	GetWatchProgress(ctx context.Context, userID string, libraryItemID string) (*WatchProgress, error)
+	ListWatchProgress(ctx context.Context, userID string, limit int) ([]WatchProgress, error)
+
+	CreateTVPairingCode(ctx context.Context, pc *TVPairingCode) error
+	GetTVPairingCode(ctx context.Context, code string) (*TVPairingCode, error)
+	UpdateTVPairingCode(ctx context.Context, pc *TVPairingCode) error
+
+	CreateTVDevice(ctx context.Context, dev *TVDevice) error
+	GetTVDeviceByTokenHash(ctx context.Context, tokenHash string) (*TVDevice, error)
+	ListTVDevices(ctx context.Context, userID string) ([]TVDevice, error)
+	TouchTVDevice(ctx context.Context, id string) error
+	RevokeTVDevice(ctx context.Context, id string, userID string) error
 }
