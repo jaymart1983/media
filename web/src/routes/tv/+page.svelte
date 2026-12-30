@@ -2,7 +2,6 @@
   import CinemaDetailModal from '$lib/components/CinemaDetailModal.svelte';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
-  import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import {
     discoverCache,
     localStatusMeta,
@@ -12,6 +11,7 @@
     type DiscoverItem,
     type DiscoverMetaResponse,
     type DiscoverResult,
+    type Genre,
     type GenreLibraryRow,
     type LibraryGenreStat,
     type PreviewCandidate,
@@ -47,24 +47,42 @@
   let discoverProvider = $state(0);
   let discoverGenre = $state(0);
   let discoverProviders = $state<StreamingProvider[]>([]);
+  let allMovieGenres = $state<Genre[]>([]);
+  let allTVGenres = $state<Genre[]>([]);
   let libMovieGenres = $state<LibraryGenreStat[]>([]);
   let libTVGenres = $state<LibraryGenreStat[]>([]);
   let discoverItems = $state<DiscoverItem[]>([]);
   let loadingContent = $state(false);
 
-  // 2/3-1/3 Preview & Expanded Details & Smart Back Navigation state
+  // Preview, Details, Settings Drawer, More Genres Popover & Smart Back Navigation state
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let settingsOpen = $state(false);
+  let moreGenresOpen = $state(false);
+  let updateCheckMsg = $state('');
   let readyToast = $state<ReadyToast | null>(null);
   let exitPromptVisible = $state(false);
   let lastBackOnTopbarMs = 0;
   let lastFocusedTileEl: HTMLElement | null = null;
+  let hasNativeBridge = $state(false);
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
 
-  const yourTVGenres = $derived(discoverKind === 'tv' ? libTVGenres : libMovieGenres);
+  const visibleTVGenres = $derived(discoverKind === 'tv' ? allTVGenres : allMovieGenres);
+  const quickTVGenres = $derived.by<{ id: number; name: string; count?: number }[]>(() => {
+    const lib = discoverKind === 'tv' ? libTVGenres : libMovieGenres;
+    if (lib.length > 0) return lib;
+    return visibleTVGenres.slice(0, 6);
+  });
+  const remainingTVGenres = $derived.by<Genre[]>(() => {
+    const shownIds = new Set(quickTVGenres.map((g) => g.id));
+    return visibleTVGenres.filter((g) => !shownIds.has(g.id));
+  });
+  const selectedMoreGenre = $derived(
+    remainingTVGenres.find((g) => g.id === discoverGenre) || null
+  );
 
   function tvHeaders(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -177,6 +195,60 @@
     });
   }
 
+  function openSettingsDrawer() {
+    updateCheckMsg = '';
+    settingsOpen = true;
+    queueMicrotask(() => {
+      const first = document.querySelector<HTMLElement>('.tv-settings-drawer [data-tv-focusable]');
+      first?.focus();
+    });
+  }
+
+  function closeSettingsDrawer() {
+    settingsOpen = false;
+    queueMicrotask(() => {
+      const gear = document.querySelector<HTMLElement>('[data-tv-gear]');
+      gear?.focus();
+    });
+  }
+
+  function openMoreGenresModal() {
+    moreGenresOpen = true;
+    queueMicrotask(() => {
+      const first = document.querySelector<HTMLElement>('.tv-more-genres-modal [data-tv-focusable]');
+      first?.focus();
+    });
+  }
+
+  function closeMoreGenresModal() {
+    moreGenresOpen = false;
+    queueMicrotask(() => {
+      const btn = document.querySelector<HTMLElement>('[data-tv-more-genres]');
+      btn?.focus();
+    });
+  }
+
+  function triggerNativeUpdateCheck() {
+    const bridge = (
+      window as unknown as {
+        MediaTVBridge?: { checkForUpdate?: () => void; openServerSettings?: () => void };
+      }
+    ).MediaTVBridge;
+    if (bridge?.checkForUpdate) {
+      bridge.checkForUpdate();
+      updateCheckMsg = 'Checking server for a newer Google TV APK…';
+    } else {
+      updateCheckMsg = 'Running in web browser (APK self-updater is active inside the Google TV app).';
+    }
+  }
+
+  function triggerNativeServerSettings() {
+    const bridge = (
+      window as unknown as { MediaTVBridge?: { openServerSettings?: () => void } }
+    ).MediaTVBridge;
+    bridge?.openServerSettings?.();
+  }
+
   function formattedPairCode(): string {
     if (pairCode.length === 6) return `${pairCode.slice(0, 3)}-${pairCode.slice(3)}`;
     return pairCode;
@@ -267,6 +339,7 @@
   }
 
   function unpairTV() {
+    settingsOpen = false;
     stopPolling();
     if (sseSource) {
       sseSource.close();
@@ -310,6 +383,8 @@
     try {
       const m = await tvFetch<DiscoverMetaResponse>('/api/discover/meta');
       discoverProviders = m.providers || [];
+      allMovieGenres = m.movie_genres || [];
+      allTVGenres = m.tv_genres || [];
       libMovieGenres = m.library_movie_genres || [];
       libTVGenres = m.library_tv_genres || [];
     } catch {
@@ -368,10 +443,18 @@
   }
 
   // Exact 3-level Chromecast / Android TV Back-Button Hierarchy:
-  // 1. If Video Player / Expanded Details Modal is open -> close & restore tile focus ("handled")
+  // 1. If Video Player / Expanded Details / Settings Drawer / More Genres Popover is open -> close & restore focus ("handled")
   // 2. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
   // 3. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
+    if (moreGenresOpen) {
+      closeMoreGenresModal();
+      return 'handled';
+    }
+    if (settingsOpen) {
+      closeSettingsDrawer();
+      return 'handled';
+    }
     if (playingItemId || detailItem) {
       closeModalAndRestoreFocus();
       return 'handled';
@@ -412,7 +495,11 @@
     exitPromptVisible = false;
 
     const scope: Element | Document =
-      document.querySelector('.detail-backdrop') || document.querySelector('.tv-shell') || document;
+      document.querySelector('.tv-more-genres-modal') ||
+      document.querySelector('.tv-settings-drawer') ||
+      document.querySelector('.detail-backdrop') ||
+      document.querySelector('.tv-shell') ||
+      document;
     const candidates = Array.from(scope.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
       (el) => el.offsetParent !== null && !el.hasAttribute('disabled')
     );
@@ -475,6 +562,9 @@
 
   async function bootstrapTV() {
     pairOrigin = window.location.origin;
+    hasNativeBridge = Boolean(
+      (window as unknown as { MediaTVBridge?: unknown }).MediaTVBridge
+    );
     const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
     tvToken = saved;
 
@@ -544,65 +634,66 @@
       {/if}
     </div>
   {:else}
-    <!-- Ultra-Clean 10-Foot Top Bar: Upper-Left Grid Zoom + 4 Tabs (ZERO brand logo/title, ZERO admin controls) -->
-    <header class="tv-header">
-      <div style="display:flex;align-items:center;gap:1rem;">
-        <GridZoomControl tvMode={true} {tvToken} />
+    <!-- Flush, Flat, Sharp Top Bar: Left-Aligned Home | TV | Movies | Discover + Far-Right Settings Gear -->
+    <header class="tv-topbar">
+      <nav class="tv-nav" aria-label="TV Navigation">
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'home'}
+          data-tv-focusable
+          data-tv-topbar
+          onclick={() => (activeTab = 'home')}
+        >
+          Home
+        </button>
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'tv'}
+          data-tv-focusable
+          data-tv-topbar
+          onclick={() => (activeTab = 'tv')}
+        >
+          TV
+        </button>
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'movies'}
+          data-tv-focusable
+          data-tv-topbar
+          onclick={() => (activeTab = 'movies')}
+        >
+          Movies
+        </button>
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'discover'}
+          data-tv-focusable
+          data-tv-topbar
+          onclick={() => {
+            activeTab = 'discover';
+            if (discoverItems.length === 0) void loadDiscover();
+          }}
+        >
+          Discover
+        </button>
+      </nav>
 
-        <nav class="tv-nav" aria-label="TV Navigation">
-          <button
-            type="button"
-            class="tv-nav-btn"
-            class:active={activeTab === 'home'}
-            data-tv-focusable
-            data-tv-topbar
-            onclick={() => (activeTab = 'home')}
-          >
-            Home
-          </button>
-          <button
-            type="button"
-            class="tv-nav-btn"
-            class:active={activeTab === 'tv'}
-            data-tv-focusable
-            data-tv-topbar
-            onclick={() => (activeTab = 'tv')}
-          >
-            TV
-          </button>
-          <button
-            type="button"
-            class="tv-nav-btn"
-            class:active={activeTab === 'movies'}
-            data-tv-focusable
-            data-tv-topbar
-            onclick={() => (activeTab = 'movies')}
-          >
-            Movies
-          </button>
-          <button
-            type="button"
-            class="tv-nav-btn"
-            class:active={activeTab === 'discover'}
-            data-tv-focusable
-            data-tv-topbar
-            onclick={() => {
-              activeTab = 'discover';
-              if (discoverItems.length === 0) void loadDiscover();
-            }}
-          >
-            Discover
-          </button>
-        </nav>
-      </div>
-
-      <div style="display:flex;gap:0.5rem;">
-        {#if tvToken}
-          <button type="button" class="tv-btn" data-tv-focusable data-tv-topbar onclick={unpairTV}>
-            Unpair TV
-          </button>
-        {/if}
-      </div>
+      <button
+        type="button"
+        class="tv-nav-tab tv-gear-btn"
+        aria-label="TV Settings"
+        title="TV Settings"
+        data-tv-focusable
+        data-tv-topbar
+        data-tv-gear
+        onclick={openSettingsDrawer}
+      >
+        ⚙
+      </button>
     </header>
 
     {#if readyToast}
@@ -848,7 +939,7 @@
             </section>
           {:else if activeTab === 'discover'}
             <section class="tv-section">
-              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.75rem;">
+              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.65rem;">
                 <button
                   type="button"
                   class="tv-btn"
@@ -902,7 +993,7 @@
               </div>
 
               {#if discoverProviders.length > 0}
-                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.65rem;">
+                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
                   <button
                     type="button"
                     class="tv-chip"
@@ -932,10 +1023,22 @@
                 </div>
               {/if}
 
-              {#if yourTVGenres.length > 0}
-                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;align-items:center;">
-                  <span style="font-size:0.78rem;color:#94a3b8;font-weight:700;">YOUR GENRES:</span>
-                  {#each yourTVGenres as lg (lg.id)}
+              <!-- Unified Genre Chip Row: All + Quick Genres + More ▾ (remaining TMDB genres only, ZERO "YOUR GENRES:" label) -->
+              {#if quickTVGenres.length > 0 || remainingTVGenres.length > 0}
+                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;align-items:center;" role="group" aria-label="Filter by genre">
+                  <button
+                    type="button"
+                    class="tv-chip"
+                    class:active={discoverGenre === 0}
+                    data-tv-focusable
+                    onclick={() => {
+                      discoverGenre = 0;
+                      void loadDiscover();
+                    }}
+                  >
+                    All
+                  </button>
+                  {#each quickTVGenres as lg (lg.id)}
                     <button
                       type="button"
                       class="tv-chip"
@@ -946,9 +1049,21 @@
                         void loadDiscover();
                       }}
                     >
-                      {lg.name} ({lg.count})
+                      {lg.name}{#if lg.count} ({lg.count}){/if}
                     </button>
                   {/each}
+                  {#if remainingTVGenres.length > 0}
+                    <button
+                      type="button"
+                      class="tv-chip"
+                      class:active={Boolean(selectedMoreGenre)}
+                      data-tv-focusable
+                      data-tv-more-genres
+                      onclick={openMoreGenresModal}
+                    >
+                      {selectedMoreGenre ? `${selectedMoreGenre.name} ▾` : 'More ▾'}
+                    </button>
+                  {/if}
                 </div>
               {/if}
 
@@ -1002,6 +1117,160 @@
     </main>
   {/if}
 </div>
+
+<!-- D-Pad-Friendly More Genres Selector Modal -->
+{#if moreGenresOpen}
+  <div class="tv-overlay-backdrop" role="dialog" aria-modal="true" aria-label="More genres">
+    <div class="tv-more-genres-modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
+        <h2 style="margin:0;font-size:1.3rem;">More Genres</h2>
+        <button type="button" class="tv-btn" data-tv-focusable onclick={closeMoreGenresModal}>
+          Close
+        </button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+        <button
+          type="button"
+          class="tv-chip"
+          class:active={discoverGenre === 0}
+          data-tv-focusable
+          onclick={() => {
+            discoverGenre = 0;
+            closeMoreGenresModal();
+            void loadDiscover();
+          }}
+        >
+          All Genres
+        </button>
+        {#each remainingTVGenres as g (g.id)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={discoverGenre === g.id}
+            data-tv-focusable
+            onclick={() => {
+              discoverGenre = g.id;
+              closeMoreGenresModal();
+              void loadDiscover();
+            }}
+          >
+            {g.name}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Far-Right Gear TV Settings Drawer -->
+{#if settingsOpen}
+  <div class="tv-overlay-backdrop" role="dialog" aria-modal="true" aria-label="TV Settings">
+    <aside class="tv-settings-drawer">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
+        <h2 style="margin:0;font-size:1.35rem;">TV Settings</h2>
+        <button type="button" class="tv-btn" data-tv-focusable onclick={closeSettingsDrawer}>
+          Close
+        </button>
+      </div>
+
+      <section class="tv-settings-group">
+        <h3>Auto-Play Trailers on Focus</h3>
+        <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:center;">
+          <button
+            type="button"
+            class="tv-btn"
+            class:tv-btn-primary={mediaStore.uiPrefs.autoplay_trailers}
+            data-tv-focusable
+            onclick={() =>
+              void mediaStore.saveUIPrefs(
+                { autoplay_trailers: !mediaStore.uiPrefs.autoplay_trailers },
+                tvToken
+              )}
+          >
+            {mediaStore.uiPrefs.autoplay_trailers ? 'Auto-Play: ON' : 'Auto-Play: OFF'}
+          </button>
+          <button
+            type="button"
+            class="tv-btn"
+            disabled={mediaStore.uiPrefs.trailer_delay_sec <= 1}
+            data-tv-focusable
+            onclick={() =>
+              void mediaStore.saveUIPrefs(
+                { trailer_delay_sec: Math.max(1, mediaStore.uiPrefs.trailer_delay_sec - 1) },
+                tvToken
+              )}
+          >
+            −1s
+          </button>
+          <span style="font-weight:700;min-width:68px;text-align:center;">
+            Delay: {mediaStore.uiPrefs.trailer_delay_sec}s
+          </span>
+          <button
+            type="button"
+            class="tv-btn"
+            disabled={mediaStore.uiPrefs.trailer_delay_sec >= 30}
+            data-tv-focusable
+            onclick={() =>
+              void mediaStore.saveUIPrefs(
+                { trailer_delay_sec: Math.min(30, mediaStore.uiPrefs.trailer_delay_sec + 1) },
+                tvToken
+              )}
+          >
+            +1s
+          </button>
+        </div>
+      </section>
+
+      <section class="tv-settings-group">
+        <h3>Poster Grid Zoom (4–8 Columns)</h3>
+        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+          {#each [4, 5, 6, 7, 8] as cols (cols)}
+            <button
+              type="button"
+              class="tv-btn"
+              class:tv-btn-primary={mediaStore.uiPrefs.grid_columns === cols}
+              data-tv-focusable
+              onclick={() => mediaStore.setGridColumns(cols, tvToken)}
+            >
+              {cols}×
+            </button>
+          {/each}
+        </div>
+      </section>
+
+      <section class="tv-settings-group">
+        <h3>Server &amp; App</h3>
+        <p style="margin:0;color:#94a3b8;font-size:0.88rem;word-break:break-all;">
+          Connected server: <strong style="color:#e2e8f0;">{pairOrigin}</strong>
+        </p>
+        {#if updateCheckMsg}
+          <p style="margin:0;color:#38bdf8;font-size:0.86rem;">{updateCheckMsg}</p>
+        {/if}
+        <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
+          <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeUpdateCheck}>
+            Check for APK Update
+          </button>
+          {#if hasNativeBridge}
+            <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeServerSettings}>
+              Change Server URL
+            </button>
+          {/if}
+          {#if tvToken}
+            <button
+              type="button"
+              class="tv-btn"
+              style="background:rgba(220,38,38,0.25);border-color:#ef4444;"
+              data-tv-focusable
+              onclick={unpairTV}
+            >
+              Unpair TV
+            </button>
+          {/if}
+        </div>
+      </section>
+    </aside>
+  </div>
+{/if}
 
 {#if exitPromptVisible}
   <div class="tv-exit-toast" role="status">Press Back again to exit</div>
@@ -1064,29 +1333,72 @@
     box-shadow: 0 0 40px rgba(124, 58, 237, 0.35);
   }
 
-  .tv-header {
+  /* Flush, flat, sharp top navigation bar — zero top margin/padding/border, zero rounded corners */
+  .tv-topbar {
+    margin: 0;
+    padding: 0;
+    border: none;
+    background: rgba(5, 8, 18, 0.92);
     display: flex;
-    align-items: center;
+    align-items: stretch;
     justify-content: space-between;
-    gap: 1rem;
-    padding: 0.9rem 1.8rem;
-    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
   }
 
   .tv-nav {
     display: flex;
-    gap: 0.65rem;
+    align-items: stretch;
+    gap: 0;
+    margin: 0;
+    padding: 0;
   }
 
-  .tv-nav-btn,
+  .tv-nav-tab {
+    margin: 0;
+    padding: 0.85rem 1.45rem;
+    border: none;
+    border-radius: 0;
+    background: transparent;
+    color: #cbd5e1;
+    font: inherit;
+    font-size: 1.05rem;
+    font-weight: 600;
+    cursor: pointer;
+    position: relative;
+    transition: background 120ms ease, color 120ms ease;
+  }
+
+  .tv-nav-tab.active {
+    color: #ffffff;
+    box-shadow: inset 0 -3px 0 #7c3aed;
+  }
+
+  .tv-nav-tab:hover {
+    background: rgba(148, 163, 184, 0.12);
+    color: #ffffff;
+  }
+
+  .tv-nav-tab:focus-visible {
+    outline: none;
+    background: rgba(56, 189, 248, 0.22);
+    color: #ffffff;
+    box-shadow: inset 0 -3px 0 #38bdf8;
+  }
+
+  .tv-gear-btn {
+    margin-left: auto;
+    padding: 0.85rem 1.35rem;
+    font-size: 1.25rem;
+    line-height: 1;
+  }
+
   .tv-btn {
     background: rgba(30, 41, 59, 0.75);
     color: #f1f5f9;
     border: 2px solid transparent;
     border-radius: 12px;
-    padding: 0.55rem 1.2rem;
+    padding: 0.55rem 1.15rem;
     font: inherit;
-    font-size: 1rem;
+    font-size: 0.96rem;
     font-weight: 600;
     cursor: pointer;
     transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
@@ -1105,14 +1417,12 @@
   }
 
   .tv-chip.active,
-  .tv-nav-btn.active,
   .tv-btn-primary {
     background: #7c3aed;
     border-color: #7c3aed;
     color: #fff;
   }
 
-  .tv-nav-btn:focus-visible,
   .tv-btn:focus-visible,
   .tv-chip:focus-visible,
   .tv-card:focus-visible {
@@ -1124,12 +1434,12 @@
 
   .tv-main {
     flex: 1;
-    padding: 1.2rem 1.8rem 2.2rem;
+    padding: 1.1rem 1.6rem 2.2rem;
   }
 
   .tv-section h2 {
     margin: 0 0 0.65rem;
-    font-size: 1.2rem;
+    font-size: 1.18rem;
     letter-spacing: -0.01em;
   }
 
@@ -1221,7 +1531,7 @@
   }
 
   .tv-toast {
-    margin: 0.8rem 1.8rem 0;
+    margin: 0.75rem 1.6rem 0;
     padding: 0.8rem 1.15rem;
     border-radius: 14px;
     background: rgba(15, 23, 42, 0.95);
@@ -1230,6 +1540,56 @@
     justify-content: space-between;
     align-items: center;
     gap: 1rem;
+  }
+
+  .tv-overlay-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 85;
+    background: rgba(2, 6, 23, 0.82);
+    backdrop-filter: blur(6px);
+    display: flex;
+    justify-content: flex-end;
+    align-items: stretch;
+  }
+
+  .tv-settings-drawer {
+    width: min(460px, 92vw);
+    background: #0b1120;
+    border-left: 2px solid rgba(124, 58, 237, 0.45);
+    padding: 1.6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1.25rem;
+    overflow-y: auto;
+    color: #f8fafc;
+  }
+
+  .tv-settings-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  .tv-settings-group h3 {
+    margin: 0;
+    font-size: 0.95rem;
+    color: #cbd5e1;
+  }
+
+  .tv-more-genres-modal {
+    margin: auto;
+    width: min(640px, 92vw);
+    background: #0b1120;
+    border: 2px solid rgba(124, 58, 237, 0.55);
+    border-radius: 18px;
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    color: #f8fafc;
   }
 
   .tv-exit-toast {

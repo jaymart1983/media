@@ -49,7 +49,18 @@
   let actionNotice = $state('');
 
   const visibleGenres = $derived(mediaKind === 'tv' ? tvGenres : movieGenres);
-  const yourLibraryGenres = $derived(mediaKind === 'tv' ? libraryTVGenres : libraryMovieGenres);
+  const quickGenres = $derived.by<{ id: number; name: string; count?: number }[]>(() => {
+    const lib = mediaKind === 'tv' ? libraryTVGenres : libraryMovieGenres;
+    if (lib.length > 0) return lib;
+    return visibleGenres.slice(0, 6);
+  });
+  const remainingGenres = $derived.by<Genre[]>(() => {
+    const shownIds = new Set(quickGenres.map((g) => g.id));
+    return visibleGenres.filter((g) => !shownIds.has(g.id));
+  });
+  const isMoreGenreSelected = $derived(
+    selectedGenre > 0 && remainingGenres.some((g) => g.id === selectedGenre)
+  );
   const isDefaultBrowse = $derived(
     !activeQuery && selectedProvider === 0 && selectedGenre === 0 && pageNum === 1 && releaseFilter === 'current'
   );
@@ -330,25 +341,6 @@
     </div>
 
     <div class="media-toolbar">
-      {#if visibleGenres.length > 0}
-        <select
-          class="mwap-input"
-          style="width:auto;min-height:36px;"
-          aria-label="Filter by genre"
-          value={selectedGenre}
-          onchange={(e) => {
-            selectedGenre = Number((e.currentTarget as HTMLSelectElement).value) || 0;
-            pageNum = 1;
-            void loadDiscover();
-          }}
-        >
-          <option value={0}>All Genres</option>
-          {#each visibleGenres as g (g.id)}
-            <option value={g.id}>{g.name}</option>
-          {/each}
-        </select>
-      {/if}
-
       <select
         class="mwap-input"
         style="width:auto;min-height:36px;"
@@ -391,24 +383,22 @@
     </div>
   {/if}
 
-  {#if yourLibraryGenres.length > 0}
-    <div class="chip-row" role="group" aria-label="Your top library genres">
-      <span style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);margin-right:0.2rem;">
-        Your Genres:
-      </span>
+  {#if quickGenres.length > 0 || remainingGenres.length > 0}
+    <div class="chip-row" role="group" aria-label="Filter by genre">
       <button
         type="button"
         class="chip-btn"
         class:active={selectedGenre === 0}
         onclick={() => {
           selectedGenre = 0;
+          activeQuery = '';
           pageNum = 1;
           void loadDiscover();
         }}
       >
         All
       </button>
-      {#each yourLibraryGenres as lg (lg.id)}
+      {#each quickGenres as lg (lg.id)}
         <button
           type="button"
           class="chip-btn"
@@ -421,9 +411,31 @@
           }}
         >
           <span>{lg.name}</span>
-          <span style="opacity:0.7;font-size:0.74rem;">({lg.count})</span>
+          {#if lg.count}
+            <span style="opacity:0.7;font-size:0.74rem;">({lg.count})</span>
+          {/if}
         </button>
       {/each}
+      {#if remainingGenres.length > 0}
+        <select
+          class="chip-btn chip-more-select"
+          class:active={isMoreGenreSelected}
+          aria-label="More genres"
+          value={isMoreGenreSelected ? selectedGenre : 0}
+          onchange={(e) => {
+            const val = Number((e.currentTarget as HTMLSelectElement).value) || 0;
+            selectedGenre = val;
+            activeQuery = '';
+            pageNum = 1;
+            void loadDiscover();
+          }}
+        >
+          <option value={0}>More ▾</option>
+          {#each remainingGenres as g (g.id)}
+            <option value={g.id}>{g.name}</option>
+          {/each}
+        </select>
+      {/if}
     </div>
   {/if}
 
