@@ -222,6 +222,16 @@
     color: var(--accent-ink);
   }
 
+  .chip-more-select {
+    appearance: none;
+    padding-right: 0.85rem;
+  }
+
+  .chip-more-select option {
+    background: var(--surface);
+    color: var(--text);
+  }
+
   .chip-dot {
     width: 8px;
     height: 8px;
