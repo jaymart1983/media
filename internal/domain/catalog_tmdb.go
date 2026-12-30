@@ -76,9 +76,17 @@ func (p *TMDBProvider) Providers(_ context.Context) []StreamingProvider {
 	return out
 }
 
+// isTMDBBearerToken returns true when the configured credential is a TMDB v4 JWT Read Access Token
+// (contains '.' or exceeds 64 characters), so we authenticate via Authorization: Bearer instead of ?api_key=.
+func isTMDBBearerToken(token string) bool {
+	t := strings.TrimSpace(token)
+	return strings.Contains(t, ".") || len(t) > 64
+}
+
 func (p *TMDBProvider) doGet(ctx context.Context, path string, params url.Values, ttl time.Duration) ([]byte, error) {
 	cfg := p.resolver.Resolve(ctx)
-	if cfg.TMDBAPIKey == "" {
+	token := strings.TrimSpace(cfg.TMDBAPIKey)
+	if token == "" {
 		return nil, fmt.Errorf("TMDB API key not configured")
 	}
 	if params == nil {
@@ -100,14 +108,23 @@ func (p *TMDBProvider) doGet(ctx context.Context, path string, params url.Values
 			reqParams.Add(k, v)
 		}
 	}
-	reqParams.Set("api_key", cfg.TMDBAPIKey)
-	endpoint := p.baseURL + path + "?" + reqParams.Encode()
+	useBearer := isTMDBBearerToken(token)
+	if !useBearer {
+		reqParams.Set("api_key", token)
+	}
+	endpoint := p.baseURL + path
+	if encoded := reqParams.Encode(); encoded != "" {
+		endpoint += "?" + encoded
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
+	if useBearer {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
 		return nil, err
@@ -237,6 +254,41 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 	params := url.Values{}
 	params.Set("page", strconv.Itoa(page))
 	params.Set("language", "en-US")
+
+	// Blockbuster Watchlist Discovery: upcoming/theatrical major releases deduplicated against Plex/Radarr.
+	if section == "blockbusters" {
+		now := time.Now().UTC()
+		params.Set("region", region)
+		params.Set("sort_by", "popularity.desc")
+		params.Set("with_release_type", "2|3")
+		params.Set("primary_release_date.gte", now.AddDate(0, 0, -21).Format("2006-01-02"))
+		params.Set("primary_release_date.lte", now.AddDate(0, 5, 0).Format("2006-01-02"))
+		params.Set("vote_count.gte", "10")
+		if req.GenreID > 0 {
+			params.Set("with_genres", strconv.Itoa(req.GenreID))
+		}
+		raw, err := p.doGet(ctx, "/discover/movie", params, 15*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		var parsed tmdbListResponse
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+		items := make([]DiscoverItem, 0, len(parsed.Results))
+		for _, r := range parsed.Results {
+			items = append(items, r.toDiscoverItem("movie"))
+		}
+		return &DiscoverResult{
+			Section:      "blockbusters",
+			Region:       region,
+			Page:         parsed.Page,
+			TotalPages:   parsed.TotalPages,
+			TotalResults: parsed.TotalResults,
+			Configured:   true,
+			Items:        items,
+		}, nil
+	}
 
 	// When a specific provider or genre is chosen on trending/new, use /discover endpoint.
 	if section == "trending" && req.ProviderID == 0 && req.GenreID == 0 {

@@ -114,12 +114,31 @@ func (a *ArrAcquisitionProvider) StatusSnapshot(ctx context.Context) (*Acquisiti
 	// Radarr
 	if snap.RadarrConfigured {
 		var movies []struct {
-			ID        int    `json:"id"`
-			Title     string `json:"title"`
-			TMDBID    int    `json:"tmdbId"`
-			Monitored bool   `json:"monitored"`
-			HasFile   bool   `json:"hasFile"`
-			Path      string `json:"path"`
+			ID              int    `json:"id"`
+			Title           string `json:"title"`
+			TMDBID          int    `json:"tmdbId"`
+			Monitored       bool   `json:"monitored"`
+			HasFile         bool   `json:"hasFile"`
+			Path            string `json:"path"`
+			Status          string `json:"status"`
+			InCinemas       string `json:"inCinemas"`
+			DigitalRelease  string `json:"digitalRelease"`
+			PhysicalRelease string `json:"physicalRelease"`
+			Runtime         int    `json:"runtime"`
+			MovieFile       *struct {
+				ID           int    `json:"id"`
+				Path         string `json:"path"`
+				RelativePath string `json:"relativePath"`
+				ReleaseGroup string `json:"releaseGroup"`
+				Quality      struct {
+					Quality struct {
+						Name string `json:"name"`
+					} `json:"quality"`
+				} `json:"quality"`
+				MediaInfo struct {
+					VideoCodec string `json:"videoCodec"`
+				} `json:"mediaInfo"`
+			} `json:"movieFile"`
 		}
 		if err := a.arrRequest(ctx, http.MethodGet, cfg.RadarrURL, cfg.RadarrAPIKey, "/api/v3/movie", nil, &movies); err != nil {
 			snap.RadarrError = err.Error()
@@ -128,13 +147,28 @@ func (a *ArrAcquisitionProvider) StatusSnapshot(ctx context.Context) (*Acquisiti
 			snap.RadarrMovieCount = len(movies)
 			for _, m := range movies {
 				st := ArrItemStatus{
-					TMDBID:     m.TMDBID,
-					ExternalID: m.ID,
-					Title:      m.Title,
-					Monitored:  m.Monitored,
-					HasFile:    m.HasFile,
-					Service:    "radarr",
-					Path:       m.Path,
+					TMDBID:          m.TMDBID,
+					ExternalID:      m.ID,
+					Title:           m.Title,
+					Monitored:       m.Monitored,
+					HasFile:         m.HasFile,
+					Service:         "radarr",
+					Path:            m.Path,
+					Status:          m.Status,
+					InCinemas:       m.InCinemas,
+					DigitalRelease:  m.DigitalRelease,
+					PhysicalRelease: m.PhysicalRelease,
+					RuntimeMinutes:  m.Runtime,
+				}
+				if m.MovieFile != nil {
+					st.MovieFileID = m.MovieFile.ID
+					st.FilePath = m.MovieFile.Path
+					if st.FilePath == "" && m.MovieFile.RelativePath != "" {
+						st.FilePath = strings.TrimRight(m.Path, "/") + "/" + m.MovieFile.RelativePath
+					}
+					st.ReleaseGroup = m.MovieFile.ReleaseGroup
+					st.QualityName = m.MovieFile.Quality.Quality.Name
+					st.VideoCodec = strings.ToLower(m.MovieFile.MediaInfo.VideoCodec)
 				}
 				if m.Monitored && !m.HasFile {
 					snap.RadarrMissing++
@@ -316,25 +350,31 @@ func (a *ArrAcquisitionProvider) StatusSnapshot(ctx context.Context) (*Acquisiti
 			}
 			var histResp struct {
 				Result []struct {
-					NZBID  int    `json:"NZBID"`
-					Name   string `json:"Name"`
-					Status string `json:"Status"`
+					NZBID        int    `json:"NZBID"`
+					Name         string `json:"Name"`
+					Status       string `json:"Status"`
+					ParStatus    string `json:"ParStatus"`
+					UnpackStatus string `json:"UnpackStatus"`
 				} `json:"result"`
 			}
 			if err := a.nzbgetRPC(ctx, cfg, "history", []any{false}, &histResp); err == nil {
 				checked := 0
 				for _, h := range histResp.Result {
-					if checked >= 25 {
+					if checked >= 30 {
 						break
 					}
 					checked++
-					if strings.HasPrefix(strings.ToUpper(h.Status), "FAILURE") {
+					stUp := strings.ToUpper(h.Status)
+					parFail := strings.EqualFold(h.ParStatus, "FAILURE")
+					unpackFail := strings.EqualFold(h.UnpackStatus, "FAILURE")
+					if strings.HasPrefix(stUp, "FAILURE") || parFail || unpackFail {
+						reason := fmt.Sprintf("NZBGet history failure: status=%s par=%s unpack=%s", h.Status, h.ParStatus, h.UnpackStatus)
 						snap.QueueProblems = append(snap.QueueProblems, QueueProblem{
 							Service:   "nzbget",
 							ID:        h.NZBID,
 							Title:     h.Name,
 							Status:    h.Status,
-							Reason:    "Failed download in NZBGet history (" + h.Status + ")",
+							Reason:    reason,
 							FixAction: FixActionNZBGetRetry,
 						})
 					}
@@ -497,6 +537,68 @@ func (a *ArrAcquisitionProvider) TriggerRefresh(ctx context.Context, service str
 		_ = a.arrRequest(ctx, http.MethodPost, cfg.SonarrURL, cfg.SonarrAPIKey, "/api/v3/command", map[string]any{"name": "RefreshSeries"}, nil)
 	}
 	return nil
+}
+
+// BlocklistAndReplace deletes a bad/CAM/corrupt release file in Radarr or Sonarr,
+// marks its latest grab history item failed/blocklisted, and immediately triggers a replacement search.
+func (a *ArrAcquisitionProvider) BlocklistAndReplace(ctx context.Context, service string, externalID int, fileID int) (string, error) {
+	cfg := a.resolver.Resolve(ctx)
+	switch service {
+	case "radarr":
+		if cfg.RadarrURL == "" || cfg.RadarrAPIKey == "" {
+			return "", fmt.Errorf("radarr not configured")
+		}
+		if fileID > 0 {
+			_ = a.arrRequest(ctx, http.MethodDelete, cfg.RadarrURL, cfg.RadarrAPIKey, "/api/v3/moviefile/"+strconv.Itoa(fileID), nil, nil)
+		}
+		if externalID > 0 {
+			var hist []struct {
+				ID        int    `json:"id"`
+				EventType string `json:"eventType"`
+			}
+			if err := a.arrRequest(ctx, http.MethodGet, cfg.RadarrURL, cfg.RadarrAPIKey, "/api/v3/history/movie?movieId="+strconv.Itoa(externalID), nil, &hist); err == nil {
+				for _, h := range hist {
+					if strings.EqualFold(h.EventType, "grabbed") {
+						_ = a.arrRequest(ctx, http.MethodPost, cfg.RadarrURL, cfg.RadarrAPIKey, "/api/v3/history/failed/"+strconv.Itoa(h.ID), nil, nil)
+						break
+					}
+				}
+			}
+			if err := a.TriggerSearch(ctx, "radarr", externalID); err != nil {
+				return "", err
+			}
+		}
+		return "Deleted bad file, blocklisted release in Radarr, and triggered replacement search.", nil
+
+	case "sonarr":
+		if cfg.SonarrURL == "" || cfg.SonarrAPIKey == "" {
+			return "", fmt.Errorf("sonarr not configured")
+		}
+		if fileID > 0 {
+			_ = a.arrRequest(ctx, http.MethodDelete, cfg.SonarrURL, cfg.SonarrAPIKey, "/api/v3/episodefile/"+strconv.Itoa(fileID), nil, nil)
+		}
+		if externalID > 0 {
+			var hist []struct {
+				ID        int    `json:"id"`
+				EventType string `json:"eventType"`
+			}
+			if err := a.arrRequest(ctx, http.MethodGet, cfg.SonarrURL, cfg.SonarrAPIKey, "/api/v3/history/series?seriesId="+strconv.Itoa(externalID), nil, &hist); err == nil {
+				for _, h := range hist {
+					if strings.EqualFold(h.EventType, "grabbed") {
+						_ = a.arrRequest(ctx, http.MethodPost, cfg.SonarrURL, cfg.SonarrAPIKey, "/api/v3/history/failed/"+strconv.Itoa(h.ID), nil, nil)
+						break
+					}
+				}
+			}
+			if err := a.TriggerSearch(ctx, "sonarr", externalID); err != nil {
+				return "", err
+			}
+		}
+		return "Deleted bad file, blocklisted release in Sonarr, and triggered replacement search.", nil
+
+	default:
+		return "", fmt.Errorf("unsupported service %q for blocklist & replace", service)
+	}
 }
 
 func (a *ArrAcquisitionProvider) NZBGetAction(ctx context.Context, action string, nzbID int) error {

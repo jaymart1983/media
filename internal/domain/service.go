@@ -135,17 +135,19 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		})
 	}
 
-	// Discover & Requests (Streaming Explorer)
+	// Discover & Requests (Streaming Explorer + Plex Poster Proxy)
 	mux.Handle("GET /api/discover/meta", reqAuth(s.handleDiscoverMeta))
 	mux.Handle("GET /api/discover", reqAuth(s.handleDiscover))
 	mux.Handle("GET /api/discover/{mediaType}/{tmdbId}", reqAuth(s.handleDiscoverDetails))
+	mux.Handle("GET /api/poster", reqAuth(s.handlePosterProxy))
 	mux.Handle("GET /api/requests", reqAuth(s.handleListRequests))
 	mux.Handle("POST /api/requests", reqAuth(s.handleCreateRequest))
 
-	// Transcoder (Native Tdarr Replacement)
+	// Transcoder (Native Tdarr Replacement + Zero-Remux MKV Subtitle Fix)
 	mux.Handle("GET /api/transcode/overview", reqAuth(s.handleTranscodeOverview))
 	mux.Handle("GET /api/transcode/files", reqAuth(s.handleListFiles))
 	mux.Handle("GET /api/transcode/files/{id}", reqAuth(s.handleGetFile))
+	mux.Handle("POST /api/transcode/files/{id}/fix-subtitles", reqAuth(s.handleFixSubtitles))
 	mux.Handle("POST /api/transcode/scan", reqAuth(s.handleScanLibrary))
 	mux.Handle("GET /api/transcode/profiles", reqAuth(s.handleListProfiles))
 	mux.Handle("POST /api/transcode/profiles", reqAuth(s.handleUpsertProfile))
@@ -157,10 +159,11 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	mux.Handle("POST /api/transcode/jobs/{id}/retry", reqAuth(s.handleRetryJob))
 	mux.Handle("POST /api/transcode/worker", reqAuth(s.handleWorkerControl))
 
-	// AI Media Audit
+	// AI Media Audit (Integrity, CAM/TS Contact Sheets, Blocklist & Replace)
 	mux.Handle("GET /api/audit/latest", reqAuth(s.handleAuditLatest))
 	mux.Handle("GET /api/audit/runs", reqAuth(s.handleAuditRuns))
 	mux.Handle("GET /api/audit/runs/{id}", reqAuth(s.handleAuditRunByID))
+	mux.Handle("GET /api/audit/contact-sheet", reqAuth(s.handleAuditContactSheet))
 	mux.Handle("POST /api/audit/run", reqAuth(s.handleAuditRunNow))
 	mux.Handle("POST /api/audit/findings/{id}/fix", reqAuth(s.handleAuditApplyFix))
 
@@ -287,11 +290,101 @@ func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
 		"plex_configured":   s.library.Configured(ctx),
 		"radarr_configured": cfg.RadarrURL != "" && cfg.RadarrAPIKey != "",
 		"sonarr_configured": cfg.SonarrURL != "" && cfg.SonarrAPIKey != "",
+		"plex_web_url":      cfg.PlexWebURL,
+		"radarr_web_url":    cfg.RadarrWebURL,
+		"sonarr_web_url":    cfg.SonarrWebURL,
 		"region":            cfg.TMDBRegion,
 		"providers":         s.catalog.Providers(ctx),
 		"movie_genres":      movieGenres,
 		"tv_genres":         tvGenres,
 	})
+}
+
+func (s *Service) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
+	plexPath := r.URL.Query().Get("path")
+	if strings.TrimSpace(plexPath) == "" {
+		writeJSONError(w, http.StatusBadRequest, "path query parameter required")
+		return
+	}
+	data, contentType, err := s.library.ProxyPoster(r.Context(), plexPath)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Service) handleFixSubtitles(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	f, err := s.store.GetMediaFile(ctx, r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	subs := ExtractSubtitleStreamsFromProbe(f.ProbeJSON)
+	msg, err := FixMKVSubtitleFlags(ctx, "mkvpropedit", f.FilePath, subs)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Re-probe to refresh stored flags
+	if probe, err := s.engine.ProbeFile(ctx, f.FilePath); err == nil && probe != nil {
+		f.ProbeJSON = probe.RawJSON
+		prof, _ := s.store.GetDefaultTranscodeProfile(ctx)
+		flags, needs := ComputeComplianceFlags(f, prof)
+		f.ComplianceFlags = flags
+		f.NeedsTranscode = needs
+		_ = s.store.UpsertMediaFile(ctx, f)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg, "file": f})
+}
+
+func (s *Service) handleAuditContactSheet(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	cfg := s.resolver.Resolve(ctx)
+	mediaRoot := cfg.MediaRoot
+	if mediaRoot == "" {
+		mediaRoot = "/media"
+	}
+
+	var targetPath string
+	var durSec float64
+	if fid := strings.TrimSpace(r.URL.Query().Get("file_id")); fid != "" {
+		f, err := s.store.GetMediaFile(ctx, fid)
+		if err != nil {
+			writeJSONError(w, http.StatusNotFound, "media file not found")
+			return
+		}
+		targetPath = f.FilePath
+		durSec = f.DurationSec
+	} else if rawPath := strings.TrimSpace(r.URL.Query().Get("path")); rawPath != "" {
+		cleanRoot := strings.TrimRight(mediaRoot, "/") + "/"
+		if !strings.HasPrefix(rawPath, cleanRoot) || strings.Contains(rawPath, "..") {
+			writeJSONError(w, http.StatusBadRequest, "path must reside inside MEDIA_ROOT")
+			return
+		}
+		targetPath = rawPath
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "file_id or path required")
+		return
+	}
+
+	jpegBytes, err := GenerateContactSheetJPEG(ctx, "ffmpeg", targetPath, durSec)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(jpegBytes)
 }
 
 func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {

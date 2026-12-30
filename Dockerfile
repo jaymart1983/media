@@ -29,6 +29,7 @@ RUN set -eux; \
       ca-certificates \
       tzdata \
       ffmpeg \
+      mkvtoolnix \
       vainfo; \
     (apt-get install -y --no-install-recommends intel-media-va-driver-non-free || apt-get install -y --no-install-recommends intel-media-va-driver || true); \
     rm -rf /var/lib/apt/lists/*; \

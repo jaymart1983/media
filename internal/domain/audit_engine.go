@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -86,13 +89,19 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 		})
 	}
 
-	// 1. Local library codec & audio compliance checks
+	// 1. Local library codec, audio, subtitle hygiene, CAM/TS, and deep integrity checks
 	stats, _ := e.store.GetTranscodeStats(ctx)
-	nonCompliantFiles, _, _ := e.store.ListMediaFiles(ctx, "needs_transcode", "", 50, 0)
-	for _, f := range nonCompliantFiles {
+	allScannedFiles, _, _ := e.store.ListMediaFiles(ctx, "all", "", 150, 0)
+	subtitleMismatchCount := 0
+	corruptCount := 0
+	camTSCount := 0
+	integrityChecked := 0
+
+	for _, f := range allScannedFiles {
 		hasHEAAC := false
 		hasMissingDef := false
 		hasNonHEVC := false
+		hasSubMismatch := false
 		for _, fl := range f.ComplianceFlags {
 			switch fl {
 			case FlagHEAAC51:
@@ -101,8 +110,55 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 				hasMissingDef = true
 			case FlagNonHEVC:
 				hasNonHEVC = true
+			case FlagSubtitleMismatch:
+				hasSubMismatch = true
 			}
 		}
+
+		// Subtitle hygiene check (forced-English MKV header policy)
+		subs := ExtractSubtitleStreamsFromProbe(f.ProbeJSON)
+		if subNeeds, _, subSummary := EvaluateSubtitleHygiene(subs); subNeeds || hasSubMismatch {
+			subtitleMismatchCount++
+			detail := subSummary
+			if detail == "" {
+				detail = "MKV subtitle default/forced flags diverge from forced-English policy."
+			}
+			addFinding("transcode", "warning",
+				"MKV subtitle flag mismatch: "+f.FileName,
+				detail+" (Zero-remux fix via mkvpropedit.)",
+				f.RelPath, FixActionFixSubtitles, map[string]any{"file_id": f.ID},
+			)
+		}
+
+		// Filename CAM/TS detection + contact sheet preview
+		if isCAM, reason := DetectCAMTSRelease(f.FileName, "", ""); isCAM {
+			camTSCount++
+			addFinding("radarr", "critical",
+				"Suspected CAM/TS release on disk: "+f.FileName,
+				reason+". Inspect 6-frame contact sheet preview or trigger Blocklist & Replace.",
+				f.RelPath, FixActionNone, map[string]any{
+					"file_id":           f.ID,
+					"contact_sheet_url": "/api/audit/contact-sheet?file_id=" + url.QueryEscape(f.ID),
+				},
+			)
+		}
+
+		// Deep file integrity check (existence, sparse/all-zero, ffprobe errors, multi-point ffmpeg decode)
+		if integrityChecked < 20 {
+			if _, statErr := os.Stat(f.FilePath); statErr == nil {
+				integrityChecked++
+				chk := CheckFileIntegrity(ctx, "ffmpeg", "ffprobe", f.FilePath, f.DurationSec, 0)
+				if !chk.Healthy {
+					corruptCount++
+					addFinding("transcode", "critical",
+						"File integrity failure: "+f.FileName,
+						chk.Summary,
+						f.RelPath, FixActionNone, map[string]any{"file_id": f.ID},
+					)
+				}
+			}
+		}
+
 		if hasHEAAC {
 			addFinding("transcode", "critical",
 				"Incompatible HE-AAC 5.1 audio: "+f.FileName,
@@ -202,6 +258,69 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 				"sonarr", FixActionSonarrSearch, map[string]any{"external_id": 0},
 			)
 		}
+
+		// Radarr CAM/TS release-tag + pre-digital release-window + runtime truncation + H.265 upgrade candidates
+		nowUTC := time.Now().UTC()
+		h265Candidates := 0
+		for _, m := range acqSnap.MoviesByTMDB {
+			if !m.HasFile {
+				continue
+			}
+			baseName := filepath.Base(m.FilePath)
+			isCAM, camReason := DetectCAMTSRelease(baseName, m.ReleaseGroup, m.QualityName)
+			isPreDig, preReason := IsPreDigitalRelease(m.Status, m.InCinemas, m.DigitalRelease, m.PhysicalRelease, nowUTC)
+			if isCAM || isPreDig {
+				camTSCount++
+				reason := camReason
+				if reason == "" {
+					reason = preReason
+				} else if preReason != "" {
+					reason += "; " + preReason
+				}
+				payload := map[string]any{
+					"service":     "radarr",
+					"external_id": m.ExternalID,
+					"arr_file_id": m.MovieFileID,
+				}
+				if m.FilePath != "" {
+					payload["contact_sheet_url"] = "/api/audit/contact-sheet?path=" + url.QueryEscape(m.FilePath)
+				}
+				addFinding("radarr", "critical",
+					"Suspected CAM/TS or pre-digital movie: "+m.Title,
+					reason+". Review 6-frame contact sheet or click Blocklist & Replace to grab a proper release.",
+					m.Title, FixActionReplaceRelease, payload,
+				)
+			}
+
+			// Runtime truncation check (< 0.85 of Radarr expected runtime) against local ffprobe index
+			if m.RuntimeMinutes > 15 && m.FilePath != "" {
+				if localFile, err := e.store.GetMediaFileByPath(ctx, m.FilePath); err == nil && localFile != nil && localFile.DurationSec > 0 {
+					ratio := localFile.DurationSec / float64(m.RuntimeMinutes*60)
+					if ratio < 0.85 {
+						corruptCount++
+						addFinding("radarr", "critical",
+							fmt.Sprintf("Truncated movie runtime (%.0f%%): %s", ratio*100, m.Title),
+							fmt.Sprintf("Probed duration %.0fm is under 85%% of expected %dm runtime.", localFile.DurationSec/60.0, m.RuntimeMinutes),
+							m.Title, FixActionReplaceRelease, map[string]any{
+								"service":     "radarr",
+								"external_id": m.ExternalID,
+								"arr_file_id": m.MovieFileID,
+							},
+						)
+					}
+				}
+			}
+
+			// H.265 upgrade candidate lookup in Radarr
+			if m.VideoCodec != "" && !strings.Contains(m.VideoCodec, "265") && !strings.Contains(m.VideoCodec, "hevc") && h265Candidates < 10 {
+				h265Candidates++
+				addFinding("radarr", "info",
+					fmt.Sprintf("H.265 upgrade candidate (%s): %s", strings.ToUpper(m.VideoCodec), m.Title),
+					"Tracked Radarr movie is non-HEVC. Search Radarr for an HEVC release or transcode locally via Intel QSV.",
+					m.Title, FixActionRadarrSearch, map[string]any{"external_id": m.ExternalID},
+				)
+			}
+		}
 	}
 
 	// Tally counts
@@ -216,12 +335,15 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 	}
 
 	metrics := map[string]any{
-		"total_files":            stats.TotalFiles,
-		"needs_transcode_count":  stats.NeedsTranscodeCount,
-		"he_aac_51_count":        stats.HEAAC51Count,
-		"missing_default_count":  stats.MissingDefaultCount,
-		"non_hevc_count":         stats.NonHEVCCount,
-		"total_bytes_saved":      stats.TotalBytesSaved,
+		"total_files":             stats.TotalFiles,
+		"needs_transcode_count":   stats.NeedsTranscodeCount,
+		"he_aac_51_count":         stats.HEAAC51Count,
+		"missing_default_count":   stats.MissingDefaultCount,
+		"non_hevc_count":          stats.NonHEVCCount,
+		"subtitle_mismatch_count": subtitleMismatchCount,
+		"cam_ts_count":            camTSCount,
+		"corrupt_count":           corruptCount,
+		"total_bytes_saved":       stats.TotalBytesSaved,
 		"plex_configured":        plexHealth.Configured,
 		"plex_reachable":         plexHealth.Reachable,
 		"plex_total_items":       plexHealth.TotalItems,
@@ -448,6 +570,35 @@ func (e *MediaAuditEngine) ApplyFix(ctx context.Context, finding *AuditFinding, 
 		}
 		res.Success = true
 		res.Message = fmt.Sprintf("Queued transcode fix job %s (%s).", jobs[0].ID[:8], jobs[0].PlannedAction)
+
+	case FixActionFixSubtitles:
+		fid := payloadStr("file_id")
+		if fid == "" {
+			return nil, fmt.Errorf("finding missing file_id for subtitle fix")
+		}
+		f, err := e.store.GetMediaFile(ctx, fid)
+		if err != nil {
+			return nil, err
+		}
+		subs := ExtractSubtitleStreamsFromProbe(f.ProbeJSON)
+		msg, err := FixMKVSubtitleFlags(ctx, "mkvpropedit", f.FilePath, subs)
+		if err != nil {
+			return nil, err
+		}
+		res.Success = true
+		res.Message = msg
+
+	case FixActionReplaceRelease:
+		svcName := payloadStr("service")
+		if svcName == "" {
+			svcName = "radarr"
+		}
+		msg, err := e.acquisition.BlocklistAndReplace(ctx, svcName, payloadInt("external_id"), payloadInt("arr_file_id"))
+		if err != nil {
+			return nil, err
+		}
+		res.Success = true
+		res.Message = msg
 
 	case FixActionSonarrSearch:
 		if err := e.acquisition.TriggerSearch(ctx, "sonarr", payloadInt("external_id")); err != nil {

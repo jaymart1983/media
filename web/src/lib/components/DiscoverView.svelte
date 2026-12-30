@@ -9,7 +9,8 @@
     type TitleDetails
   } from '$lib/media.svelte';
 
-  let section = $state<'trending' | 'new' | 'movies' | 'tv'>('trending');
+  let section = $state<'trending' | 'new' | 'blockbusters' | 'movies' | 'tv'>('trending');
+  let hideInLibrary = $state(false);
   let selectedProvider = $state<number>(0);
   let selectedGenre = $state<number>(0);
   let region = $state('US');
@@ -38,6 +39,11 @@
   let requestFeedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
 
   const visibleGenres = $derived(section === 'tv' ? tvGenres : movieGenres);
+  const displayedItems = $derived.by(() => {
+    const items = result?.items || [];
+    if (!hideInLibrary) return items;
+    return items.filter((it) => it.local_status === 'not_in_library');
+  });
 
   async function loadMeta() {
     try {
@@ -83,7 +89,7 @@
     }
   }
 
-  function selectSection(next: 'trending' | 'new' | 'movies' | 'tv') {
+  function selectSection(next: 'trending' | 'new' | 'blockbusters' | 'movies' | 'tv') {
     section = next;
     activeQuery = '';
     searchInput = '';
@@ -221,6 +227,9 @@
       <button type="button" class:active={section === 'new' && !activeQuery} onclick={() => selectSection('new')}>
         New on Streaming
       </button>
+      <button type="button" class:active={section === 'blockbusters' && !activeQuery} onclick={() => selectSection('blockbusters')}>
+        Blockbusters
+      </button>
       <button type="button" class:active={section === 'movies' && !activeQuery} onclick={() => selectSection('movies')}>
         Movies
       </button>
@@ -264,6 +273,11 @@
         <option value="GB">UK</option>
         <option value="AU">AU</option>
       </select>
+
+      <label style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.82rem;color:var(--text-muted);">
+        <input type="checkbox" bind:checked={hideInLibrary} />
+        <span>Only missing</span>
+      </label>
     </div>
   </div>
 
@@ -321,9 +335,9 @@
         </div>
       {/each}
     </div>
-  {:else if result && result.items.length > 0}
+  {:else if result && displayedItems.length > 0}
     <div class="poster-grid">
-      {#each result.items as item (`${item.media_type}-${item.tmdb_id}`)}
+      {#each displayedItems as item (`${item.media_type}-${item.tmdb_id}`)}
         {@const st = localStatusMeta(item.local_status)}
         <button type="button" class="poster-card" onclick={() => void openDetails(item)}>
           <div class="poster-media">

@@ -21,6 +21,7 @@ type LibraryProvider interface {
 	Health(ctx context.Context) LibraryHealth
 	Inventory(ctx context.Context) (*LibraryInventory, error)
 	RefreshLibrary(ctx context.Context, sectionKey string) error
+	ProxyPoster(ctx context.Context, plexPath string) ([]byte, string, error)
 }
 
 // AcquisitionProvider abstracts title requests, downloaders, and *arr queues.
@@ -33,6 +34,7 @@ type AcquisitionProvider interface {
 	RequestTitle(ctx context.Context, req RequestTitleInput) (*RequestTitleResult, error)
 	TriggerSearch(ctx context.Context, service string, externalID int) error
 	TriggerRefresh(ctx context.Context, service string, path string) error
+	BlocklistAndReplace(ctx context.Context, service string, externalID int, fileID int) (string, error)
 	NZBGetAction(ctx context.Context, action string, nzbID int) error
 }
 

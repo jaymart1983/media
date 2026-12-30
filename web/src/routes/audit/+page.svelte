@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { apiFetch } from '@mwap/ui';
+  import { apiFetch, Dialog } from '@mwap/ui';
   import { mediaStore, type AuditFinding, type AuditRun } from '$lib/media.svelte';
 
   let currentRun = $state<AuditRun | null>(null);
@@ -9,6 +9,21 @@
   let running = $state(false);
   let fixingId = $state('');
   let notice = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  let contactSheetOpen = $state(false);
+  let contactSheetTitle = $state('');
+  let contactSheetUrl = $state('');
+
+  interface RecentPlexItem {
+    rating_key: string;
+    title: string;
+    year?: number;
+    poster_url?: string;
+  }
+
+  const recentPlexItems = $derived.by<RecentPlexItem[]>(() => {
+    const raw = currentRun?.metrics?.plex_recently_added;
+    return Array.isArray(raw) ? (raw as RecentPlexItem[]) : [];
+  });
 
   const filteredFindings = $derived(
     findings.filter((f) => categoryFilter === 'all' || f.category === categoryFilter)
@@ -88,6 +103,10 @@
     switch (action) {
       case 'queue_transcode':
         return 'Queue Transcode Fix';
+      case 'fix_subtitles':
+        return 'Fix MKV Subtitles';
+      case 'act_replace':
+        return 'Blocklist & Replace';
       case 'sonarr_search':
         return 'Trigger Sonarr Search';
       case 'radarr_search':
@@ -101,6 +120,17 @@
       default:
         return '';
     }
+  }
+
+  function findingContactSheet(f: AuditFinding): string {
+    const raw = f.fix_payload?.contact_sheet_url;
+    return typeof raw === 'string' ? raw : '';
+  }
+
+  function openContactSheet(f: AuditFinding) {
+    contactSheetTitle = f.title;
+    contactSheetUrl = findingContactSheet(f);
+    contactSheetOpen = true;
   }
 
   function sevTone(sev: string): 'danger' | 'warn' | 'info' {
@@ -194,13 +224,40 @@
       </div>
 
       <div class="stat-card">
-        <span class="stat-label">Codec Compliance</span>
+        <span class="stat-label">Codec &amp; Hygiene</span>
         <span class="stat-value">{metricNum('needs_transcode_count')} flagged</span>
         <span class="stat-sub">
-          {metricNum('he_aac_51_count')} HE-AAC 5.1 · {metricNum('missing_default_count')} no default eng · {metricNum('non_hevc_count')} non-HEVC
+          {metricNum('he_aac_51_count')} HE-AAC 5.1 · {metricNum('subtitle_mismatch_count')} MKV subs · {metricNum('cam_ts_count')} CAM/TS · {metricNum('corrupt_count')} integrity
         </span>
       </div>
     </div>
+
+    {#if recentPlexItems.length > 0}
+      <div class="mwap-card" style="padding:0.9rem 1rem;display:flex;flex-direction:column;gap:0.55rem;">
+        <div class="stat-label">Recently Added on Plex (Server-Proxied Artwork)</div>
+        <div style="display:flex;gap:0.65rem;overflow-x:auto;padding-bottom:0.2rem;">
+          {#each recentPlexItems as item (item.rating_key)}
+            <div style="flex:0 0 96px;display:flex;flex-direction:column;gap:0.25rem;">
+              {#if item.poster_url}
+                <img
+                  src={item.poster_url}
+                  alt={item.title}
+                  loading="lazy"
+                  style="width:96px;height:140px;object-fit:cover;border-radius:8px;border:1px solid var(--border);"
+                />
+              {:else}
+                <div style="width:96px;height:140px;border-radius:8px;background:var(--surface-2);display:grid;place-items:center;font-size:0.7rem;padding:0.35rem;text-align:center;">
+                  {item.title}
+                </div>
+              {/if}
+              <span style="font-size:0.74rem;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                {item.title}
+              </span>
+            </div>
+          {/each}
+        </div>
+      </div>
+    {/if}
 
     <article class="mwap-card" style="padding:1.15rem;display:flex;flex-direction:column;gap:0.75rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
@@ -269,21 +326,39 @@
               <p style="margin:0;font-size:0.86rem;color:var(--text-muted);">{f.detail}</p>
             </div>
 
-            {#if f.fix_action && f.fix_action !== 'none' && !f.resolved}
-              <button
-                type="button"
-                class="mwap-btn mwap-btn-primary"
-                disabled={fixingId === f.id}
-                onclick={() => void applyFix(f)}
-              >
-                {fixingId === f.id ? 'Applying…' : fixLabel(f.fix_action)}
-              </button>
-            {/if}
+            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+              {#if findingContactSheet(f)}
+                <button type="button" class="mwap-btn" onclick={() => openContactSheet(f)}>
+                  6-Frame Preview
+                </button>
+              {/if}
+              {#if f.fix_action && f.fix_action !== 'none' && !f.resolved}
+                <button
+                  type="button"
+                  class="mwap-btn mwap-btn-primary"
+                  disabled={fixingId === f.id}
+                  onclick={() => void applyFix(f)}
+                >
+                  {fixingId === f.id ? 'Applying…' : fixLabel(f.fix_action)}
+                </button>
+              {/if}
+            </div>
           </div>
         {/each}
       {/if}
     </div>
   {/if}
+
+  <Dialog open={contactSheetOpen} title={contactSheetTitle || 'CAM/TS Visual Inspection'} onClose={() => (contactSheetOpen = false)}>
+    {#if contactSheetUrl}
+      <div style="display:flex;flex-direction:column;gap:0.65rem;">
+        <p style="margin:0;font-size:0.86rem;color:var(--text-muted);">
+          6-frame ffmpeg contact sheet sampled across 10%–85% of the video for visual CAM/TS/watermark verification.
+        </p>
+        <img src={contactSheetUrl} alt="6-frame contact sheet preview" style="width:100%;border-radius:10px;border:1px solid var(--border);" />
+      </div>
+    {/if}
+  </Dialog>
 
   {#if history.length > 0}
     <section class="mwap-card" style="padding:1rem;">

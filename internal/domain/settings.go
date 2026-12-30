@@ -22,17 +22,20 @@ type settingSpec struct {
 }
 
 var integrationSettingSpecs = []settingSpec{
-	{Key: "tmdb_api_key", Label: "TMDB API Key", Group: "Streaming Explorer (TMDB)", EnvVars: []string{"TMDB_API_KEY", "MEDIA_TMDB_API_KEY"}, IsSecret: true, Placeholder: "TMDB v3 API key"},
+	{Key: "tmdb_api_key", Label: "TMDB API Key or v4 Bearer Token", Group: "Streaming Explorer (TMDB)", EnvVars: []string{"TMDB_API_KEY", "MEDIA_TMDB_API_KEY"}, IsSecret: true, Placeholder: "TMDB v3 API key or v4 JWT Read Access Token"},
 	{Key: "tmdb_region", Label: "Watch Provider Region", Group: "Streaming Explorer (TMDB)", EnvVars: []string{"TMDB_REGION"}, Default: "US", IsSecret: false, Placeholder: "US"},
 
 	{Key: "plex_url", Label: "Plex Base URL", Group: "Library (Plex)", EnvVars: []string{"PLEX_URL", "MEDIA_PLEX_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:32400"},
 	{Key: "plex_token", Label: "Plex X-Plex-Token", Group: "Library (Plex)", EnvVars: []string{"PLEX_TOKEN", "MEDIA_PLEX_TOKEN"}, IsSecret: true, Placeholder: "Plex token"},
+	{Key: "plex_web_url", Label: "Plex Web UI URL (optional deep links)", Group: "Library (Plex)", EnvVars: []string{"PLEX_WEB_URL"}, IsSecret: false, Placeholder: "https://app.plex.tv"},
 
 	{Key: "radarr_url", Label: "Radarr Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_URL", "MEDIA_RADARR_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:7878"},
 	{Key: "radarr_api_key", Label: "Radarr API Key", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_API_KEY", "MEDIA_RADARR_API_KEY"}, IsSecret: true, Placeholder: "Radarr API key"},
+	{Key: "radarr_web_url", Label: "Radarr Web UI URL (optional deep links)", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_WEB_URL"}, IsSecret: false, Placeholder: "http://localhost:7878"},
 
 	{Key: "sonarr_url", Label: "Sonarr Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_URL", "MEDIA_SONARR_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:8989"},
 	{Key: "sonarr_api_key", Label: "Sonarr API Key", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_API_KEY", "MEDIA_SONARR_API_KEY"}, IsSecret: true, Placeholder: "Sonarr API key"},
+	{Key: "sonarr_web_url", Label: "Sonarr Web UI URL (optional deep links)", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_WEB_URL"}, IsSecret: false, Placeholder: "http://localhost:8989"},
 
 	{Key: "nzbget_url", Label: "NZBGet Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_URL", "MEDIA_NZBGET_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:6789"},
 	{Key: "nzbget_username", Label: "NZBGet Username", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_USERNAME", "MEDIA_NZBGET_USERNAME"}, IsSecret: false, Placeholder: "nzbget"},
@@ -146,10 +149,13 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 		TMDBRegion:           strings.ToUpper(get("tmdb_region")),
 		PlexURL:              strings.TrimRight(get("plex_url"), "/"),
 		PlexToken:            get("plex_token"),
+		PlexWebURL:           strings.TrimRight(get("plex_web_url"), "/"),
 		SonarrURL:            strings.TrimRight(get("sonarr_url"), "/"),
 		SonarrAPIKey:         get("sonarr_api_key"),
+		SonarrWebURL:         strings.TrimRight(get("sonarr_web_url"), "/"),
 		RadarrURL:            strings.TrimRight(get("radarr_url"), "/"),
 		RadarrAPIKey:         get("radarr_api_key"),
+		RadarrWebURL:         strings.TrimRight(get("radarr_web_url"), "/"),
 		NZBGetURL:            strings.TrimRight(get("nzbget_url"), "/"),
 		NZBGetUsername:       get("nzbget_username"),
 		NZBGetPassword:       get("nzbget_password"),
@@ -285,11 +291,19 @@ func (r *SettingsResolver) TestIntegrations(ctx context.Context, httpClient *htt
 	cfg := r.Resolve(ctx)
 	results := make([]IntegrationTestResult, 0, 5)
 
-	// 1. TMDB
+	// 1. TMDB (supports both v4 JWT Bearer token and v3 api_key)
 	if cfg.TMDBAPIKey == "" {
 		results = append(results, IntegrationTestResult{Service: "tmdb", Configured: false, OK: false, Message: "TMDB API key not set"})
 	} else {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.themoviedb.org/3/configuration?api_key="+cfg.TMDBAPIKey, nil)
+		endpoint := tmdbDefaultBaseURL + "/configuration"
+		if !isTMDBBearerToken(cfg.TMDBAPIKey) {
+			endpoint += "?api_key=" + cfg.TMDBAPIKey
+		}
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		req.Header.Set("Accept", "application/json")
+		if isTMDBBearerToken(cfg.TMDBAPIKey) {
+			req.Header.Set("Authorization", "Bearer "+cfg.TMDBAPIKey)
+		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
 			results = append(results, IntegrationTestResult{Service: "tmdb", Configured: true, OK: false, Message: err.Error()})
@@ -298,7 +312,11 @@ func (r *SettingsResolver) TestIntegrations(ctx context.Context, httpClient *htt
 			ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 			msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
 			if ok {
-				msg = "Connected to TMDB v3 API"
+				if isTMDBBearerToken(cfg.TMDBAPIKey) {
+					msg = "Connected to TMDB API (v4 Bearer auth)"
+				} else {
+					msg = "Connected to TMDB API (v3 key auth)"
+				}
 			}
 			results = append(results, IntegrationTestResult{Service: "tmdb", Configured: true, OK: ok, Message: msg})
 		}

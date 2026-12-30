@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -126,6 +128,8 @@ func (p *PlexLibraryProvider) Inventory(ctx context.Context) (*LibraryInventory,
 					Title     string `json:"title"`
 					Year      int    `json:"year"`
 					AddedAt   int64  `json:"addedAt"`
+					Duration  int64  `json:"duration"`
+					Thumb     string `json:"thumb"`
 					Guid      []struct {
 						ID string `json:"id"`
 					} `json:"Guid"`
@@ -148,12 +152,19 @@ func (p *PlexLibraryProvider) Inventory(ctx context.Context) (*LibraryInventory,
 			mt = "tv"
 		}
 		for _, md := range itemsResp.MediaContainer.Metadata {
+			posterProxy := ""
+			if strings.HasPrefix(md.Thumb, "/") {
+				posterProxy = "/api/poster?path=" + url.QueryEscape(md.Thumb)
+			}
 			item := LibraryItem{
-				RatingKey: md.RatingKey,
-				Title:     md.Title,
-				Year:      md.Year,
-				Type:      mt,
-				AddedAt:   md.AddedAt,
+				RatingKey:       md.RatingKey,
+				Title:           md.Title,
+				Year:            md.Year,
+				Type:            mt,
+				AddedAt:         md.AddedAt,
+				DurationMinutes: int(md.Duration / 60000),
+				ThumbPath:       md.Thumb,
+				PosterURL:       posterProxy,
 			}
 			for _, g := range md.Guid {
 				if strings.HasPrefix(g.ID, "tmdb://") {
@@ -183,17 +194,24 @@ func (p *PlexLibraryProvider) Inventory(ctx context.Context) (*LibraryInventory,
 				Year      int    `json:"year"`
 				Type      string `json:"type"`
 				AddedAt   int64  `json:"addedAt"`
+				Thumb     string `json:"thumb"`
 			} `json:"Metadata"`
 		} `json:"MediaContainer"`
 	}
 	if err := p.doJSON(ctx, "/library/recentlyAdded?X-Plex-Container-Start=0&X-Plex-Container-Size=10", &recentResp); err == nil {
 		for _, md := range recentResp.MediaContainer.Metadata {
+			posterProxy := ""
+			if strings.HasPrefix(md.Thumb, "/") {
+				posterProxy = "/api/poster?path=" + url.QueryEscape(md.Thumb)
+			}
 			inv.Health.RecentlyAdded = append(inv.Health.RecentlyAdded, LibraryItem{
 				RatingKey: md.RatingKey,
 				Title:     md.Title,
 				Year:      md.Year,
 				Type:      md.Type,
 				AddedAt:   md.AddedAt,
+				ThumbPath: md.Thumb,
+				PosterURL: posterProxy,
 			})
 		}
 	}
@@ -209,4 +227,38 @@ func (p *PlexLibraryProvider) RefreshLibrary(ctx context.Context, sectionKey str
 		return p.doJSON(ctx, "/library/sections/"+sectionKey+"/refresh", nil)
 	}
 	return p.doJSON(ctx, "/library/sections/all/refresh", nil)
+}
+
+// ProxyPoster fetches a Plex artwork asset server-side using X-Plex-Token so the token never reaches the browser.
+func (p *PlexLibraryProvider) ProxyPoster(ctx context.Context, plexPath string) ([]byte, string, error) {
+	cfg := p.resolver.Resolve(ctx)
+	if cfg.PlexURL == "" || cfg.PlexToken == "" {
+		return nil, "", fmt.Errorf("plex not configured")
+	}
+	clean := strings.TrimSpace(plexPath)
+	if !strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "//") || strings.Contains(clean, "..") || strings.ContainsAny(clean, "\r\n") {
+		return nil, "", fmt.Errorf("invalid plex poster path")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.PlexURL+clean, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("X-Plex-Token", cfg.PlexToken)
+	resp, err := p.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("plex poster HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20))
+	if err != nil {
+		return nil, "", err
+	}
+	ct := resp.Header.Get("Content-Type")
+	if !strings.HasPrefix(strings.ToLower(ct), "image/") {
+		ct = "image/jpeg"
+	}
+	return data, ct, nil
 }

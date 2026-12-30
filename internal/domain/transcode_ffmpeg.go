@@ -51,6 +51,9 @@ func (e *FFmpegTranscodeEngine) Capabilities(ctx context.Context) TranscodeCapab
 	if _, err := exec.LookPath(e.ffprobeBin); err == nil {
 		caps.FFprobeAvailable = true
 	}
+	if _, err := exec.LookPath("mkvpropedit"); err == nil {
+		caps.MkvpropeditAvailable = true
+	}
 
 	if e.driOverride != nil {
 		caps.DRIAvailable = *e.driOverride
@@ -135,15 +138,17 @@ func ParseFFprobeJSON(raw []byte) (*ProbeResult, error) {
 	sz, _ := strconv.ParseInt(parsed.Format.Size, 10, 64)
 
 	res := &ProbeResult{
-		Container:      parsed.Format.FormatName,
-		SizeBytes:      sz,
-		DurationSec:    dur,
-		AudioDefaultOK: true,
-		AudioStreams:   make([]AudioStreamInfo, 0),
-		RawJSON:        rawMap,
+		Container:       parsed.Format.FormatName,
+		SizeBytes:       sz,
+		DurationSec:     dur,
+		AudioDefaultOK:  true,
+		AudioStreams:    make([]AudioStreamInfo, 0),
+		SubtitleStreams: make([]SubtitleStreamInfo, 0),
+		RawJSON:         rawMap,
 	}
 
 	audioIdx := 0
+	subIdx := 0
 	for _, st := range parsed.Streams {
 		switch st.CodecType {
 		case "video":
@@ -182,6 +187,22 @@ func ParseFFprobeJSON(raw []byte) (*ProbeResult, error) {
 			}
 			res.AudioStreams = append(res.AudioStreams, info)
 			audioIdx++
+		case "subtitle":
+			lang := strings.ToLower(strings.TrimSpace(st.Tags["language"]))
+			title := strings.TrimSpace(st.Tags["title"])
+			titleLower := strings.ToLower(title)
+			sub := SubtitleStreamInfo{
+				StreamIndex: st.Index,
+				SubIndex:    subIdx,
+				Codec:       strings.ToLower(st.CodecName),
+				Language:    lang,
+				Title:       title,
+				IsDefault:   st.Disposition["default"] == 1,
+				IsForced:    st.Disposition["forced"] == 1,
+				IsSDH:       st.Disposition["hearing_impaired"] == 1 || strings.Contains(titleLower, "sdh"),
+			}
+			res.SubtitleStreams = append(res.SubtitleStreams, sub)
+			subIdx++
 		}
 	}
 
@@ -264,6 +285,14 @@ func ComputeComplianceFlags(file *MediaFile, profile *TranscodeProfile) ([]strin
 
 	if len(file.AudioStreams) > 0 && !file.AudioDefaultOK {
 		flags = append(flags, FlagMissingDefaultAudio)
+	}
+	if isCAM, _ := DetectCAMTSRelease(file.FileName, "", ""); isCAM {
+		flags = append(flags, FlagSuspectedCAM)
+	}
+	if subs := ExtractSubtitleStreamsFromProbe(file.ProbeJSON); len(subs) > 0 {
+		if subMismatch, _, _ := EvaluateSubtitleHygiene(subs); subMismatch {
+			flags = append(flags, FlagSubtitleMismatch)
+		}
 	}
 
 	needs := false
