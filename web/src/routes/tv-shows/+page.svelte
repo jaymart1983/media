@@ -2,9 +2,11 @@
   import { page } from '$app/state';
   import { apiFetch, Dialog } from '@mwap/ui';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
+  import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
     formatBytes,
     formatDuration,
+    mediaStore,
     type CinemaLibraryItem,
     type TVShowGroup
   } from '$lib/media.svelte';
@@ -12,7 +14,6 @@
   let shows = $state<TVShowGroup[]>([]);
   let search = $state('');
   let loading = $state(true);
-  let indexing = $state(false);
   let selectedShow = $state<TVShowGroup | null>(null);
   let activeSeasonIdx = $state(0);
   let modalOpen = $state(false);
@@ -33,13 +34,7 @@
   }
 
   async function reindex() {
-    indexing = true;
-    try {
-      await apiFetch('/api/library/index?sync=1', { method: 'POST' });
-      await loadTV();
-    } finally {
-      indexing = false;
-    }
+    await mediaStore.startLibraryScan(false);
   }
 
   function openShow(show: TVShowGroup) {
@@ -98,24 +93,35 @@
     >
       <input class="mwap-input" placeholder="Search TV shows…" bind:value={search} />
       <button type="submit" class="mwap-btn">Search</button>
-      <button type="button" class="mwap-btn" disabled={indexing} onclick={() => void reindex()}>
-        {indexing ? 'Scanning…' : 'Scan Library'}
+      <button
+        type="button"
+        class="mwap-btn"
+        disabled={Boolean(mediaStore.libraryScan?.running)}
+        onclick={() => void reindex()}
+      >
+        {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Library'}
       </button>
     </form>
   </header>
+
+  <LibraryScanBanner onRefresh={() => void loadTV()} />
 
   {#if loading}
     <p style="color:var(--text-muted);">Loading TV library…</p>
   {:else if shows.length === 0}
     <div class="mwap-card" style="padding:1.5rem;text-align:center;display:grid;gap:0.75rem;justify-items:center;">
       <p style="margin:0;color:var(--text-muted);">
-        No TV shows indexed yet. Click <strong>Scan Library</strong> or grab shows in <a href="/discover">Discover</a>.
+        No TV shows indexed yet. Click <strong>Scan Local Library</strong> to index your <code>/media</code> folders in the background.
       </p>
       <div style="display:flex;gap:0.5rem;">
-        <button type="button" class="mwap-btn mwap-btn-primary" disabled={indexing} onclick={() => void reindex()}>
-          Scan Local Library
+        <button
+          type="button"
+          class="mwap-btn mwap-btn-primary"
+          disabled={Boolean(mediaStore.libraryScan?.running)}
+          onclick={() => void reindex()}
+        >
+          {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
         </button>
-        <a href="/discover" class="mwap-btn">Open Discover</a>
       </div>
     </div>
   {:else}

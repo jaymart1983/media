@@ -1,11 +1,14 @@
 <script lang="ts">
   import { apiFetch, Dialog } from '@mwap/ui';
   import {
+    discoverCache,
     localStatusMeta,
     mediaStore,
     type DiscoverItem,
+    type DiscoverMetaResponse,
     type DiscoverResult,
     type Genre,
+    type LibraryGenreStat,
     type StreamingProvider,
     type TitleDetails
   } from '$lib/media.svelte';
@@ -23,6 +26,8 @@
   let providers = $state<StreamingProvider[]>([]);
   let movieGenres = $state<Genre[]>([]);
   let tvGenres = $state<Genre[]>([]);
+  let libraryMovieGenres = $state<LibraryGenreStat[]>([]);
+  let libraryTVGenres = $state<LibraryGenreStat[]>([]);
   let metaLoaded = $state(false);
   let tmdbConfigured = $state(true);
 
@@ -40,48 +45,77 @@
   let actionFeedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
 
   const visibleGenres = $derived(mediaKind === 'tv' ? tvGenres : movieGenres);
+  const yourLibraryGenres = $derived(mediaKind === 'tv' ? libraryTVGenres : libraryMovieGenres);
   const displayedItems = $derived.by(() => {
     const items = result?.items || [];
     if (!hideInLibrary) return items;
     return items.filter((it) => it.local_status === 'not_in_library');
   });
 
+  function applyMeta(m: DiscoverMetaResponse) {
+    tmdbConfigured = m.tmdb_configured;
+    if (m.region) region = m.region;
+    providers = m.providers || [];
+    movieGenres = m.movie_genres || [];
+    tvGenres = m.tv_genres || [];
+    libraryMovieGenres = m.library_movie_genres || [];
+    libraryTVGenres = m.library_tv_genres || [];
+    metaLoaded = true;
+  }
+
   async function loadMeta() {
+    const cached = discoverCache.getMeta();
+    if (cached) {
+      applyMeta(cached.data);
+      if (!cached.stale) return;
+    }
     try {
-      const m = await apiFetch<{
-        tmdb_configured: boolean;
-        region: string;
-        providers: StreamingProvider[];
-        movie_genres: Genre[];
-        tv_genres: Genre[];
-      }>('/api/discover/meta');
-      tmdbConfigured = m.tmdb_configured;
-      if (m.region) region = m.region;
-      providers = m.providers || [];
-      movieGenres = m.movie_genres || [];
-      tvGenres = m.tv_genres || [];
+      const m = await apiFetch<DiscoverMetaResponse>('/api/discover/meta');
+      discoverCache.setMeta(m);
+      applyMeta(m);
     } catch {
-      // ignore
-    } finally {
       metaLoaded = true;
     }
   }
 
   async function loadDiscover() {
+    const params = new URLSearchParams();
+    params.set('media_type', mediaKind);
+    params.set('release', releaseFilter);
+    params.set('region', region);
+    params.set('page', String(pageNum));
+    if (selectedProvider > 0) params.set('provider', String(selectedProvider));
+    if (selectedGenre > 0) params.set('genre', String(selectedGenre));
+    if (activeQuery.trim()) params.set('q', activeQuery.trim());
+
+    const cacheKey = params.toString();
+    const cached = discoverCache.getResult(cacheKey);
+    if (cached) {
+      result = cached.data;
+      tmdbConfigured = cached.data.configured;
+      loading = false;
+      errorMsg = '';
+      if (!cached.stale) return;
+      // Silent background SWR revalidation (zero spinner)
+      void apiFetch<DiscoverResult>(`/api/discover?${cacheKey}`)
+        .then((fresh) => {
+          discoverCache.setResult(cacheKey, fresh);
+          if (cacheKey === params.toString()) {
+            result = fresh;
+            tmdbConfigured = fresh.configured;
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
     loading = true;
     errorMsg = '';
     try {
-      const params = new URLSearchParams();
-      params.set('media_type', mediaKind);
-      params.set('release', releaseFilter);
-      params.set('region', region);
-      params.set('page', String(pageNum));
-      if (selectedProvider > 0) params.set('provider', String(selectedProvider));
-      if (selectedGenre > 0) params.set('genre', String(selectedGenre));
-      if (activeQuery.trim()) params.set('q', activeQuery.trim());
-
-      result = await apiFetch<DiscoverResult>(`/api/discover?${params.toString()}`);
-      tmdbConfigured = result.configured;
+      const fresh = await apiFetch<DiscoverResult>(`/api/discover?${cacheKey}`);
+      discoverCache.setResult(cacheKey, fresh);
+      result = fresh;
+      tmdbConfigured = fresh.configured;
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : 'Failed to load catalog';
     } finally {
@@ -127,15 +161,33 @@
 
   async function openDetails(item: DiscoverItem) {
     modalOpen = true;
-    detailLoading = true;
     detailError = '';
-    details = null;
     trailerPlaying = false;
     actionFeedback = null;
+    const key = `${item.media_type}:${item.tmdb_id}`;
+    const cached = discoverCache.getDetails(key);
+    if (cached) {
+      details = cached.data;
+      detailLoading = false;
+      if (!cached.stale) return;
+      void apiFetch<TitleDetails>(`/api/discover/${encodeURIComponent(item.media_type)}/${item.tmdb_id}`)
+        .then((fresh) => {
+          discoverCache.setDetails(key, fresh);
+          if (details?.tmdb_id === fresh.tmdb_id && details?.media_type === fresh.media_type) {
+            details = fresh;
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    detailLoading = true;
+    details = null;
     try {
-      details = await apiFetch<TitleDetails>(
+      const fresh = await apiFetch<TitleDetails>(
         `/api/discover/${encodeURIComponent(item.media_type)}/${item.tmdb_id}`
       );
+      discoverCache.setDetails(key, fresh);
+      details = fresh;
     } catch (e) {
       detailError = e instanceof Error ? e.message : 'Failed to load title details';
     } finally {
@@ -327,6 +379,42 @@
         >
           <span class="chip-dot" style="background:{prov.color};"></span>
           <span>{prov.name}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
+
+  {#if yourLibraryGenres.length > 0}
+    <div class="chip-row" role="group" aria-label="Your top library genres">
+      <span style="font-size:0.78rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-muted);margin-right:0.2rem;">
+        Your Genres:
+      </span>
+      <button
+        type="button"
+        class="chip-btn"
+        class:active={selectedGenre === 0}
+        onclick={() => {
+          selectedGenre = 0;
+          pageNum = 1;
+          void loadDiscover();
+        }}
+      >
+        All
+      </button>
+      {#each yourLibraryGenres as lg (lg.id)}
+        <button
+          type="button"
+          class="chip-btn"
+          class:active={selectedGenre === lg.id}
+          onclick={() => {
+            selectedGenre = selectedGenre === lg.id ? 0 : lg.id;
+            activeQuery = '';
+            pageNum = 1;
+            void loadDiscover();
+          }}
+        >
+          <span>{lg.name}</span>
+          <span style="opacity:0.7;font-size:0.74rem;">({lg.count})</span>
         </button>
       {/each}
     </div>

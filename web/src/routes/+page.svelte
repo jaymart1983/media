@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
+  import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
     formatBytes,
     formatDuration,
@@ -14,7 +15,6 @@
   } from '$lib/media.svelte';
 
   let loading = $state(true);
-  let indexing = $state(false);
   let notice = $state('');
   let playingItemId = $state<string | null>(null);
 
@@ -53,16 +53,11 @@
   }
 
   async function triggerIndex() {
-    indexing = true;
     notice = '';
     try {
-      const res = await apiFetch<{ indexed: number }>('/api/library/index?sync=1', { method: 'POST' });
-      notice = `Indexed ${res.indexed} local media file(s) into your Cinema library.`;
-      await loadHome();
+      await mediaStore.startLibraryScan(false);
     } catch (e) {
-      notice = e instanceof Error ? e.message : 'Library scan failed';
-    } finally {
-      indexing = false;
+      notice = e instanceof Error ? e.message : 'Library scan failed to start';
     }
   }
 
@@ -96,12 +91,18 @@
       </p>
     </div>
     <div class="media-toolbar">
-      <button type="button" class="mwap-btn" disabled={indexing} onclick={() => void triggerIndex()}>
-        {indexing ? 'Indexing Library…' : 'Scan Local Library'}
+      <button
+        type="button"
+        class="mwap-btn mwap-btn-primary"
+        disabled={Boolean(mediaStore.libraryScan?.running)}
+        onclick={() => void triggerIndex()}
+      >
+        {mediaStore.libraryScan?.running ? 'Scanning Library…' : 'Scan Local Library'}
       </button>
-      <a href="/discover" class="mwap-btn mwap-btn-primary">Discover New Titles</a>
     </div>
   </header>
+
+  <LibraryScanBanner onRefresh={() => void loadHome()} />
 
   {#if notice}
     <div class="mwap-card" style="padding:0.75rem 1rem;border-color:var(--accent);">{notice}</div>
@@ -206,14 +207,18 @@
       <div>
         <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Your Cinema Library is ready to index</h2>
         <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          Scan <code>/media</code> to populate your local Movies and TV Shows with TMDB posters and 4K/HDR/5.1 badges, or browse Discover to grab titles directly via Usenet.
+          Scan <code>/media</code> in the background to populate your Movies and TV Shows with TMDB posters, genres, and 4K/HDR/5.1 badges.
         </p>
       </div>
       <div style="display:flex;gap:0.5rem;">
-        <button type="button" class="mwap-btn mwap-btn-primary" disabled={indexing} onclick={() => void triggerIndex()}>
-          {indexing ? 'Scanning…' : 'Scan Local Library'}
+        <button
+          type="button"
+          class="mwap-btn mwap-btn-primary"
+          disabled={Boolean(mediaStore.libraryScan?.running)}
+          onclick={() => void triggerIndex()}
+        >
+          {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
         </button>
-        <a href="/discover" class="mwap-btn">Open Discover</a>
       </div>
     </div>
   {/if}
@@ -299,12 +304,11 @@
   {#if quickPicks.length > 0}
     <section style="display:flex;flex-direction:column;gap:0.65rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;font-size:1.1rem;">Quick Picks from Discover</h2>
-        <a href="/discover" style="font-size:0.86rem;color:var(--accent);">Explore All →</a>
+        <h2 style="margin:0;font-size:1.1rem;">Trending Picks</h2>
       </div>
       <div class="poster-grid">
         {#each quickPicks.slice(0, 6) as item (`${item.media_type}-${item.tmdb_id}`)}
-          <a href="/discover?q={encodeURIComponent(item.title)}" class="poster-card" style="text-decoration:none;">
+          <div class="poster-card" style="cursor:default;">
             <div class="poster-media">
               {#if item.poster_url}
                 <img src={item.poster_url} alt={item.title} loading="lazy" />
@@ -324,7 +328,7 @@
                 <span>{item.year || '—'}</span>
               </div>
             </div>
-          </a>
+          </div>
         {/each}
       </div>
     </section>

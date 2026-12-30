@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -16,8 +15,11 @@ func (s *Service) registerCinemaRoutes(
 ) {
 	// Unified Cinema Library (Home, Movies, TV Shows — accessible to Web, PWA & paired /tv)
 	mux.Handle("GET /api/home", reqCinemaAuth(s.handleHomeOverview))
+	mux.Handle("GET /api/library", reqCinemaAuth(s.handleLibraryAll))
 	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
 	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
+	mux.Handle("POST /api/library/scan", reqAuth(s.handleLibraryScanStart))
+	mux.Handle("GET /api/library/scan/status", reqCinemaAuth(s.handleLibraryScanStatus))
 	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
 
 	// Watchlist (Future Auto-Download)
@@ -58,10 +60,19 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Quick picks: trending titles from TMDB if configured
+	// Quick picks: trending titles from persistent Discover SWR cache (instant, zero live blocking)
 	var quickPicks []DiscoverItem
 	if s.catalog.Configured(ctx) {
-		if res, err := s.catalog.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1}); err == nil && res != nil {
+		var (
+			res *DiscoverResult
+			err error
+		)
+		if s.discoverCache != nil {
+			res, err = s.discoverCache.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1})
+		} else {
+			res, err = s.catalog.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1})
+		}
+		if err == nil && res != nil {
 			s.enrichDiscoverItems(ctx, res.Items)
 			if len(res.Items) > 10 {
 				quickPicks = res.Items[:10]
@@ -112,9 +123,31 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	shows := GroupTVShows(eps)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"movies":       movies,
+		"movies_total": len(movies),
+		"shows":        shows,
+		"shows_total":  len(shows),
+		"episodes":     len(eps),
+	})
+}
+
 func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 500)
+	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -127,7 +160,7 @@ func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
-	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 2000)
+	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -139,20 +172,33 @@ func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Service) handleLibraryScanStart(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+	st, started := s.libScanner.StartScan(force)
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":      true,
+		"started": started,
+		"status":  st,
+	})
+}
+
+func (s *Service) handleLibraryScanStatus(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.libScanner.Status())
+}
+
 func (s *Service) handleLibraryIndex(w http.ResponseWriter, r *http.Request) {
+	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
 	if r.URL.Query().Get("sync") == "1" {
-		count, err := s.pipeline.IndexLocalLibrary(r.Context())
+		st, err := s.libScanner.RunScanSync(r.Context(), force)
 		if err != nil {
-			writeJSONError(w, http.StatusConflict, err.Error())
+			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "indexed": count})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "indexed": st.Scanned, "status": st})
 		return
 	}
-	go func() {
-		_, _ = s.pipeline.IndexLocalLibrary(context.Background())
-	}()
-	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "status": "indexing"})
+	st, started := s.libScanner.StartScan(force)
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "started": started, "status": st})
 }
 
 func (s *Service) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
@@ -186,6 +232,9 @@ func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"item": in})
 }
 
@@ -193,6 +242,9 @@ func (s *Service) handleDeleteWatchlist(w http.ResponseWriter, r *http.Request) 
 	if err := s.store.DeleteWatchlistItem(r.Context(), r.PathValue("id")); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -229,6 +281,9 @@ func (s *Service) handleStartDownload(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"activity": act})
 }

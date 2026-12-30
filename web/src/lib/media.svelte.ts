@@ -12,6 +12,39 @@ export interface Genre {
   name: string;
 }
 
+export interface LibraryGenreStat {
+  id: number;
+  name: string;
+  count: number;
+}
+
+export interface DiscoverMetaResponse {
+  tmdb_configured: boolean;
+  region: string;
+  providers: StreamingProvider[];
+  movie_genres: Genre[];
+  tv_genres: Genre[];
+  library_movie_genres?: LibraryGenreStat[];
+  library_tv_genres?: LibraryGenreStat[];
+}
+
+export interface LibraryScanStatus {
+  running: boolean;
+  phase: 'idle' | 'walking' | 'scanning' | 'finalizing' | 'done' | 'failed';
+  scanned: number;
+  total: number;
+  skipped: number;
+  added: number;
+  updated: number;
+  failed: number;
+  movies_count: number;
+  tv_count: number;
+  current_item?: string;
+  started_at?: string;
+  finished_at?: string;
+  last_error?: string;
+}
+
 export interface DiscoverItem {
   tmdb_id: number;
   media_type: 'movie' | 'tv';
@@ -423,6 +456,7 @@ class MediaStore {
   auditBadge = $state(0);
   activities = $state<DownloadActivity[]>([]);
   readyToast = $state<ReadyToast | null>(null);
+  libraryScan = $state<LibraryScanStatus | null>(null);
 
   private hub: StreamHub | null = null;
   private listeners = new Set<(type: string, data: unknown) => void>();
@@ -451,9 +485,32 @@ class MediaStore {
       this.ensureStream();
       void this.refreshBadges();
       void this.refreshActivities();
+      void this.refreshScanStatus();
     } else {
       this.stopStream();
     }
+  }
+
+  async refreshScanStatus(): Promise<LibraryScanStatus | null> {
+    try {
+      const st = await apiFetch<LibraryScanStatus>('/api/library/scan/status');
+      this.libraryScan = st;
+      return st;
+    } catch {
+      return null;
+    }
+  }
+
+  async startLibraryScan(force = false): Promise<LibraryScanStatus | null> {
+    const qs = force ? '?force=true' : '';
+    const res = await apiFetch<{ ok: boolean; started: boolean; status: LibraryScanStatus }>(
+      `/api/library/scan${qs}`,
+      { method: 'POST' }
+    );
+    if (res.status) {
+      this.libraryScan = res.status;
+    }
+    return res.status || null;
   }
 
   async refreshActivities(): Promise<void> {
@@ -498,6 +555,9 @@ class MediaStore {
       for (const fn of this.listeners) {
         fn(msg.type, msg.data);
       }
+      if (msg.type === 'library_scan_progress' && msg.data && typeof msg.data === 'object') {
+        this.libraryScan = msg.data as LibraryScanStatus;
+      }
       if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
         void this.refreshBadges();
       }
@@ -535,3 +595,64 @@ class MediaStore {
 }
 
 export const mediaStore = new MediaStore();
+
+// Client-side 5-minute SWR cache for Discover views, meta, and title details
+// so switching Home <-> TV <-> Movies <-> Discover paints instantaneously with zero spinner.
+const DISCOVER_CLIENT_SWR_MS = 5 * 60 * 1000;
+
+interface CacheBox<T> {
+  data: T;
+  fetchedAt: number;
+}
+
+class DiscoverClientCache {
+  private results = new Map<string, CacheBox<DiscoverResult>>();
+  private details = new Map<string, CacheBox<TitleDetails>>();
+  private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
+
+  getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
+    if (!this.metaBox) return null;
+    return {
+      data: this.metaBox.data,
+      stale: Date.now() - this.metaBox.fetchedAt > DISCOVER_CLIENT_SWR_MS
+    };
+  }
+
+  setMeta(data: DiscoverMetaResponse): void {
+    this.metaBox = { data, fetchedAt: Date.now() };
+  }
+
+  getResult(key: string): { data: DiscoverResult; stale: boolean } | null {
+    const hit = this.results.get(key);
+    if (!hit) return null;
+    return {
+      data: hit.data,
+      stale: Date.now() - hit.fetchedAt > DISCOVER_CLIENT_SWR_MS
+    };
+  }
+
+  setResult(key: string, data: DiscoverResult): void {
+    this.results.set(key, { data, fetchedAt: Date.now() });
+  }
+
+  getDetails(key: string): { data: TitleDetails; stale: boolean } | null {
+    const hit = this.details.get(key);
+    if (!hit) return null;
+    return {
+      data: hit.data,
+      stale: Date.now() - hit.fetchedAt > DISCOVER_CLIENT_SWR_MS
+    };
+  }
+
+  setDetails(key: string, data: TitleDetails): void {
+    this.details.set(key, { data, fetchedAt: Date.now() });
+  }
+
+  clear(): void {
+    this.results.clear();
+    this.details.clear();
+    this.metaBox = null;
+  }
+}
+
+export const discoverCache = new DiscoverClientCache();
