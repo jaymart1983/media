@@ -30,9 +30,9 @@ android {
                 ?: (project.findProperty("KEYSTORE_PATH") as String?)
             if (!ksPath.isNullOrBlank() && File(ksPath).exists()) {
                 storeFile = File(ksPath)
-                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD") ?: "mediatvpass"
-                keyAlias = System.getenv("ANDROID_KEY_ALIAS") ?: "mediatv"
-                keyPassword = System.getenv("ANDROID_KEY_PASSWORD") ?: "mediatvpass"
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty().ifBlank { "mediatvpass" }
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS").orEmpty().ifBlank { "mediatv" }
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD").orEmpty().ifBlank { "mediatvpass" }
             }
         }
     }
