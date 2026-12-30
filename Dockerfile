@@ -18,6 +18,7 @@ ARG APP_COMMIT=""
 ENV APP_COMMIT=${APP_COMMIT} \
     MEDIA_ROOT=/media \
     TRANSCODE_TEMP_DIR=/temp \
+    MEDIA_ADB_KEY_DIR=/data/adb \
     LIBVA_DRIVER_NAME=iHD
 
 RUN set -eux; \
@@ -26,6 +27,7 @@ RUN set -eux; \
     fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
+      adb \
       ca-certificates \
       tzdata \
       ffmpeg \
@@ -33,10 +35,10 @@ RUN set -eux; \
       vainfo; \
     (apt-get install -y --no-install-recommends intel-media-va-driver-non-free || apt-get install -y --no-install-recommends intel-media-va-driver || true); \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p /media /temp; \
+    mkdir -p /media /temp /data/adb; \
     groupadd -g 10001 media || true; \
     useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin media || true; \
-    chown -R 10001:10001 /media /temp
+    chown -R 10001:10001 /media /temp /data/adb
 
 COPY --from=builder /out/app /app
 EXPOSE 8080

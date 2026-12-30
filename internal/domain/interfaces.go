@@ -131,4 +131,12 @@ type Store interface {
 	ListTVDevices(ctx context.Context, userID string) ([]TVDevice, error)
 	TouchTVDevice(ctx context.Context, id string) error
 	RevokeTVDevice(ctx context.Context, id string, userID string) error
+
+	// Phase 3B: 4-Digit Code-Gated TV APK Downloads
+	CreateTVAppDownloadCode(ctx context.Context, c *TVAppDownloadCode) error
+	GetActiveTVAppDownloadCodeByHash(ctx context.Context, codeHash string) (*TVAppDownloadCode, error)
+	ListTVAppDownloadCodes(ctx context.Context, userID string, limit int) ([]TVAppDownloadCode, error)
+	UpdateTVAppDownloadCode(ctx context.Context, c *TVAppDownloadCode) error
+	IncrementFailedTVAppDownloadCodes(ctx context.Context, maxFailures int) error
+	RevokeTVAppDownloadCode(ctx context.Context, id string, userID string) error
 }

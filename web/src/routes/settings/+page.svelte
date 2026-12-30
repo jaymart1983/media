@@ -334,7 +334,7 @@
         </p>
       </div>
       <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-        <a href="/pair" class="mwap-btn mwap-btn-primary">Pair &amp; Manage TVs</a>
+        <a href="/link" class="mwap-btn mwap-btn-primary">Link TV, APK Code &amp; LAN ADB</a>
         <a href="/tv" class="mwap-btn">Open /tv Mode</a>
       </div>
     </div>

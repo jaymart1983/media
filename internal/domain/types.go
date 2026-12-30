@@ -815,3 +815,25 @@ type StreamInfo struct {
 	Progress       *WatchProgress      `json:"progress,omitempty"`
 	NextEpisode    *CinemaLibraryItem  `json:"next_episode,omitempty"`
 }
+
+// TVAppDownloadCode represents a hashed, single-use, 10-minute 4-digit code gating /app APK downloads.
+type TVAppDownloadCode struct {
+	ID             string     `json:"id"`
+	UserID         string     `json:"user_id"`
+	CodeHash       string     `json:"-"`
+	FailedAttempts int        `json:"failed_attempts"`
+	Status         string     `json:"status"` // active | used | revoked | invalidated | expired
+	ExpiresAt      time.Time  `json:"expires_at"`
+	UsedAt         *time.Time `json:"used_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// ADBPushJob tracks live status of an admin 1-click LAN ADB APK push to a Chromecast / Google TV.
+type ADBPushJob struct {
+	ID        string    `json:"id"`
+	Target    string    `json:"target"`
+	Stage     string    `json:"stage"` // preparing | connecting | authorizing | installing | installed | failed
+	Message   string    `json:"message"`
+	Output    string    `json:"output,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}

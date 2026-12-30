@@ -49,7 +49,9 @@ type Service struct {
 	transcoder  *TranscodeManager
 	pipeline    *CinemaPipeline
 	streamEngine *StreamEngine
-	audit       AuditEngine
+	appLimiter   *appRedeemRateLimiter
+	adbJobs      *adbJobStore
+	audit        AuditEngine
 	broker      *sse.Broker
 	notifySvc   *notify.Service
 	scheduler   *jobs.Scheduler
@@ -107,6 +109,8 @@ func NewService(opts Options) *Service {
 		transcoder:   transcoder,
 		pipeline:     pipeline,
 		streamEngine: streamEngine,
+		appLimiter:   newAppRedeemRateLimiter(),
+		adbJobs:      newADBJobStore(),
 		audit:        audit,
 		broker:      opts.Broker,
 		notifySvc:   opts.NotifySvc,
@@ -203,6 +207,7 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	// Phase 3 Built-in Streaming Engine (HTTP 206 Direct Play, QSV HLS, WebVTT, Watch Progress) & 6-Char TV Pairing
 	s.registerStreamingRoutes(mux)
 	s.registerTVPairingRoutes(mux, reqAuth)
+	s.registerTVAppRoutes(mux, reqAuth, reqAdmin)
 
 	if mcpSrv != nil {
 		s.registerMCPTools(mcpSrv)

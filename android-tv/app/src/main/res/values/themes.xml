@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.MediaTV" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#05070D</item>
+        <item name="colorPrimary">#7C3AED</item>
+        <item name="colorPrimaryDark">#05070D</item>
+        <item name="colorAccent">#06B6D4</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+
+    <style name="Theme.MediaTV.Player" parent="Theme.MediaTV">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:keepScreenOn">true</item>
+    </style>
+</resources>
