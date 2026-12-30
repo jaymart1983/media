@@ -46,6 +46,7 @@ var integrationSettingSpecs = []settingSpec{
 
 	{Key: "media_root", Label: "Media Root Path", Group: "Transcoder Paths & Workers", EnvVars: []string{"MEDIA_ROOT"}, Default: "/media", IsSecret: false, Placeholder: "/media"},
 	{Key: "media_subfolders", Label: "Scan Subfolders (comma-separated)", Group: "Transcoder Paths & Workers", EnvVars: []string{"MEDIA_SUBFOLDERS"}, Default: "", IsSecret: false, Placeholder: "Movies,TV (blank scans all of MEDIA_ROOT)"},
+	{Key: "downloads_root", Label: "NZBGet Downloads Root", Group: "Transcoder Paths & Workers", EnvVars: []string{"DOWNLOADS_ROOT", "MEDIA_DOWNLOADS_ROOT"}, Default: "/downloads", IsSecret: false, Placeholder: "/downloads"},
 	{Key: "transcode_temp_dir", Label: "Transcode Temp Directory", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_TEMP_DIR"}, Default: "/temp", IsSecret: false, Placeholder: "/temp"},
 	{Key: "transcode_concurrency", Label: "Worker Concurrency", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_CONCURRENCY"}, Default: "1", IsSecret: false, Placeholder: "1"},
 	{Key: "transcode_keep_backup", Label: "Keep Original .bak Before Swap", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_KEEP_BACKUP"}, Default: "false", IsSecret: false, Placeholder: "false"},
@@ -163,9 +164,11 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 		GeminiModel:          get("gemini_model"),
 		MediaRoot:            get("media_root"),
 		MediaSubfolders:      subfolders,
+		DownloadsRoot:        get("downloads_root"),
 		TranscodeTempDir:     get("transcode_temp_dir"),
 		TranscodeConcurrency: concurrency,
 		TranscodeKeepBackup:  keepBackup,
+		NewznabIndexersJSON:  strings.TrimSpace(os.Getenv("MEDIA_NEWZNAB_INDEXERS_JSON")),
 	}
 }
 

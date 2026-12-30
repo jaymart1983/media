@@ -255,6 +255,67 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 	params.Set("page", strconv.Itoa(page))
 	params.Set("language", "en-US")
 
+	// Current vs Future release filter (Discover tab toggle)
+	releaseFilter := strings.ToLower(strings.TrimSpace(req.ReleaseFilter))
+	if releaseFilter == "current" || releaseFilter == "future" {
+		mediaType := "movie"
+		if section == "tv" || req.MediaType == "tv" {
+			mediaType = "tv"
+		}
+		now := time.Now().UTC()
+		today := now.Format("2006-01-02")
+		tomorrow := now.AddDate(0, 0, 1).Format("2006-01-02")
+		futureHorizon := now.AddDate(1, 0, 0).Format("2006-01-02")
+
+		if req.ProviderID > 0 {
+			params.Set("watch_region", region)
+			params.Set("with_watch_providers", strconv.Itoa(req.ProviderID))
+			params.Set("with_watch_monetization_types", "flatrate")
+		}
+		if req.GenreID > 0 {
+			params.Set("with_genres", strconv.Itoa(req.GenreID))
+		}
+		params.Set("sort_by", "popularity.desc")
+		if releaseFilter == "current" {
+			if mediaType == "movie" {
+				params.Set("primary_release_date.lte", today)
+				params.Set("vote_count.gte", "15")
+			} else {
+				params.Set("first_air_date.lte", today)
+				params.Set("vote_count.gte", "10")
+			}
+		} else {
+			if mediaType == "movie" {
+				params.Set("primary_release_date.gte", tomorrow)
+				params.Set("primary_release_date.lte", futureHorizon)
+			} else {
+				params.Set("first_air_date.gte", tomorrow)
+				params.Set("first_air_date.lte", futureHorizon)
+			}
+		}
+		raw, err := p.doGet(ctx, "/discover/"+mediaType, params, 10*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		var parsed tmdbListResponse
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+		items := make([]DiscoverItem, 0, len(parsed.Results))
+		for _, r := range parsed.Results {
+			items = append(items, r.toDiscoverItem(mediaType))
+		}
+		return &DiscoverResult{
+			Section:      releaseFilter,
+			Region:       region,
+			Page:         parsed.Page,
+			TotalPages:   parsed.TotalPages,
+			TotalResults: parsed.TotalResults,
+			Configured:   true,
+			Items:        items,
+		}, nil
+	}
+
 	// Blockbuster Watchlist Discovery: upcoming/theatrical major releases deduplicated against Plex/Radarr.
 	if section == "blockbusters" {
 		now := time.Now().UTC()
@@ -435,7 +496,7 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		mediaType = "movie"
 	}
 	params := url.Values{}
-	params.Set("append_to_response", "credits,watch/providers,external_ids")
+	params.Set("append_to_response", "credits,watch/providers,external_ids,videos")
 	params.Set("language", "en-US")
 	raw, err := p.doGet(ctx, fmt.Sprintf("/%s/%d", mediaType, tmdbID), params, 15*time.Minute)
 	if err != nil {
@@ -489,6 +550,15 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 				} `json:"rent"`
 			} `json:"results"`
 		} `json:"watch/providers"`
+		Videos struct {
+			Results []struct {
+				Key      string `json:"key"`
+				Name     string `json:"name"`
+				Site     string `json:"site"`
+				Type     string `json:"type"`
+				Official bool   `json:"official"`
+			} `json:"results"`
+		} `json:"videos"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
@@ -548,6 +618,34 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		}
 	}
 
+	// Pick best official YouTube Trailer (fallback to Teaser) for privacy-enhanced youtube-nocookie.com embed.
+	trailerKey, trailerName, trailerEmbed := "", "", ""
+	bestScore := -1
+	for _, v := range parsed.Videos.Results {
+		if !strings.EqualFold(v.Site, "YouTube") || strings.TrimSpace(v.Key) == "" {
+			continue
+		}
+		score := 0
+		if strings.EqualFold(v.Type, "Trailer") {
+			score += 10
+		} else if strings.EqualFold(v.Type, "Teaser") {
+			score += 5
+		} else {
+			score += 1
+		}
+		if v.Official {
+			score += 4
+		}
+		if score > bestScore {
+			bestScore = score
+			trailerKey = strings.TrimSpace(v.Key)
+			trailerName = strings.TrimSpace(v.Name)
+		}
+	}
+	if trailerKey != "" {
+		trailerEmbed = "https://www.youtube-nocookie.com/embed/" + url.PathEscape(trailerKey) + "?rel=0&modestbranding=1"
+	}
+
 	poster := ""
 	if parsed.PosterPath != "" {
 		poster = tmdbImageBaseW500 + parsed.PosterPath
@@ -557,26 +655,29 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		backdrop = tmdbImageBaseW1280 + parsed.BackdropPath
 	}
 	return &TitleDetails{
-		TMDBID:         parsed.ID,
-		MediaType:      mediaType,
-		Title:          title,
-		Tagline:        parsed.Tagline,
-		Year:           year,
-		ReleaseDate:    date,
-		Overview:       parsed.Overview,
-		PosterURL:      poster,
-		BackdropURL:    backdrop,
-		VoteAverage:    parsed.VoteAverage,
-		RuntimeMinutes: runtime,
-		SeasonCount:    parsed.NumberOfSeasons,
-		EpisodeCount:   parsed.NumberOfEpisodes,
-		Status:         parsed.Status,
-		IMDBID:         parsed.ExternalIDs.IMDBID,
-		TVDBID:         parsed.ExternalIDs.TVDBID,
-		Genres:         parsed.Genres,
-		Cast:           cast,
-		WatchProviders: providers,
-		LocalStatus:    LocalStatusNotInLibrary,
+		TMDBID:          parsed.ID,
+		MediaType:       mediaType,
+		Title:           title,
+		Tagline:         parsed.Tagline,
+		Year:            year,
+		ReleaseDate:     date,
+		Overview:        parsed.Overview,
+		PosterURL:       poster,
+		BackdropURL:     backdrop,
+		VoteAverage:     parsed.VoteAverage,
+		RuntimeMinutes:  runtime,
+		SeasonCount:     parsed.NumberOfSeasons,
+		EpisodeCount:    parsed.NumberOfEpisodes,
+		Status:          parsed.Status,
+		IMDBID:          parsed.ExternalIDs.IMDBID,
+		TVDBID:          parsed.ExternalIDs.TVDBID,
+		Genres:          parsed.Genres,
+		Cast:            cast,
+		WatchProviders:  providers,
+		LocalStatus:     LocalStatusNotInLibrary,
+		TrailerKey:      trailerKey,
+		TrailerName:     trailerName,
+		TrailerEmbedURL: trailerEmbed,
 	}, nil
 }
 

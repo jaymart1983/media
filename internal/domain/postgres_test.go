@@ -128,4 +128,26 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err := store.ResolveAuditFinding(ctx, latest.Findings[0].ID); err != nil {
 		t.Fatalf("ResolveAuditFinding: %v", err)
 	}
+
+	// 5. Phase 2 Cinema Library, Newznab Indexers, Watchlist & Download Activities
+	ix := &NewznabIndexer{Name: "PGIndexer", BaseURL: "https://idx.example", APIKey: "enc-key", Categories: "2000,5000", Priority: 10, Enabled: true}
+	if err := store.UpsertNewznabIndexer(ctx, ix); err != nil {
+		t.Fatalf("UpsertNewznabIndexer: %v", err)
+	}
+	libItem := &CinemaLibraryItem{
+		MediaType: "movie", TMDBID: 777, Title: "PG Cinema Film", SortTitle: "pg cinema film",
+		Year: 2026, FilePath: "/media/Movies/PG Cinema Film (2026)/PG Cinema Film (2026).mkv",
+		VideoCodec: "hevc", Width: 3840, Height: 2160, HDR: true, AudioCodec: "eac3", AudioChannels: 6,
+	}
+	if err := store.UpsertLibraryItem(ctx, libItem); err != nil {
+		t.Fatalf("UpsertLibraryItem: %v", err)
+	}
+	wl := &WatchlistItem{UserID: "pg-test", TMDBID: 888, MediaType: "movie", Title: "Upcoming Film", Year: 2027, ReleaseDate: "2027-06-01", AutoDownload: true}
+	if err := store.UpsertWatchlistItem(ctx, wl); err != nil {
+		t.Fatalf("UpsertWatchlistItem: %v", err)
+	}
+	act := &DownloadActivity{UserID: "pg-test", TMDBID: 777, MediaType: "movie", Title: "PG Cinema Film", Stage: "ready", ProgressPct: 100, LibraryItemID: libItem.ID}
+	if err := store.CreateDownloadActivity(ctx, act); err != nil {
+		t.Fatalf("CreateDownloadActivity: %v", err)
+	}
 }

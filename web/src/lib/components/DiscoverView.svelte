@@ -2,6 +2,7 @@
   import { apiFetch, Dialog } from '@mwap/ui';
   import {
     localStatusMeta,
+    mediaStore,
     type DiscoverItem,
     type DiscoverResult,
     type Genre,
@@ -9,7 +10,8 @@
     type TitleDetails
   } from '$lib/media.svelte';
 
-  let section = $state<'trending' | 'new' | 'blockbusters' | 'movies' | 'tv'>('trending');
+  let mediaKind = $state<'movie' | 'tv'>('movie');
+  let releaseFilter = $state<'current' | 'future'>('current');
   let hideInLibrary = $state(false);
   let selectedProvider = $state<number>(0);
   let selectedGenre = $state<number>(0);
@@ -28,17 +30,16 @@
   let errorMsg = $state('');
   let result = $state<DiscoverResult | null>(null);
 
-  // Detail modal state
+  // Detail modal & Trailer player state
   let modalOpen = $state(false);
   let detailLoading = $state(false);
   let details = $state<TitleDetails | null>(null);
   let detailError = $state('');
-  let reqProfileId = $state<number>(0);
-  let reqRootFolder = $state('');
-  let requesting = $state(false);
-  let requestFeedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  let trailerPlaying = $state(false);
+  let actionBusy = $state(false);
+  let actionFeedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
 
-  const visibleGenres = $derived(section === 'tv' ? tvGenres : movieGenres);
+  const visibleGenres = $derived(mediaKind === 'tv' ? tvGenres : movieGenres);
   const displayedItems = $derived.by(() => {
     const items = result?.items || [];
     if (!hideInLibrary) return items;
@@ -71,14 +72,13 @@
     errorMsg = '';
     try {
       const params = new URLSearchParams();
-      params.set('section', section);
+      params.set('media_type', mediaKind);
+      params.set('release', releaseFilter);
       params.set('region', region);
       params.set('page', String(pageNum));
       if (selectedProvider > 0) params.set('provider', String(selectedProvider));
       if (selectedGenre > 0) params.set('genre', String(selectedGenre));
       if (activeQuery.trim()) params.set('q', activeQuery.trim());
-      if (section === 'movies') params.set('media_type', 'movie');
-      if (section === 'tv') params.set('media_type', 'tv');
 
       result = await apiFetch<DiscoverResult>(`/api/discover?${params.toString()}`);
       tmdbConfigured = result.configured;
@@ -89,11 +89,17 @@
     }
   }
 
-  function selectSection(next: 'trending' | 'new' | 'blockbusters' | 'movies' | 'tv') {
-    section = next;
-    activeQuery = '';
-    searchInput = '';
+  function setMediaKind(next: 'movie' | 'tv') {
+    mediaKind = next;
     selectedGenre = 0;
+    activeQuery = '';
+    pageNum = 1;
+    void loadDiscover();
+  }
+
+  function setReleaseFilter(next: 'current' | 'future') {
+    releaseFilter = next;
+    activeQuery = '';
     pageNum = 1;
     void loadDiscover();
   }
@@ -124,14 +130,12 @@
     detailLoading = true;
     detailError = '';
     details = null;
-    requestFeedback = null;
+    trailerPlaying = false;
+    actionFeedback = null;
     try {
-      const d = await apiFetch<TitleDetails>(
+      details = await apiFetch<TitleDetails>(
         `/api/discover/${encodeURIComponent(item.media_type)}/${item.tmdb_id}`
       );
-      details = d;
-      reqProfileId = d.arr_options?.quality_profiles?.[0]?.id ?? 0;
-      reqRootFolder = d.arr_options?.root_folders?.[0]?.path ?? '';
     } catch (e) {
       detailError = e instanceof Error ? e.message : 'Failed to load title details';
     } finally {
@@ -139,12 +143,12 @@
     }
   }
 
-  async function submitRequest() {
-    if (!details || requesting) return;
-    requesting = true;
-    requestFeedback = null;
+  async function startNonBlockingDownload() {
+    if (!details || actionBusy) return;
+    actionBusy = true;
+    actionFeedback = null;
     try {
-      const res = await apiFetch<{ result: { message: string } }>('/api/requests', {
+      await apiFetch('/api/downloads', {
         method: 'POST',
         body: JSON.stringify({
           tmdb_id: details.tmdb_id,
@@ -152,37 +156,63 @@
           title: details.title,
           year: details.year || 0,
           poster_url: details.poster_url || '',
-          quality_profile_id: Number(reqProfileId) || 0,
-          root_folder_path: reqRootFolder,
           search_now: true
         })
       });
-      requestFeedback = { tone: 'ok', text: res.result?.message || 'Request submitted!' };
-      details = {
-        ...details,
-        local_status: 'monitored',
-        local_detail: `Requested via ${details.request_service || 'arr'}`,
-        can_request: false
+      actionFeedback = {
+        tone: 'ok',
+        text: `Started download pipeline for ${details.title}! Watch live progress in the Activity pill below.`
       };
-      if (result) {
-        result = {
-          ...result,
-          items: result.items.map((it) =>
-            it.tmdb_id === details?.tmdb_id && it.media_type === details?.media_type
-              ? { ...it, local_status: 'monitored' }
-              : it
-          )
-        };
-      }
+      details = { ...details, local_status: 'downloading', local_detail: 'Searching Usenet / NZBGet' };
+      await mediaStore.refreshActivities();
     } catch (e) {
-      requestFeedback = {
+      actionFeedback = {
         tone: 'danger',
-        text: e instanceof Error ? e.message : 'Failed to submit request'
+        text: e instanceof Error ? e.message : 'Failed to start download'
       };
     } finally {
-      requesting = false;
+      actionBusy = false;
     }
   }
+
+  async function addToFutureWatchlist() {
+    if (!details || actionBusy) return;
+    actionBusy = true;
+    actionFeedback = null;
+    try {
+      await apiFetch('/api/watchlist', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: details.tmdb_id,
+          media_type: details.media_type,
+          title: details.title,
+          year: details.year || 0,
+          release_date: details.release_date || '',
+          poster_url: details.poster_url || '',
+          backdrop_url: details.backdrop_url || '',
+          auto_download: true
+        })
+      });
+      details = { ...details, in_watchlist: true };
+      actionFeedback = {
+        tone: 'ok',
+        text: `Added ${details.title} to Auto-Download Watchlist. Media will grab it automatically upon release!`
+      };
+    } catch (e) {
+      actionFeedback = {
+        tone: 'danger',
+        text: e instanceof Error ? e.message : 'Failed to add to watchlist'
+      };
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  const isFutureTitle = $derived.by(() => {
+    if (!details?.release_date) return releaseFilter === 'future';
+    const today = new Date().toISOString().slice(0, 10);
+    return details.release_date > today;
+  });
 
   $effect(() => {
     if (!metaLoaded) {
@@ -198,9 +228,9 @@
 <section class="media-page">
   <header class="media-header">
     <div>
-      <h1>Streaming Explorer</h1>
+      <h1>Discover</h1>
       <p class="media-subtitle">
-        Browse major streaming platforms via TMDB, cross-referenced live with Plex, Sonarr, and Radarr.
+        Explore Current &amp; Future TV and Movies across streaming platforms, play trailers, download directly, or watchlist for auto-download.
       </p>
     </div>
 
@@ -220,22 +250,24 @@
   </header>
 
   <div class="media-toolbar" style="justify-content:space-between;">
-    <div class="seg-group" role="tablist" aria-label="Catalog sections">
-      <button type="button" class:active={section === 'trending' && !activeQuery} onclick={() => selectSection('trending')}>
-        Trending
-      </button>
-      <button type="button" class:active={section === 'new' && !activeQuery} onclick={() => selectSection('new')}>
-        New on Streaming
-      </button>
-      <button type="button" class:active={section === 'blockbusters' && !activeQuery} onclick={() => selectSection('blockbusters')}>
-        Blockbusters
-      </button>
-      <button type="button" class:active={section === 'movies' && !activeQuery} onclick={() => selectSection('movies')}>
-        Movies
-      </button>
-      <button type="button" class:active={section === 'tv' && !activeQuery} onclick={() => selectSection('tv')}>
-        TV Shows
-      </button>
+    <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;">
+      <div class="seg-group" role="tablist" aria-label="Media type">
+        <button type="button" class:active={mediaKind === 'movie' && !activeQuery} onclick={() => setMediaKind('movie')}>
+          Movies
+        </button>
+        <button type="button" class:active={mediaKind === 'tv' && !activeQuery} onclick={() => setMediaKind('tv')}>
+          TV
+        </button>
+      </div>
+
+      <div class="seg-group" role="tablist" aria-label="Release window">
+        <button type="button" class:active={releaseFilter === 'current' && !activeQuery} onclick={() => setReleaseFilter('current')}>
+          Current (Available Now)
+        </button>
+        <button type="button" class:active={releaseFilter === 'future' && !activeQuery} onclick={() => setReleaseFilter('future')}>
+          Future (Watchlist)
+        </button>
+      </div>
     </div>
 
     <div class="media-toolbar">
@@ -283,12 +315,7 @@
 
   {#if providers.length > 0}
     <div class="chip-row" role="group" aria-label="Filter by streaming platform">
-      <button
-        type="button"
-        class="chip-btn"
-        class:active={selectedProvider === 0}
-        onclick={() => toggleProvider(0)}
-      >
+      <button type="button" class="chip-btn" class:active={selectedProvider === 0} onclick={() => toggleProvider(0)}>
         All Platforms
       </button>
       {#each providers as prov (prov.id)}
@@ -308,9 +335,9 @@
   {#if !tmdbConfigured}
     <div class="mwap-card" style="padding:1.25rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.9rem;">
       <div>
-        <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Connect TMDB to unlock Streaming Explorer</h2>
+        <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Connect TMDB to unlock Discover</h2>
         <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          {result?.notice || 'Set TMDB_API_KEY in your environment or save an encrypted override in Settings -> Integrations.'}
+          {result?.notice || 'Set TMDB_API_KEY (v3 key or v4 JWT Bearer token) in Settings -> Integrations.'}
         </p>
       </div>
       <a href="/settings#integrations" class="mwap-btn mwap-btn-primary">Configure Integrations</a>
@@ -356,7 +383,7 @@
           <div class="poster-body">
             <div class="poster-title">{item.title}</div>
             <div class="poster-meta">
-              <span>{item.year || '—'}</span>
+              <span>{item.release_date?.slice(0, 4) || item.year || 'TBA'}</span>
               <span class="status-pill {st.tone}">{st.label}</span>
             </div>
           </div>
@@ -395,34 +422,57 @@
     {/if}
   {:else if tmdbConfigured && !loading}
     <div class="mwap-card" style="padding:1.5rem;text-align:center;color:var(--text-muted);">
-      No titles matched the current filters. Try clearing your search or selecting another streaming platform.
+      No titles matched the current filters.
     </div>
   {/if}
 </section>
 
-<Dialog open={modalOpen} title={details?.title || 'Title Details'} onClose={() => (modalOpen = false)}>
+<Dialog open={modalOpen} title={details?.title || 'Title Details'} onClose={() => { modalOpen = false; trailerPlaying = false; }}>
   {#if detailLoading}
-    <p style="color:var(--text-muted);margin:0;">Loading title details…</p>
+    <p style="color:var(--text-muted);margin:0;">Loading title details &amp; trailer…</p>
   {:else if detailError}
     <p style="color:var(--danger,#dc2626);margin:0;">{detailError}</p>
   {:else if details}
     {@const st = localStatusMeta(details.local_status)}
     <div style="display:flex;flex-direction:column;gap:0.9rem;">
-      {#if details.backdrop_url}
-        <img
-          src={details.backdrop_url}
-          alt=""
-          style="width:100%;max-height:220px;object-fit:cover;border-radius:10px;"
-        />
+      {#if trailerPlaying && details.trailer_embed_url}
+        <div style="position:relative;width:100%;aspect-ratio:16/9;border-radius:10px;overflow:hidden;background:#000;">
+          <iframe
+            src="{details.trailer_embed_url}&autoplay=1"
+            title={details.trailer_name || `${details.title} Trailer`}
+            style="width:100%;height:100%;border:0;"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+            allowfullscreen
+            referrerpolicy="strict-origin-when-cross-origin"
+          ></iframe>
+        </div>
+      {:else if details.backdrop_url}
+        <div style="position:relative;border-radius:10px;overflow:hidden;">
+          <img
+            src={details.backdrop_url}
+            alt=""
+            style="width:100%;max-height:240px;object-fit:cover;display:block;"
+          />
+          {#if details.trailer_embed_url}
+            <button
+              type="button"
+              class="mwap-btn mwap-btn-primary"
+              style="position:absolute;bottom:0.75rem;left:0.75rem;"
+              onclick={() => (trailerPlaying = true)}
+            >
+              ▶ Play Trailer
+            </button>
+          {/if}
+        </div>
       {/if}
 
       <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;">
         <span class="status-pill {st.tone}">{st.label}</span>
-        {#if details.local_detail}
-          <span style="font-size:0.82rem;color:var(--text-muted);">{details.local_detail}</span>
+        {#if details.in_watchlist}
+          <span class="status-pill warn">On Auto-Download Watchlist</span>
         {/if}
-        {#if details.year}
-          <span class="status-pill muted">{details.year}</span>
+        {#if details.release_date}
+          <span class="status-pill muted">{details.release_date}</span>
         {/if}
         {#if details.runtime_minutes}
           <span class="status-pill muted">{details.runtime_minutes} min</span>
@@ -433,6 +483,11 @@
         {#if details.vote_average > 0}
           <span class="status-pill warn">★ {details.vote_average.toFixed(1)}</span>
         {/if}
+        {#if details.trailer_embed_url && !trailerPlaying}
+          <button type="button" class="mwap-btn" style="padding:0.2rem 0.65rem;min-height:28px;font-size:0.8rem;" onclick={() => (trailerPlaying = true)}>
+            ▶ Watch Trailer
+          </button>
+        {/if}
       </div>
 
       {#if details.overview}
@@ -440,82 +495,60 @@
       {/if}
 
       {#if details.watch_providers && details.watch_providers.length > 0}
-        <div>
-          <div class="stat-label" style="margin-bottom:0.35rem;">Streaming &amp; Watch Providers ({region})</div>
-          <div class="chip-row">
-            {#each details.watch_providers as wp (`${wp.category}-${wp.id}`)}
-              <span class="status-pill info">
-                {wp.name} · {wp.category}
-              </span>
-            {/each}
-          </div>
+        <div class="chip-row">
+          {#each details.watch_providers as wp (`${wp.category}-${wp.id}`)}
+            <span class="status-pill info">{wp.name} · {wp.category}</span>
+          {/each}
         </div>
       {/if}
 
       {#if details.cast && details.cast.length > 0}
-        <div>
-          <div class="stat-label" style="margin-bottom:0.35rem;">Top Cast</div>
-          <div style="display:flex;flex-wrap:wrap;gap:0.4rem;">
-            {#each details.cast as c (c.name)}
-              <span class="status-pill muted">{c.name}{c.character ? ` (${c.character})` : ''}</span>
-            {/each}
-          </div>
+        <div style="display:flex;flex-wrap:wrap;gap:0.35rem;">
+          {#each details.cast.slice(0, 6) as c (c.name)}
+            <span class="status-pill muted">{c.name}</span>
+          {/each}
         </div>
       {/if}
 
-      {#if requestFeedback}
+      {#if actionFeedback}
         <div
           class="mwap-card"
-          style="padding:0.7rem 0.85rem;border-color:{requestFeedback.tone === 'ok' ? '#16a34a' : '#dc2626'};"
+          style="padding:0.7rem 0.85rem;border-color:{actionFeedback.tone === 'ok' ? '#16a34a' : '#dc2626'};"
         >
-          {requestFeedback.text}
+          {actionFeedback.text}
         </div>
       {/if}
 
-      {#if details.local_status === 'not_in_library'}
-        <div class="mwap-card" style="padding:0.9rem;display:flex;flex-direction:column;gap:0.65rem;">
-          <div class="stat-label">
-            1-Tap Request ({details.media_type === 'tv' ? 'Sonarr' : 'Radarr'})
-          </div>
-          {#if details.arr_options?.configured}
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.5rem;">
-              <label style="display:flex;flex-direction:column;gap:0.25rem;font-size:0.82rem;">
-                <span>Quality Profile</span>
-                <select class="mwap-input" bind:value={reqProfileId}>
-                  {#each details.arr_options.quality_profiles as qp (qp.id)}
-                    <option value={qp.id}>{qp.name}</option>
-                  {/each}
-                </select>
-              </label>
-              <label style="display:flex;flex-direction:column;gap:0.25rem;font-size:0.82rem;">
-                <span>Root Folder</span>
-                <select class="mwap-input" bind:value={reqRootFolder}>
-                  {#each details.arr_options.root_folders as rf (rf.id)}
-                    <option value={rf.path}>{rf.path}</option>
-                  {/each}
-                </select>
-              </label>
-            </div>
-            <div>
-              <button
-                type="button"
-                class="mwap-btn mwap-btn-primary"
-                disabled={requesting}
-                onclick={() => void submitRequest()}
-              >
-                {requesting ? 'Submitting…' : `Request in ${details.media_type === 'tv' ? 'Sonarr' : 'Radarr'}`}
-              </button>
-            </div>
-          {:else}
-            <p style="margin:0;font-size:0.86rem;color:var(--text-muted);">
-              {details.media_type === 'tv' ? 'Sonarr' : 'Radarr'} is not configured yet. Add its URL and API key in Settings to enable 1-tap requests.
-            </p>
-            <div>
-              <a href="/settings#integrations" class="mwap-btn mwap-btn-primary">Open Integration Settings</a>
-            </div>
-          {/if}
-        </div>
-      {/if}
+      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;align-items:center;">
+        {#if details.library_item_id}
+          <a
+            href={details.media_type === 'tv' ? `/tv-shows?play=${details.library_item_id}` : `/movies?play=${details.library_item_id}`}
+            class="mwap-btn mwap-btn-primary"
+          >
+            ▶ Watch Now
+          </a>
+        {:else if !isFutureTitle && details.local_status === 'not_in_library'}
+          <button
+            type="button"
+            class="mwap-btn mwap-btn-primary"
+            disabled={actionBusy}
+            onclick={() => void startNonBlockingDownload()}
+          >
+            {actionBusy ? 'Starting…' : '⬇ Download Now'}
+          </button>
+        {/if}
+
+        {#if !details.in_watchlist}
+          <button
+            type="button"
+            class="mwap-btn {isFutureTitle ? 'mwap-btn-primary' : ''}"
+            disabled={actionBusy}
+            onclick={() => void addToFutureWatchlist()}
+          >
+            {isFutureTitle ? '+ Watchlist (Auto-Download)' : '+ Add to Watchlist'}
+          </button>
+        {/if}
+      </div>
     </div>
   {/if}
 </Dialog>

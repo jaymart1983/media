@@ -6,7 +6,7 @@
     ThemePicker,
     type ProfileSettingsTab
   } from '@mwap/ui';
-  import { mediaStore, type SettingView } from '$lib/media.svelte';
+  import { mediaStore, type NewznabIndexer, type SettingView } from '$lib/media.svelte';
 
   interface TestResult {
     service: string;
@@ -22,6 +22,15 @@
   let testing = $state(false);
   let saveMsg = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let testResults = $state<TestResult[]>([]);
+
+  // Newznab Usenet Indexers CRUD
+  let indexers = $state<NewznabIndexer[]>([]);
+  let idxName = $state('');
+  let idxUrl = $state('');
+  let idxKey = $state('');
+  let idxCats = $state('2000,5000');
+  let idxPrio = $state(50);
+  let idxMsg = $state('');
 
   const groupedSettings = $derived.by(() => {
     const map = new Map<string, SettingView[]>();
@@ -122,8 +131,50 @@
     }
   }
 
+  async function loadIndexers() {
+    try {
+      const res = await apiFetch<{ indexers: NewznabIndexer[] }>('/api/settings/newznab');
+      indexers = res.indexers || [];
+    } catch {
+      indexers = [];
+    }
+  }
+
+  async function addIndexer(e: SubmitEvent) {
+    e.preventDefault();
+    idxMsg = '';
+    try {
+      const res = await apiFetch<{ indexers: NewznabIndexer[] }>('/api/settings/newznab', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: idxName.trim(),
+          base_url: idxUrl.trim(),
+          api_key: idxKey.trim(),
+          categories: idxCats.trim() || '2000,5000',
+          priority: Number(idxPrio) || 50,
+          enabled: true
+        })
+      });
+      indexers = res.indexers || [];
+      idxName = '';
+      idxUrl = '';
+      idxKey = '';
+      idxMsg = 'Saved encrypted Newznab indexer.';
+    } catch (err) {
+      idxMsg = err instanceof Error ? err.message : 'Failed to save indexer';
+    }
+  }
+
+  async function removeIndexer(id: string) {
+    const res = await apiFetch<{ indexers: NewznabIndexer[] }>(
+      `/api/settings/newznab/${encodeURIComponent(id)}`,
+      { method: 'DELETE' }
+    );
+    indexers = res.indexers || [];
+  }
+
   $effect(() => {
-    void loadIntegrations();
+    void Promise.all([loadIntegrations(), loadIndexers()]);
   });
 
   const extraTabs = $derived<ProfileSettingsTab[]>([
@@ -231,6 +282,43 @@
         </p>
       {/if}
     </form>
+
+    <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
+      <div>
+        <h3 style="margin:0 0 0.2rem;font-size:1rem;">Newznab Usenet Indexers (Zero Torrents)</h3>
+        <p style="margin:0;font-size:0.84rem;color:var(--text-muted);">
+          Indexers load from <code>MEDIA_NEWZNAB_INDEXERS_JSON</code> and AES-256-GCM encrypted DB records below.
+        </p>
+      </div>
+      {#if idxMsg}
+        <div style="font-size:0.84rem;color:var(--accent);">{idxMsg}</div>
+      {/if}
+      {#if indexers.length > 0}
+        <div style="display:flex;flex-direction:column;gap:0.45rem;">
+          {#each indexers as ix (ix.id)}
+            <div style="border:1px solid var(--border);border-radius:10px;padding:0.65rem 0.8rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
+              <div>
+                <strong>{ix.name}</strong>
+                <span class="status-pill {ix.source === 'db' ? 'info' : 'ok'}" style="margin-left:0.4rem;">{ix.source || 'db'}</span>
+                <div style="font-size:0.78rem;color:var(--text-muted);">{ix.base_url} · cats {ix.categories} · key {ix.api_key_mask || 'saved'}</div>
+              </div>
+              {#if isAdmin && ix.source === 'db'}
+                <button type="button" class="mwap-btn" onclick={() => void removeIndexer(ix.id)}>Remove</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if isAdmin}
+        <form style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:0.55rem;" onsubmit={addIndexer}>
+          <input class="mwap-input" required placeholder="Indexer Name (e.g. NZBgeek)" bind:value={idxName} />
+          <input class="mwap-input" required placeholder="https://api.indexer.example" bind:value={idxUrl} />
+          <input class="mwap-input" required type="password" placeholder="Newznab API Key" bind:value={idxKey} />
+          <input class="mwap-input" placeholder="Categories (2000,5000)" bind:value={idxCats} />
+          <button type="submit" class="mwap-btn mwap-btn-primary">Add Indexer</button>
+        </form>
+      {/if}
+    </div>
   </div>
 {/snippet}
 

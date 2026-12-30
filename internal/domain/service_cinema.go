@@ -1,0 +1,284 @@
+package domain
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+)
+
+func (s *Service) registerCinemaRoutes(mux *http.ServeMux, reqAuth func(http.HandlerFunc) http.Handler, reqAdmin func(http.HandlerFunc) http.Handler) {
+	// Unified Cinema Library (Home, Movies, TV Shows)
+	mux.Handle("GET /api/home", reqAuth(s.handleHomeOverview))
+	mux.Handle("GET /api/library/movies", reqAuth(s.handleLibraryMovies))
+	mux.Handle("GET /api/library/tv", reqAuth(s.handleLibraryTV))
+	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
+
+	// Watchlist (Future Auto-Download)
+	mux.Handle("GET /api/watchlist", reqAuth(s.handleListWatchlist))
+	mux.Handle("POST /api/watchlist", reqAuth(s.handleAddWatchlist))
+	mux.Handle("DELETE /api/watchlist/{id}", reqAuth(s.handleDeleteWatchlist))
+	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
+
+	// Direct Download & Live Activity Pipeline (Newznab + NZBGet, fallback to *arr)
+	mux.Handle("GET /api/activities", reqAuth(s.handleListActivities))
+	mux.Handle("POST /api/downloads", reqAuth(s.handleStartDownload))
+	mux.Handle("GET /api/newznab/search", reqAuth(s.handleNewznabSearch))
+
+	// Admin Newznab Indexers CRUD (AES-256-GCM encrypted in core.newznab_indexers)
+	mux.Handle("GET /api/settings/newznab", reqAuth(s.handleListNewznabIndexers))
+	mux.Handle("POST /api/settings/newznab", reqAdmin(s.handleUpsertNewznabIndexer))
+	mux.Handle("DELETE /api/settings/newznab/{id}", reqAdmin(s.handleDeleteNewznabIndexer))
+	mux.Handle("POST /api/settings/newznab/test", reqAdmin(s.handleTestNewznabIndexers))
+}
+
+func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	movies, _ := s.store.ListLibraryItems(ctx, "movie", "", 16)
+	tvEps, _ := s.store.ListLibraryItems(ctx, "tv", "", 200)
+	tvShows := GroupTVShows(tvEps)
+	if len(tvShows) > 16 {
+		tvShows = tvShows[:16]
+	}
+	activities, _ := s.store.ListDownloadActivities(ctx, 20)
+	watchlist, _ := s.store.ListWatchlistItems(ctx, "all")
+	readyWatchlist := make([]WatchlistItem, 0)
+	upcomingWatchlist := make([]WatchlistItem, 0)
+	for _, wItem := range watchlist {
+		if wItem.Status == "ready" {
+			readyWatchlist = append(readyWatchlist, wItem)
+		} else {
+			upcomingWatchlist = append(upcomingWatchlist, wItem)
+		}
+	}
+
+	// Quick picks: trending titles from TMDB if configured
+	var quickPicks []DiscoverItem
+	if s.catalog.Configured(ctx) {
+		if res, err := s.catalog.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1}); err == nil && res != nil {
+			s.enrichDiscoverItems(ctx, res.Items)
+			if len(res.Items) > 10 {
+				quickPicks = res.Items[:10]
+			} else {
+				quickPicks = res.Items
+			}
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"continue_watching":  []any{}, // populated with core.watch_progress in PR #4
+		"recent_movies":      movies,
+		"recent_tv":          tvShows,
+		"activities":         activities,
+		"watchlist_ready":    readyWatchlist,
+		"watchlist_upcoming": upcomingWatchlist,
+		"quick_picks":        quickPicks,
+	})
+}
+
+func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"movies": movies,
+		"total":  len(movies),
+	})
+}
+
+func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 2000)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	shows := GroupTVShows(eps)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"shows": shows,
+		"total": len(shows),
+	})
+}
+
+func (s *Service) handleLibraryIndex(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("sync") == "1" {
+		count, err := s.pipeline.IndexLocalLibrary(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "indexed": count})
+		return
+	}
+	go func() {
+		_, _ = s.pipeline.IndexLocalLibrary(context.Background())
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "status": "indexing"})
+}
+
+func (s *Service) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
+	status := r.URL.Query().Get("status")
+	items, err := s.store.ListWatchlistItems(r.Context(), status)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
+	var in WatchlistItem
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid watchlist payload")
+		return
+	}
+	if in.TMDBID <= 0 || (in.MediaType != "movie" && in.MediaType != "tv") {
+		writeJSONError(w, http.StatusBadRequest, "tmdb_id and media_type (movie|tv) required")
+		return
+	}
+	in.UserID = userIDFromReq(r)
+	if in.Status == "" {
+		in.Status = "watching"
+	}
+	if !in.AutoDownload {
+		in.AutoDownload = true
+	}
+	if err := s.store.UpsertWatchlistItem(r.Context(), &in); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"item": in})
+}
+
+func (s *Service) handleDeleteWatchlist(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteWatchlistItem(r.Context(), r.PathValue("id")); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Service) handleRunWatchlistCheck(w http.ResponseWriter, r *http.Request) {
+	grabbed, err := s.pipeline.RunWatchlistAutoGrab(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "grabbed": grabbed})
+}
+
+func (s *Service) handleListActivities(w http.ResponseWriter, r *http.Request) {
+	acts, err := s.store.ListDownloadActivities(r.Context(), 30)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"activities": acts})
+}
+
+func (s *Service) handleStartDownload(w http.ResponseWriter, r *http.Request) {
+	var in RequestTitleInput
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid download payload")
+		return
+	}
+	if in.TMDBID <= 0 || (in.MediaType != "movie" && in.MediaType != "tv") {
+		writeJSONError(w, http.StatusBadRequest, "tmdb_id and media_type (movie|tv) required")
+		return
+	}
+	act, err := s.pipeline.StartDownload(r.Context(), in, userIDFromReq(r))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"activity": act})
+}
+
+func (s *Service) handleNewznabSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	mt := q.Get("media_type")
+	if mt != "tv" {
+		mt = "movie"
+	}
+	title := strings.TrimSpace(q.Get("q"))
+	rels, err := s.newznab.SearchAll(r.Context(), mt, 0, title, 0, nil)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"releases": rels})
+}
+
+func (s *Service) handleListNewznabIndexers(w http.ResponseWriter, r *http.Request) {
+	indexers := s.newznab.ResolveIndexers(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"indexers": indexers})
+}
+
+func (s *Service) handleUpsertNewznabIndexer(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ID         string `json:"id"`
+		Name       string `json:"name"`
+		BaseURL    string `json:"base_url"`
+		APIKey     string `json:"api_key"`
+		Categories string `json:"categories"`
+		Priority   int    `json:"priority"`
+		Enabled    *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid indexer payload")
+		return
+	}
+	enabled := true
+	if in.Enabled != nil {
+		enabled = *in.Enabled
+	}
+	ix := &NewznabIndexer{
+		ID:         in.ID,
+		Name:       in.Name,
+		BaseURL:    in.BaseURL,
+		Categories: in.Categories,
+		Priority:   in.Priority,
+		Enabled:    enabled,
+	}
+	if err := s.newznab.SaveIndexer(r.Context(), ix, in.APIKey); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"indexers": s.newznab.ResolveIndexers(r.Context()),
+	})
+}
+
+func (s *Service) handleDeleteNewznabIndexer(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.DeleteNewznabIndexer(r.Context(), r.PathValue("id")); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "indexer not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"indexers": s.newznab.ResolveIndexers(r.Context()),
+	})
+}
+
+func (s *Service) handleTestNewznabIndexers(w http.ResponseWriter, r *http.Request) {
+	indexers := s.newznab.ResolveIndexers(r.Context())
+	results := make([]map[string]any, 0, len(indexers))
+	for _, ix := range indexers {
+		ok, msg := s.newznab.TestIndexer(r.Context(), ix)
+		results = append(results, map[string]any{
+			"name":    ix.Name,
+			"ok":      ok,
+			"message": msg,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results})
+}

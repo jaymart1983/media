@@ -67,6 +67,111 @@ export interface TitleDetails {
   can_request: boolean;
   request_service?: string;
   arr_options?: ArrOptions;
+  trailer_key?: string;
+  trailer_name?: string;
+  trailer_embed_url?: string;
+  in_watchlist?: boolean;
+  library_item_id?: string;
+}
+
+export interface CinemaLibraryItem {
+  id: string;
+  media_type: 'movie' | 'tv';
+  tmdb_id: number;
+  title: string;
+  sort_title?: string;
+  year: number;
+  overview?: string;
+  poster_url?: string;
+  backdrop_url?: string;
+  vote_average: number;
+  genres?: string[];
+  season_number?: number;
+  episode_number?: number;
+  episode_title?: string;
+  file_id?: string;
+  file_path?: string;
+  size_bytes: number;
+  duration_sec: number;
+  video_codec?: string;
+  width?: number;
+  height?: number;
+  hdr?: boolean;
+  audio_codec?: string;
+  audio_channels?: number;
+  added_at: string;
+}
+
+export interface TVSeasonGroup {
+  season_number: number;
+  episodes: CinemaLibraryItem[];
+}
+
+export interface TVShowGroup {
+  key: string;
+  tmdb_id: number;
+  title: string;
+  year: number;
+  overview?: string;
+  poster_url?: string;
+  backdrop_url?: string;
+  vote_average: number;
+  episode_count: number;
+  latest_added: string;
+  seasons: TVSeasonGroup[];
+}
+
+export interface WatchlistItem {
+  id: string;
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  year: number;
+  release_date?: string;
+  poster_url?: string;
+  status: string;
+  auto_download: boolean;
+  library_item_id?: string;
+  last_note?: string;
+}
+
+export interface DownloadActivity {
+  id: string;
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  year: number;
+  poster_url?: string;
+  stage: 'searching' | 'downloading' | 'unpacking' | 'transcoding' | 'moving' | 'ready' | 'failed';
+  progress_pct: number;
+  speed_bps: number;
+  eta_seconds: number;
+  nzb_name?: string;
+  indexer_name?: string;
+  retry_count: number;
+  library_item_id?: string;
+  error_message?: string;
+  updated_at: string;
+}
+
+export interface ReadyToast {
+  activity_id: string;
+  library_item_id: string;
+  media_type: 'movie' | 'tv';
+  title: string;
+  poster_url?: string;
+  watch_url: string;
+}
+
+export interface NewznabIndexer {
+  id: string;
+  name: string;
+  base_url: string;
+  api_key_mask?: string;
+  categories: string;
+  priority: number;
+  enabled: boolean;
+  source?: string;
 }
 
 export interface AudioStreamInfo {
@@ -268,6 +373,8 @@ class MediaStore {
   me = $state<MeResponse | null>(null);
   transcodeBadge = $state(0);
   auditBadge = $state(0);
+  activities = $state<DownloadActivity[]>([]);
+  readyToast = $state<ReadyToast | null>(null);
 
   private hub: StreamHub | null = null;
   private listeners = new Set<(type: string, data: unknown) => void>();
@@ -278,6 +385,10 @@ class MediaStore {
 
   get isAdmin(): boolean {
     return this.me?.user?.role === 'admin';
+  }
+
+  get activeDownloads(): DownloadActivity[] {
+    return this.activities.filter((a) => a.stage !== 'ready' && a.stage !== 'failed');
   }
 
   async refresh(): Promise<void> {
@@ -291,9 +402,23 @@ class MediaStore {
     if (this.authenticated) {
       this.ensureStream();
       void this.refreshBadges();
+      void this.refreshActivities();
     } else {
       this.stopStream();
     }
+  }
+
+  async refreshActivities(): Promise<void> {
+    try {
+      const res = await apiFetch<{ activities: DownloadActivity[] }>('/api/activities');
+      this.activities = res.activities || [];
+    } catch {
+      // ignore
+    }
+  }
+
+  dismissReadyToast(): void {
+    this.readyToast = null;
   }
 
   async refreshBadges(): Promise<void> {
@@ -327,6 +452,28 @@ class MediaStore {
       }
       if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
         void this.refreshBadges();
+      }
+      if (msg.type === 'activity.updated' && msg.data && typeof msg.data === 'object') {
+        const act = msg.data as DownloadActivity;
+        const idx = this.activities.findIndex((a) => a.id === act.id);
+        if (idx >= 0) {
+          this.activities = this.activities.map((a) => (a.id === act.id ? act : a));
+        } else {
+          this.activities = [act, ...this.activities];
+        }
+      }
+      if (msg.type === 'activity.ready' && msg.data && typeof msg.data === 'object') {
+        const toast = msg.data as ReadyToast;
+        this.readyToast = toast;
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification(`${toast.title} is ready to watch!`, {
+              body: 'Download & 5.1 audio post-processing finished.'
+            });
+          } catch {
+            // ignore
+          }
+        }
       }
     });
   }
