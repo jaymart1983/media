@@ -1,0 +1,264 @@
+<script lang="ts">
+  import {
+    apiFetch,
+    ConnectedAiPanel,
+    ProfileSettingsPanel,
+    ThemePicker,
+    type ProfileSettingsTab
+  } from '@mwap/ui';
+  import { mediaStore, type SettingView } from '$lib/media.svelte';
+
+  interface TestResult {
+    service: string;
+    configured: boolean;
+    ok: boolean;
+    message: string;
+  }
+
+  let settings = $state<SettingView[]>([]);
+  let isAdmin = $state(false);
+  let draftValues = $state<Record<string, string>>({});
+  let saving = $state(false);
+  let testing = $state(false);
+  let saveMsg = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  let testResults = $state<TestResult[]>([]);
+
+  const groupedSettings = $derived.by(() => {
+    const map = new Map<string, SettingView[]>();
+    for (const s of settings) {
+      const list = map.get(s.group) || [];
+      list.push(s);
+      map.set(s.group, list);
+    }
+    return Array.from(map.entries());
+  });
+
+  async function loadIntegrations() {
+    try {
+      const res = await apiFetch<{ is_admin: boolean; settings: SettingView[] }>(
+        '/api/settings/integrations'
+      );
+      isAdmin = res.is_admin;
+      settings = res.settings || [];
+      const nextDraft: Record<string, string> = {};
+      for (const s of settings) {
+        nextDraft[s.key] = s.is_secret ? '' : s.value;
+      }
+      draftValues = nextDraft;
+    } catch {
+      // ignore
+    }
+  }
+
+  async function saveIntegrations(e: SubmitEvent) {
+    e.preventDefault();
+    saving = true;
+    saveMsg = null;
+    try {
+      const updates: Record<string, string> = {};
+      for (const s of settings) {
+        const val = (draftValues[s.key] ?? '').trim();
+        if (s.is_secret) {
+          if (val !== '') updates[s.key] = val;
+        } else if (val !== s.value) {
+          updates[s.key] = val;
+        }
+      }
+      const res = await apiFetch<{ settings: SettingView[] }>('/api/settings/integrations', {
+        method: 'PUT',
+        body: JSON.stringify({ updates })
+      });
+      settings = res.settings || [];
+      const nextDraft: Record<string, string> = {};
+      for (const s of settings) {
+        nextDraft[s.key] = s.is_secret ? '' : s.value;
+      }
+      draftValues = nextDraft;
+      saveMsg = { tone: 'ok', text: 'Encrypted integration overrides saved.' };
+    } catch (err) {
+      saveMsg = {
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Failed to save integrations'
+      };
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function clearOverride(key: string) {
+    saving = true;
+    saveMsg = null;
+    try {
+      const res = await apiFetch<{ settings: SettingView[] }>('/api/settings/integrations', {
+        method: 'PUT',
+        body: JSON.stringify({ updates: {}, clear_keys: [key] })
+      });
+      settings = res.settings || [];
+      const nextDraft: Record<string, string> = {};
+      for (const s of settings) {
+        nextDraft[s.key] = s.is_secret ? '' : s.value;
+      }
+      draftValues = nextDraft;
+      saveMsg = { tone: 'ok', text: `Cleared DB override for ${key} (reverted to environment default).` };
+    } catch (err) {
+      saveMsg = { tone: 'danger', text: err instanceof Error ? err.message : 'Failed to clear override' };
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function runConnectionTests() {
+    testing = true;
+    testResults = [];
+    try {
+      const res = await apiFetch<{ results: TestResult[] }>('/api/settings/integrations/test', {
+        method: 'POST'
+      });
+      testResults = res.results || [];
+    } catch (err) {
+      saveMsg = { tone: 'danger', text: err instanceof Error ? err.message : 'Connection test failed' };
+    } finally {
+      testing = false;
+    }
+  }
+
+  $effect(() => {
+    void loadIntegrations();
+  });
+
+  const extraTabs = $derived<ProfileSettingsTab[]>([
+    { id: 'integrations', label: 'Integrations', icon: 'plug', content: integrationsTab },
+    { id: 'appearance', label: 'Appearance', icon: 'palette', content: appearanceTab },
+    { id: 'mcp', label: 'Connected AI & MCP', icon: 'sliders', content: mcpTab },
+    { id: 'notifications', label: 'Notifications', icon: 'bell', content: notificationsTab }
+  ]);
+</script>
+
+<svelte:head>
+  <title>Settings — Media</title>
+</svelte:head>
+
+{#snippet integrationsTab()}
+  <div style="display:flex;flex-direction:column;gap:1rem;">
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.75rem;">
+      <div>
+        <h2 style="margin:0 0 0.25rem;font-size:1.1rem;">Media Stack Integrations</h2>
+        <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">
+          Values fall back automatically to environment variables. Admin overrides saved here are encrypted at rest with AES-256-GCM in PostgreSQL.
+        </p>
+      </div>
+      {#if isAdmin}
+        <button type="button" class="mwap-btn" disabled={testing} onclick={() => void runConnectionTests()}>
+          {testing ? 'Testing…' : 'Test Connections'}
+        </button>
+      {/if}
+    </div>
+
+    {#if saveMsg}
+      <div
+        class="mwap-card"
+        style="padding:0.75rem 0.9rem;border-color:{saveMsg.tone === 'ok' ? '#16a34a' : '#dc2626'};"
+      >
+        {saveMsg.text}
+      </div>
+    {/if}
+
+    {#if testResults.length > 0}
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:0.55rem;">
+        {#each testResults as tr (tr.service)}
+          <div class="mwap-card" style="padding:0.7rem 0.85rem;display:flex;flex-direction:column;gap:0.25rem;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <strong style="text-transform:uppercase;font-size:0.82rem;">{tr.service}</strong>
+              <span class="status-pill {tr.ok ? 'ok' : tr.configured ? 'danger' : 'muted'}">
+                {tr.ok ? 'Connected' : tr.configured ? 'Error' : 'Unset'}
+              </span>
+            </div>
+            <span style="font-size:0.78rem;color:var(--text-muted);">{tr.message}</span>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <form style="display:flex;flex-direction:column;gap:1.1rem;" onsubmit={saveIntegrations}>
+      {#each groupedSettings as [groupName, items] (groupName)}
+        <fieldset style="border:1px solid var(--border);border-radius:12px;padding:0.95rem;margin:0;display:grid;gap:0.75rem;">
+          <legend style="padding:0 0.4rem;font-weight:600;font-size:0.9rem;">{groupName}</legend>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0.75rem;">
+            {#each items as item (item.key)}
+              <div style="display:flex;flex-direction:column;gap:0.3rem;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
+                  <label for="setting-{item.key}" style="font-size:0.83rem;font-weight:500;">{item.label}</label>
+                  <span class="status-pill {item.source === 'db' ? 'info' : item.source === 'env' ? 'ok' : 'muted'}">
+                    {item.source === 'db' ? 'DB Override' : item.source === 'env' ? 'Env' : item.source === 'default' ? 'Default' : 'Unset'}
+                  </span>
+                </div>
+                <input
+                  id="setting-{item.key}"
+                  class="mwap-input"
+                  type={item.is_secret ? 'password' : 'text'}
+                  disabled={!isAdmin}
+                  placeholder={item.is_secret && item.configured ? `Saved (${item.value}) — enter new to replace` : item.placeholder || item.env_var}
+                  bind:value={draftValues[item.key]}
+                  autocomplete="off"
+                />
+                <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.74rem;color:var(--text-muted);">
+                  <code>{item.env_var}</code>
+                  {#if isAdmin && item.source === 'db'}
+                    <button
+                      type="button"
+                      style="background:none;border:0;color:var(--accent);cursor:pointer;font-size:0.74rem;padding:0;"
+                      onclick={() => void clearOverride(item.key)}
+                    >
+                      Revert to env
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        </fieldset>
+      {/each}
+
+      {#if isAdmin}
+        <div>
+          <button type="submit" class="mwap-btn mwap-btn-primary" disabled={saving}>
+            {saving ? 'Saving…' : 'Save Encrypted Overrides'}
+          </button>
+        </div>
+      {:else}
+        <p style="margin:0;font-size:0.86rem;color:var(--text-muted);">
+          Sign in with an admin account to update integration keys or run live connection tests.
+        </p>
+      {/if}
+    </form>
+  </div>
+{/snippet}
+
+{#snippet appearanceTab()}
+  <div style="display:flex;flex-direction:column;gap:0.75rem;">
+    <h2 style="margin:0;font-size:1.1rem;">Appearance</h2>
+    <ThemePicker />
+  </div>
+{/snippet}
+
+{#snippet mcpTab()}
+  <ConnectedAiPanel />
+{/snippet}
+
+{#snippet notificationsTab()}
+  <div style="display:flex;flex-direction:column;gap:0.5rem;">
+    <h2 style="margin:0;font-size:1.1rem;">Notifications</h2>
+    <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
+      Real-time transcode job progress, library scan completions, and daily Gemini AI Media Audit alerts stream automatically over SSE.
+    </p>
+  </div>
+{/snippet}
+
+<section class="media-page">
+  <ProfileSettingsPanel
+    user={mediaStore.me?.user ?? null}
+    me={mediaStore.me}
+    {extraTabs}
+    onUpdated={() => void mediaStore.refresh()}
+  />
+</section>

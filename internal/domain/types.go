@@ -1,0 +1,566 @@
+package domain
+
+import "time"
+
+// Local availability statuses computed by cross-referencing Plex + Sonarr + Radarr + local requests.
+const (
+	LocalStatusInLibrary    = "in_library"
+	LocalStatusDownloading  = "downloading"
+	LocalStatusMonitored    = "monitored"
+	LocalStatusNotInLibrary = "not_in_library"
+)
+
+// Transcode job statuses.
+const (
+	JobStatusQueued    = "queued"
+	JobStatusRunning   = "running"
+	JobStatusPaused    = "paused"
+	JobStatusCompleted = "completed"
+	JobStatusFailed    = "failed"
+	JobStatusCancelled = "cancelled"
+	JobStatusSkipped   = "skipped"
+)
+
+// Transcode job execution modes.
+const (
+	JobModeExecute = "execute"
+	JobModeDryRun  = "dry_run"
+)
+
+// Compliance flags detected on scanned local media files.
+const (
+	FlagNonHEVC             = "non_hevc"
+	FlagHEAAC51             = "he_aac_51"
+	FlagIncompatibleAudio   = "incompatible_audio"
+	FlagMissingDefaultAudio = "missing_default_audio"
+)
+
+// Audit fix actions.
+const (
+	FixActionNone           = "none"
+	FixActionQueueTranscode = "queue_transcode"
+	FixActionSonarrSearch   = "sonarr_search"
+	FixActionRadarrSearch   = "radarr_search"
+	FixActionNZBGetResume   = "nzbget_resume"
+	FixActionNZBGetRetry    = "nzbget_retry"
+	FixActionPlexScan       = "plex_scan"
+)
+
+// StreamingProvider represents a TMDB Watch Provider filter chip.
+type StreamingProvider struct {
+	ID    int    `json:"id"`
+	Slug  string `json:"slug"`
+	Name  string `json:"name"`
+	Color string `json:"color"`
+}
+
+// Genre represents a TMDB movie or TV genre.
+type Genre struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// DiscoverQuery configures a browse or search request against CatalogProvider.
+type DiscoverQuery struct {
+	Section    string // trending | new | movies | tv
+	MediaType  string // all | movie | tv
+	ProviderID int    // TMDB watch provider ID (0 = all)
+	GenreID    int
+	Region     string // ISO-3166-1 alpha-2, default US
+	Page       int
+	Query      string
+}
+
+// DiscoverItem is a single movie or TV show card enriched with local library status.
+type DiscoverItem struct {
+	TMDBID        int      `json:"tmdb_id"`
+	MediaType     string   `json:"media_type"` // movie | tv
+	Title         string   `json:"title"`
+	Year          int      `json:"year,omitempty"`
+	ReleaseDate   string   `json:"release_date,omitempty"`
+	Overview      string   `json:"overview,omitempty"`
+	PosterURL     string   `json:"poster_url,omitempty"`
+	BackdropURL   string   `json:"backdrop_url,omitempty"`
+	VoteAverage   float64  `json:"vote_average"`
+	Popularity    float64  `json:"popularity,omitempty"`
+	GenreIDs      []int    `json:"genre_ids,omitempty"`
+	LocalStatus   string   `json:"local_status"` // in_library | downloading | monitored | not_in_library
+	LocalDetail   string   `json:"local_detail,omitempty"`
+	ProviderNames []string `json:"provider_names,omitempty"`
+}
+
+// DiscoverResult is a paginated catalog response.
+type DiscoverResult struct {
+	Section      string         `json:"section"`
+	Region       string         `json:"region"`
+	Page         int            `json:"page"`
+	TotalPages   int            `json:"total_pages"`
+	TotalResults int            `json:"total_results"`
+	Configured   bool           `json:"configured"`
+	Notice       string         `json:"notice,omitempty"`
+	Items        []DiscoverItem `json:"items"`
+}
+
+// CastMember is a top-billed actor in TitleDetails.
+type CastMember struct {
+	Name        string `json:"name"`
+	Character   string `json:"character,omitempty"`
+	ProfileURL  string `json:"profile_url,omitempty"`
+}
+
+// WatchProviderBadge represents streaming/rent/buy availability for a title.
+type WatchProviderBadge struct {
+	ID       int    `json:"id"`
+	Name     string `json:"name"`
+	LogoURL  string `json:"logo_url,omitempty"`
+	Category string `json:"category"` // flatrate | free | ads | rent | buy
+}
+
+// TitleDetails is the full modal/drawer payload for a movie or TV show.
+type TitleDetails struct {
+	TMDBID         int                  `json:"tmdb_id"`
+	MediaType      string               `json:"media_type"`
+	Title          string               `json:"title"`
+	Tagline        string               `json:"tagline,omitempty"`
+	Year           int                  `json:"year,omitempty"`
+	ReleaseDate    string               `json:"release_date,omitempty"`
+	Overview       string               `json:"overview,omitempty"`
+	PosterURL      string               `json:"poster_url,omitempty"`
+	BackdropURL    string               `json:"backdrop_url,omitempty"`
+	VoteAverage    float64              `json:"vote_average"`
+	RuntimeMinutes int                  `json:"runtime_minutes,omitempty"`
+	SeasonCount    int                  `json:"season_count,omitempty"`
+	EpisodeCount   int                  `json:"episode_count,omitempty"`
+	Status         string               `json:"status,omitempty"`
+	IMDBID         string               `json:"imdb_id,omitempty"`
+	TVDBID         int                  `json:"tvdb_id,omitempty"`
+	Genres         []Genre              `json:"genres,omitempty"`
+	Cast           []CastMember         `json:"cast,omitempty"`
+	WatchProviders []WatchProviderBadge `json:"watch_providers,omitempty"`
+	LocalStatus    string               `json:"local_status"`
+	LocalDetail    string               `json:"local_detail,omitempty"`
+	CanRequest     bool                 `json:"can_request"`
+	RequestService string               `json:"request_service,omitempty"` // radarr | sonarr
+	ArrOptions     *ArrOptions          `json:"arr_options,omitempty"`
+}
+
+// ArrQualityProfile represents a Radarr or Sonarr quality profile.
+type ArrQualityProfile struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+// ArrRootFolder represents a Radarr or Sonarr root folder.
+type ArrRootFolder struct {
+	ID        int    `json:"id"`
+	Path      string `json:"path"`
+	FreeSpace int64  `json:"free_space"`
+}
+
+// ArrOptions holds available profiles and root folders for 1-tap requests.
+type ArrOptions struct {
+	Service         string              `json:"service"` // radarr | sonarr
+	Configured      bool                `json:"configured"`
+	QualityProfiles []ArrQualityProfile `json:"quality_profiles"`
+	RootFolders     []ArrRootFolder     `json:"root_folders"`
+}
+
+// RequestTitleInput is the payload for requesting a movie or TV series.
+type RequestTitleInput struct {
+	TMDBID           int    `json:"tmdb_id"`
+	MediaType        string `json:"media_type"` // movie | tv
+	Title            string `json:"title"`
+	Year             int    `json:"year"`
+	PosterURL        string `json:"poster_url"`
+	QualityProfileID int    `json:"quality_profile_id"`
+	RootFolderPath   string `json:"root_folder_path"`
+	SearchNow        bool   `json:"search_now"`
+}
+
+// RequestTitleResult is returned by AcquisitionProvider.RequestTitle.
+type RequestTitleResult struct {
+	Service    string `json:"service"`
+	ExternalID int    `json:"external_id"`
+	Status     string `json:"status"`
+	Message    string `json:"message"`
+}
+
+// MediaRequest is a persisted request row in core.media_requests.
+type MediaRequest struct {
+	ID               string    `json:"id"`
+	UserID           string    `json:"user_id"`
+	TMDBID           int       `json:"tmdb_id"`
+	MediaType        string    `json:"media_type"`
+	Title            string    `json:"title"`
+	Year             int       `json:"year"`
+	PosterPath       string    `json:"poster_path,omitempty"`
+	TargetService    string    `json:"target_service"`
+	ExternalID       int       `json:"external_id"`
+	QualityProfileID int       `json:"quality_profile_id"`
+	RootFolderPath   string    `json:"root_folder_path"`
+	Status           string    `json:"status"`
+	ErrorMessage     string    `json:"error_message,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// LibraryHealth summarizes Plex connection and library status.
+type LibraryHealth struct {
+	Configured    bool             `json:"configured"`
+	Reachable     bool             `json:"reachable"`
+	ServerName    string           `json:"server_name,omitempty"`
+	Version       string           `json:"version,omitempty"`
+	TotalItems    int              `json:"total_items"`
+	Sections      []LibrarySection `json:"sections,omitempty"`
+	RecentlyAdded []LibraryItem    `json:"recently_added,omitempty"`
+	Error         string           `json:"error,omitempty"`
+}
+
+// LibrarySection describes one Plex library section.
+type LibrarySection struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	Type  string `json:"type"` // movie | show
+	Count int    `json:"count"`
+}
+
+// LibraryItem represents a movie or show known to Plex.
+type LibraryItem struct {
+	RatingKey string `json:"rating_key"`
+	Title     string `json:"title"`
+	Year      int    `json:"year"`
+	Type      string `json:"type"` // movie | tv
+	TMDBID    int    `json:"tmdb_id,omitempty"`
+	IMDBID    string `json:"imdb_id,omitempty"`
+	AddedAt   int64  `json:"added_at,omitempty"`
+}
+
+// LibraryInventory is an indexed snapshot of Plex holdings for fast lookup.
+type LibraryInventory struct {
+	MoviesByTMDB map[int]LibraryItem
+	TVByTMDB     map[int]LibraryItem
+	ByTitleYear  map[string]LibraryItem
+	Health       LibraryHealth
+}
+
+// ArrItemStatus holds Radarr/Sonarr status for one TMDB title.
+type ArrItemStatus struct {
+	TMDBID        int
+	ExternalID    int
+	Title         string
+	Monitored     bool
+	HasFile       bool
+	Downloading   bool
+	MissingCount  int
+	Service       string // radarr | sonarr
+	Path          string
+}
+
+// QueueProblem represents a stuck, failed, or stalled queue/history item.
+type QueueProblem struct {
+	Service   string `json:"service"` // nzbget | sonarr | radarr
+	ID        int    `json:"id"`
+	Title     string `json:"title"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason"`
+	FixAction string `json:"fix_action"`
+}
+
+// HealthIssue represents a Radarr/Sonarr health check or root folder warning.
+type HealthIssue struct {
+	Service string `json:"service"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
+}
+
+// AcquisitionSnapshot aggregates Radarr, Sonarr, and NZBGet state for discovery cross-ref and auditing.
+type AcquisitionSnapshot struct {
+	RadarrConfigured  bool                     `json:"radarr_configured"`
+	RadarrReachable   bool                     `json:"radarr_reachable"`
+	RadarrError       string                   `json:"radarr_error,omitempty"`
+	RadarrMovieCount  int                      `json:"radarr_movie_count"`
+	RadarrMissing     int                      `json:"radarr_missing"`
+	SonarrConfigured  bool                     `json:"sonarr_configured"`
+	SonarrReachable   bool                     `json:"sonarr_reachable"`
+	SonarrError       string                   `json:"sonarr_error,omitempty"`
+	SonarrSeriesCount int                      `json:"sonarr_series_count"`
+	SonarrMissing     int                      `json:"sonarr_missing"`
+	NZBGetConfigured  bool                     `json:"nzbget_configured"`
+	NZBGetReachable   bool                     `json:"nzbget_reachable"`
+	NZBGetError       string                   `json:"nzbget_error,omitempty"`
+	NZBGetPaused      bool                     `json:"nzbget_paused"`
+	NZBGetQueueCount  int                      `json:"nzbget_queue_count"`
+	MoviesByTMDB      map[int]ArrItemStatus    `json:"-"`
+	TVByTMDB          map[int]ArrItemStatus    `json:"-"`
+	QueueProblems     []QueueProblem           `json:"queue_problems,omitempty"`
+	HealthIssues      []HealthIssue            `json:"health_issues,omitempty"`
+	MissingMovies     []ArrItemStatus          `json:"missing_movies,omitempty"`
+	MissingSeries     []ArrItemStatus          `json:"missing_series,omitempty"`
+}
+
+// AudioStreamInfo describes one audio stream parsed from ffprobe.
+type AudioStreamInfo struct {
+	StreamIndex int    `json:"stream_index"` // absolute stream index
+	AudioIndex  int    `json:"audio_index"`  // 0-based audio track index
+	Codec       string `json:"codec"`
+	Profile     string `json:"profile,omitempty"`
+	Channels    int    `json:"channels"`
+	ChannelLayout string `json:"channel_layout,omitempty"`
+	Bitrate     int64  `json:"bitrate,omitempty"`
+	Language    string `json:"language,omitempty"`
+	Title       string `json:"title,omitempty"`
+	IsDefault   bool   `json:"is_default"`
+	IsHEAAC     bool   `json:"is_he_aac"`
+}
+
+// MediaFile represents an indexed local media file.
+type MediaFile struct {
+	ID              string            `json:"id"`
+	FilePath        string            `json:"file_path"`
+	RelPath         string            `json:"rel_path"`
+	LibraryFolder   string            `json:"library_folder"`
+	FileName        string            `json:"file_name"`
+	Container       string            `json:"container"`
+	SizeBytes       int64             `json:"size_bytes"`
+	MtimeUnix       int64             `json:"mtime_unix"`
+	DurationSec     float64           `json:"duration_sec"`
+	VideoCodec      string            `json:"video_codec"`
+	VideoProfile    string            `json:"video_profile,omitempty"`
+	Width           int               `json:"width"`
+	Height          int               `json:"height"`
+	HDR             bool              `json:"hdr"`
+	AudioCodec      string            `json:"audio_codec"`
+	AudioProfile    string            `json:"audio_profile,omitempty"`
+	AudioChannels   int               `json:"audio_channels"`
+	AudioDefaultOK  bool              `json:"audio_default_ok"`
+	AudioStreams    []AudioStreamInfo `json:"audio_streams"`
+	ProbeJSON       map[string]any    `json:"probe_json,omitempty"`
+	ComplianceFlags []string          `json:"compliance_flags"`
+	NeedsTranscode  bool              `json:"needs_transcode"`
+	LastScannedAt   time.Time         `json:"last_scanned_at"`
+	CreatedAt       time.Time         `json:"created_at"`
+	UpdatedAt       time.Time         `json:"updated_at"`
+}
+
+// ProbeResult is the structured output of ffprobe on a media file.
+type ProbeResult struct {
+	Container      string
+	SizeBytes      int64
+	DurationSec    float64
+	VideoCodec     string
+	VideoProfile   string
+	Width          int
+	Height         int
+	HDR            bool
+	AudioCodec     string
+	AudioProfile   string
+	AudioChannels  int
+	AudioDefaultOK bool
+	AudioStreams   []AudioStreamInfo
+	RawJSON        map[string]any
+}
+
+// TranscodeProfile defines configurable video/audio encoding rules.
+type TranscodeProfile struct {
+	ID                         string    `json:"id"`
+	Name                       string    `json:"name"`
+	Description                string    `json:"description"`
+	IsDefault                  bool      `json:"is_default"`
+	Enabled                    bool      `json:"enabled"`
+	TargetVideoCodec           string    `json:"target_video_codec"`
+	PreferQSV                  bool      `json:"prefer_qsv"`
+	CPUFallback                bool      `json:"cpu_fallback"`
+	VideoCRF                   int       `json:"video_crf"`
+	QSVGlobalQuality           int       `json:"qsv_global_quality"`
+	SkipIfHEVC                 bool      `json:"skip_if_hevc"`
+	NormalizeAudio             bool      `json:"normalize_audio"`
+	TargetAudioCodec           string    `json:"target_audio_codec"`
+	TargetAudioBitrate         string    `json:"target_audio_bitrate"`
+	TargetAudioChannels        int       `json:"target_audio_channels"`
+	IncompatibleAudioCodecs    []string  `json:"incompatible_audio_codecs"`
+	EnforceEnglishDefaultAudio bool      `json:"enforce_english_default_audio"`
+	KeepBackup                 bool      `json:"keep_backup"`
+	OutputContainer            string    `json:"output_container"`
+	CreatedAt                  time.Time `json:"created_at"`
+	UpdatedAt                  time.Time `json:"updated_at"`
+}
+
+// TranscodeCapabilities reports ffmpeg, ffprobe, and Intel QSV/VAAPI hardware availability.
+type TranscodeCapabilities struct {
+	FFmpegAvailable  bool   `json:"ffmpeg_available"`
+	FFprobeAvailable bool   `json:"ffprobe_available"`
+	DRIAvailable     bool   `json:"dri_available"`
+	DRIDevice        string `json:"dri_device,omitempty"`
+	QSVAvailable     bool   `json:"qsv_available"`
+	ActiveEncoder    string `json:"active_encoder"` // hevc_qsv | libx265 | unavailable
+	FFmpegVersion    string `json:"ffmpeg_version,omitempty"`
+}
+
+// TranscodePlan describes the exact action and ffmpeg argv computed for a file + profile.
+type TranscodePlan struct {
+	NeedsWork       bool     `json:"needs_work"`
+	SkipReason      string   `json:"skip_reason,omitempty"`
+	VideoAction     string   `json:"video_action"` // hevc_qsv | libx265 | copy
+	AudioAction     string   `json:"audio_action"` // normalize_eac3 | fix_default_only | copy
+	PrimaryAudioIdx int      `json:"primary_audio_idx"`
+	Summary         string   `json:"summary"`
+	EncoderUsed     string   `json:"encoder_used"`
+	OutputExt       string   `json:"output_ext"`
+	Args            []string `json:"args"`
+	CommandString   string   `json:"command_string"`
+}
+
+// TranscodeProgress is emitted during an active ffmpeg job.
+type TranscodeProgress struct {
+	JobID       string  `json:"job_id"`
+	ProgressPct float64 `json:"progress_pct"`
+	FPS         float64 `json:"fps"`
+	ETASeconds  int     `json:"eta_seconds"`
+	Status      string  `json:"status"`
+}
+
+// TranscodeOutcome is returned by TranscodeEngine.Execute.
+type TranscodeOutcome struct {
+	Skipped       bool
+	SkipReason    string
+	EncoderUsed   string
+	PlannedAction string
+	CommandString string
+	OriginalBytes int64
+	OutputBytes   int64
+	BytesSaved    int64
+	OutputPath    string
+	UpdatedProbe  *ProbeResult
+}
+
+// TranscodeJob is a persisted queue/history record.
+type TranscodeJob struct {
+	ID            string     `json:"id"`
+	FileID        string     `json:"file_id,omitempty"`
+	FilePath      string     `json:"file_path"`
+	ProfileID     string     `json:"profile_id,omitempty"`
+	Status        string     `json:"status"`
+	Mode          string     `json:"mode"`
+	PlannedAction string     `json:"planned_action"`
+	FFmpegCommand string     `json:"ffmpeg_command"`
+	EncoderUsed   string     `json:"encoder_used"`
+	ProgressPct   float64    `json:"progress_pct"`
+	FPS           float64    `json:"fps"`
+	ETASeconds    int        `json:"eta_seconds"`
+	OriginalBytes int64      `json:"original_bytes"`
+	OutputBytes   int64      `json:"output_bytes"`
+	BytesSaved    int64      `json:"bytes_saved"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+	StartedAt     *time.Time `json:"started_at,omitempty"`
+	CompletedAt   *time.Time `json:"completed_at,omitempty"`
+	CreatedBy     string     `json:"created_by,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+}
+
+// TranscodeStats summarizes storage savings and compliance counts.
+type TranscodeStats struct {
+	TotalFiles           int   `json:"total_files"`
+	NeedsTranscodeCount  int   `json:"needs_transcode_count"`
+	NonHEVCCount         int   `json:"non_hevc_count"`
+	HEAAC51Count         int   `json:"he_aac_51_count"`
+	MissingDefaultCount  int   `json:"missing_default_count"`
+	TotalLibraryBytes    int64 `json:"total_library_bytes"`
+	QueuedJobs           int   `json:"queued_jobs"`
+	RunningJobs          int   `json:"running_jobs"`
+	CompletedJobs        int   `json:"completed_jobs"`
+	FailedJobs           int   `json:"failed_jobs"`
+	TotalBytesSaved      int64 `json:"total_bytes_saved"`
+	TotalOriginalEncoded int64 `json:"total_original_encoded"`
+}
+
+// AuditRun is a persisted media health audit summary.
+type AuditRun struct {
+	ID               string         `json:"id"`
+	Trigger          string         `json:"trigger"`
+	Status           string         `json:"status"`
+	AIProvider       string         `json:"ai_provider"`
+	ExecutiveSummary string         `json:"executive_summary"`
+	Recommendations  []string       `json:"recommendations"`
+	Metrics          map[string]any `json:"metrics"`
+	FindingsCount    int            `json:"findings_count"`
+	CriticalCount    int            `json:"critical_count"`
+	WarningCount     int            `json:"warning_count"`
+	TriggeredBy      string         `json:"triggered_by,omitempty"`
+	StartedAt        time.Time      `json:"started_at"`
+	CompletedAt      *time.Time     `json:"completed_at,omitempty"`
+}
+
+// AuditFinding is a single actionable finding inside an AuditRun.
+type AuditFinding struct {
+	ID         string         `json:"id"`
+	RunID      string         `json:"run_id"`
+	Category   string         `json:"category"` // transcode | nzbget | sonarr | radarr | plex | system
+	Severity   string         `json:"severity"` // critical | warning | info
+	Title      string         `json:"title"`
+	Detail     string         `json:"detail"`
+	TargetRef  string         `json:"target_ref,omitempty"`
+	FixAction  string         `json:"fix_action"`
+	FixPayload map[string]any `json:"fix_payload,omitempty"`
+	Resolved   bool           `json:"resolved"`
+	ResolvedAt *time.Time     `json:"resolved_at,omitempty"`
+	CreatedAt  time.Time      `json:"created_at"`
+}
+
+// AuditRunDetail combines a run with all of its findings.
+type AuditRunDetail struct {
+	Run      AuditRun       `json:"run"`
+	Findings []AuditFinding `json:"findings"`
+}
+
+// FixResult describes the outcome of a 1-click audit remediation action.
+type FixResult struct {
+	FindingID string `json:"finding_id"`
+	Action    string `json:"action"`
+	Success   bool   `json:"success"`
+	Message   string `json:"message"`
+}
+
+// SettingRecord is a raw persisted row in core.integration_settings.
+type SettingRecord struct {
+	Key       string
+	ValueEnc  string
+	IsSecret  bool
+	UpdatedBy string
+	UpdatedAt time.Time
+}
+
+// SettingView is the safe UI representation of an integration setting (secrets masked).
+type SettingView struct {
+	Key        string `json:"key"`
+	Label      string `json:"label"`
+	Group      string `json:"group"`
+	IsSecret   bool   `json:"is_secret"`
+	Configured bool   `json:"configured"`
+	Source     string `json:"source"` // db | env | default | unset
+	Value      string `json:"value"`  // raw if non-secret, masked if secret
+	EnvVar     string `json:"env_var"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+// IntegrationConfig holds resolved runtime values (env vars + encrypted DB overrides).
+type IntegrationConfig struct {
+	TMDBAPIKey           string
+	TMDBRegion           string
+	PlexURL              string
+	PlexToken            string
+	SonarrURL            string
+	SonarrAPIKey         string
+	RadarrURL            string
+	RadarrAPIKey         string
+	NZBGetURL            string
+	NZBGetUsername       string
+	NZBGetPassword       string
+	GeminiAPIKey         string
+	GeminiModel          string
+	MediaRoot            string
+	MediaSubfolders      []string
+	TranscodeTempDir     string
+	TranscodeConcurrency int
+	TranscodeKeepBackup  bool
+}

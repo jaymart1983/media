@@ -1,0 +1,131 @@
+package domain
+
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/db"
+)
+
+func TestPostgresStoreRoundTrip(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set; skipping live PostgreSQL 16 store test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	pool, err := db.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer pool.Close()
+
+	store := NewPostgresStore(pool)
+
+	// 1. Default profile seeded by migration 0008
+	prof, err := store.GetDefaultTranscodeProfile(ctx)
+	if err != nil || prof == nil {
+		t.Fatalf("GetDefaultTranscodeProfile: %v", err)
+	}
+	if prof.TargetAudioCodec != "eac3" || prof.TargetAudioBitrate != "384k" {
+		t.Fatalf("unexpected default profile: %+v", prof)
+	}
+
+	// 2. Settings upsert + delete
+	if err := store.UpsertSetting(ctx, SettingRecord{
+		Key:       "tmdb_region",
+		ValueEnc:  "US",
+		IsSecret:  false,
+		UpdatedBy: "pg-test",
+	}); err != nil {
+		t.Fatalf("UpsertSetting: %v", err)
+	}
+	settings, err := store.ListSettings(ctx)
+	if err != nil || len(settings) == 0 {
+		t.Fatalf("ListSettings: %v (len=%d)", err, len(settings))
+	}
+
+	// 3. MediaFile upsert + filter + job + stats
+	mf := &MediaFile{
+		FilePath:        "/media/Movies/PGTest.mkv",
+		RelPath:         "Movies/PGTest.mkv",
+		LibraryFolder:   "Movies",
+		FileName:        "PGTest.mkv",
+		Container:       "matroska",
+		SizeBytes:       4 << 30,
+		DurationSec:     5400,
+		VideoCodec:      "h264",
+		Width:           1920,
+		Height:          1080,
+		AudioCodec:      "aac",
+		AudioProfile:    "HE-AAC",
+		AudioChannels:   6,
+		AudioDefaultOK:  false,
+		AudioStreams:    []AudioStreamInfo{{AudioIndex: 0, Codec: "aac", Profile: "HE-AAC", Channels: 6, Language: "eng", IsHEAAC: true}},
+		ComplianceFlags: []string{FlagNonHEVC, FlagHEAAC51, FlagMissingDefaultAudio},
+		NeedsTranscode:  true,
+	}
+	if err := store.UpsertMediaFile(ctx, mf); err != nil {
+		t.Fatalf("UpsertMediaFile: %v", err)
+	}
+	listed, total, err := store.ListMediaFiles(ctx, FlagHEAAC51, "PGTest", 10, 0)
+	if err != nil || total < 1 || len(listed) < 1 {
+		t.Fatalf("ListMediaFiles: total=%d err=%v", total, err)
+	}
+
+	job := &TranscodeJob{
+		FileID:        mf.ID,
+		FilePath:      mf.FilePath,
+		ProfileID:     prof.ID,
+		Status:        JobStatusQueued,
+		Mode:          JobModeDryRun,
+		PlannedAction: "Video -> HEVC (CPU libx265)",
+		OriginalBytes: mf.SizeBytes,
+		CreatedBy:     "pg-test",
+	}
+	if err := store.CreateTranscodeJob(ctx, job); err != nil {
+		t.Fatalf("CreateTranscodeJob: %v", err)
+	}
+	stats, err := store.GetTranscodeStats(ctx)
+	if err != nil || stats.TotalFiles < 1 || stats.HEAAC51Count < 1 {
+		t.Fatalf("GetTranscodeStats: %+v err=%v", stats, err)
+	}
+
+	// 4. Audit run + findings + resolve
+	run := &AuditRun{
+		Trigger:          "manual",
+		Status:           "completed",
+		AIProvider:       "deterministic",
+		ExecutiveSummary: "PG roundtrip audit summary",
+		Recommendations:  []string{"Normalize HE-AAC 5.1"},
+		Metrics:          map[string]any{"total_files": 1},
+		FindingsCount:    1,
+		CriticalCount:    1,
+		TriggeredBy:      "pg-test",
+	}
+	if err := store.CreateAuditRun(ctx, run); err != nil {
+		t.Fatalf("CreateAuditRun: %v", err)
+	}
+	finding := AuditFinding{
+		RunID:      run.ID,
+		Category:   "transcode",
+		Severity:   "critical",
+		Title:      "HE-AAC 5.1 test finding",
+		Detail:     "Test detail",
+		FixAction:  FixActionQueueTranscode,
+		FixPayload: map[string]any{"file_id": mf.ID},
+	}
+	if err := store.InsertAuditFindings(ctx, []AuditFinding{finding}); err != nil {
+		t.Fatalf("InsertAuditFindings: %v", err)
+	}
+	latest, err := store.GetLatestAuditRun(ctx)
+	if err != nil || len(latest.Findings) != 1 {
+		t.Fatalf("GetLatestAuditRun: %v", err)
+	}
+	if err := store.ResolveAuditFinding(ctx, latest.Findings[0].ID); err != nil {
+		t.Fatalf("ResolveAuditFinding: %v", err)
+	}
+}

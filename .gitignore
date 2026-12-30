@@ -17,7 +17,7 @@ data/
 web/node_modules/
 web/.svelte-kit/
 web/build/*
-!web/build/.gitkeep
+!web/build/index.html
 
 # OS / editor noise
 .DS_Store

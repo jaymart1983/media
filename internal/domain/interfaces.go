@@ -1,0 +1,98 @@
+package domain
+
+import "context"
+
+// CatalogProvider abstracts external movie/TV discovery & metadata catalogs.
+// V1 implements TMDB Watch Providers; Phase 2 can add alternative catalogs without UI/DB changes.
+type CatalogProvider interface {
+	Name() string
+	Configured(ctx context.Context) bool
+	Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error)
+	Search(ctx context.Context, query string, mediaType string, page int) (*DiscoverResult, error)
+	Details(ctx context.Context, mediaType string, tmdbID int) (*TitleDetails, error)
+	Providers(ctx context.Context) []StreamingProvider
+	Genres(ctx context.Context, mediaType string) ([]Genre, error)
+}
+
+// LibraryProvider abstracts the media server library (V1: Plex; Phase 2: native HLS / Jellyfin).
+type LibraryProvider interface {
+	Name() string
+	Configured(ctx context.Context) bool
+	Health(ctx context.Context) LibraryHealth
+	Inventory(ctx context.Context) (*LibraryInventory, error)
+	RefreshLibrary(ctx context.Context, sectionKey string) error
+}
+
+// AcquisitionProvider abstracts title requests, downloaders, and *arr queues.
+// V1 implements Radarr + Sonarr + NZBGet; Phase 2 can plug in direct Newznab/Prowlarr.
+type AcquisitionProvider interface {
+	Name() string
+	Configured(ctx context.Context) bool
+	StatusSnapshot(ctx context.Context) (*AcquisitionSnapshot, error)
+	ListProfilesAndFolders(ctx context.Context, mediaType string) (*ArrOptions, error)
+	RequestTitle(ctx context.Context, req RequestTitleInput) (*RequestTitleResult, error)
+	TriggerSearch(ctx context.Context, service string, externalID int) error
+	TriggerRefresh(ctx context.Context, service string, path string) error
+	NZBGetAction(ctx context.Context, action string, nzbID int) error
+}
+
+// TranscodeEngine abstracts file probing, rule evaluation, and hardware/CPU transcoding.
+// V1 implements ffmpeg/ffprobe with Intel QSV (hevc_qsv) and CPU libx265 fallback.
+type TranscodeEngine interface {
+	Name() string
+	Capabilities(ctx context.Context) TranscodeCapabilities
+	ProbeFile(ctx context.Context, path string) (*ProbeResult, error)
+	EvaluateFile(file *MediaFile, profile *TranscodeProfile, caps TranscodeCapabilities) TranscodePlan
+	Execute(ctx context.Context, job *TranscodeJob, file *MediaFile, profile *TranscodeProfile, onProgress func(TranscodeProgress)) (*TranscodeOutcome, error)
+}
+
+// AuditEngine abstracts scheduled/on-demand media health audits and AI triage + 1-click fixes.
+type AuditEngine interface {
+	Name() string
+	RunAudit(ctx context.Context, trigger string, userID string) (*AuditRunDetail, error)
+	ApplyFix(ctx context.Context, finding *AuditFinding, userID string) (*FixResult, error)
+}
+
+// Store persists all Media domain state in PostgreSQL (or in-memory for tests/dev).
+type Store interface {
+	// Integration settings
+	ListSettings(ctx context.Context) ([]SettingRecord, error)
+	UpsertSetting(ctx context.Context, rec SettingRecord) error
+	DeleteSetting(ctx context.Context, key string) error
+
+	// Media requests
+	CreateRequest(ctx context.Context, req *MediaRequest) error
+	ListRequests(ctx context.Context, limit int) ([]MediaRequest, error)
+
+	// Media files
+	UpsertMediaFile(ctx context.Context, f *MediaFile) error
+	GetMediaFile(ctx context.Context, id string) (*MediaFile, error)
+	GetMediaFileByPath(ctx context.Context, filePath string) (*MediaFile, error)
+	ListMediaFiles(ctx context.Context, filter string, query string, limit int, offset int) ([]MediaFile, int, error)
+	DeleteMissingMediaFiles(ctx context.Context, seenPaths map[string]struct{}) (int, error)
+
+	// Transcode profiles
+	ListTranscodeProfiles(ctx context.Context) ([]TranscodeProfile, error)
+	GetTranscodeProfile(ctx context.Context, id string) (*TranscodeProfile, error)
+	GetDefaultTranscodeProfile(ctx context.Context) (*TranscodeProfile, error)
+	UpsertTranscodeProfile(ctx context.Context, p *TranscodeProfile) error
+	DeleteTranscodeProfile(ctx context.Context, id string) error
+
+	// Transcode jobs
+	CreateTranscodeJob(ctx context.Context, j *TranscodeJob) error
+	GetTranscodeJob(ctx context.Context, id string) (*TranscodeJob, error)
+	UpdateTranscodeJob(ctx context.Context, j *TranscodeJob) error
+	ListTranscodeJobs(ctx context.Context, status string, limit int) ([]TranscodeJob, error)
+	NextQueuedTranscodeJob(ctx context.Context) (*TranscodeJob, error)
+	GetTranscodeStats(ctx context.Context) (TranscodeStats, error)
+
+	// Audits
+	CreateAuditRun(ctx context.Context, run *AuditRun) error
+	UpdateAuditRun(ctx context.Context, run *AuditRun) error
+	InsertAuditFindings(ctx context.Context, findings []AuditFinding) error
+	GetAuditRun(ctx context.Context, id string) (*AuditRunDetail, error)
+	GetLatestAuditRun(ctx context.Context) (*AuditRunDetail, error)
+	ListAuditRuns(ctx context.Context, limit int) ([]AuditRun, error)
+	GetAuditFinding(ctx context.Context, id string) (*AuditFinding, error)
+	ResolveAuditFinding(ctx context.Context, id string) error
+}

@@ -1,0 +1,9 @@
+# Optional compose override enabling Intel QuickSync Video (QSV / VAAPI) hardware transcoding.
+# Usage: docker compose -f ops/compose.yml -f ops/compose.qsv.yml --env-file <path-to-media.env> up -d
+services:
+  app:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${MEDIA_VIDEO_GID:-44}"
+      - "${MEDIA_RENDER_GID:-105}"
