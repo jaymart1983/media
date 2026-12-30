@@ -725,9 +725,29 @@ func GroupTVShows(items []CinemaLibraryItem) []TVShowGroup {
 				PosterURL:   it.PosterURL,
 				BackdropURL: it.BackdropURL,
 				VoteAverage: it.VoteAverage,
+				Genres:      it.Genres,
+				TrailerKey:  it.TrailerKey,
+				Director:    it.Director,
+				Cast:        it.Cast,
+				Similar:     it.Similar,
 				LatestAdded: it.AddedAt,
 			}
 			byShow[key] = grp
+		}
+		if grp.TrailerKey == "" && it.TrailerKey != "" {
+			grp.TrailerKey = it.TrailerKey
+		}
+		if grp.Director == "" && it.Director != "" {
+			grp.Director = it.Director
+		}
+		if len(grp.Genres) == 0 && len(it.Genres) > 0 {
+			grp.Genres = it.Genres
+		}
+		if len(grp.Cast) == 0 && len(it.Cast) > 0 {
+			grp.Cast = it.Cast
+		}
+		if len(grp.Similar) == 0 && len(it.Similar) > 0 {
+			grp.Similar = it.Similar
 		}
 		if it.AddedAt.After(grp.LatestAdded) {
 			grp.LatestAdded = it.AddedAt

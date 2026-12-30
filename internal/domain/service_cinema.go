@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -15,12 +17,18 @@ func (s *Service) registerCinemaRoutes(
 ) {
 	// Unified Cinema Library (Home, Movies, TV Shows — accessible to Web, PWA & paired /tv)
 	mux.Handle("GET /api/home", reqCinemaAuth(s.handleHomeOverview))
+	mux.Handle("GET /api/tv/home", reqCinemaAuth(s.handleHomeOverview))
 	mux.Handle("GET /api/library", reqCinemaAuth(s.handleLibraryAll))
 	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
 	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
 	mux.Handle("POST /api/library/scan", reqAuth(s.handleLibraryScanStart))
 	mux.Handle("GET /api/library/scan/status", reqCinemaAuth(s.handleLibraryScanStatus))
 	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
+
+	// Fast 30-day cached YouTube trailer lookup + persisted UI preferences (/tv & Web/PWA)
+	mux.Handle("GET /api/media/trailer", reqCinemaAuth(s.handleMediaTrailer))
+	mux.Handle("GET /api/ui-prefs", reqCinemaAuth(s.handleGetUIPrefs))
+	mux.Handle("PUT /api/ui-prefs", reqCinemaAuth(s.handlePutUIPrefs))
 
 	// Watchlist (Future Auto-Download)
 	mux.Handle("GET /api/watchlist", reqCinemaAuth(s.handleListWatchlist))
@@ -42,11 +50,89 @@ func (s *Service) registerCinemaRoutes(
 
 func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	movies, _ := s.store.ListLibraryItems(ctx, "movie", "", 16)
-	tvEps, _ := s.store.ListLibraryItems(ctx, "tv", "", 200)
-	tvShows := GroupTVShows(tvEps)
-	if len(tvShows) > 16 {
-		tvShows = tvShows[:16]
+	allMovies, _ := s.store.ListLibraryItems(ctx, "movie", "", 10000)
+	tvEps, _ := s.store.ListLibraryItems(ctx, "tv", "", 25000)
+	allShows := GroupTVShows(tvEps)
+
+	recentMovies := allMovies
+	if len(recentMovies) > 48 {
+		recentMovies = recentMovies[:48]
+	}
+	recentTV := allShows
+	if len(recentTV) > 48 {
+		recentTV = recentTV[:48]
+	}
+
+	// Top Rated in Your Library (combining movies + representative first episode of each TV show)
+	ratedPool := make([]CinemaLibraryItem, 0, len(allMovies)+len(allShows))
+	ratedPool = append(ratedPool, allMovies...)
+	for _, sh := range allShows {
+		if len(sh.Seasons) > 0 && len(sh.Seasons[0].Episodes) > 0 {
+			rep := sh.Seasons[0].Episodes[0]
+			rep.VoteAverage = sh.VoteAverage
+			if rep.PosterURL == "" {
+				rep.PosterURL = sh.PosterURL
+			}
+			if rep.BackdropURL == "" {
+				rep.BackdropURL = sh.BackdropURL
+			}
+			if rep.TrailerKey == "" {
+				rep.TrailerKey = sh.TrailerKey
+			}
+			if len(rep.Genres) == 0 {
+				rep.Genres = sh.Genres
+			}
+			ratedPool = append(ratedPool, rep)
+		}
+	}
+	sort.Slice(ratedPool, func(i, j int) bool {
+		if ratedPool[i].VoteAverage != ratedPool[j].VoteAverage {
+			return ratedPool[i].VoteAverage > ratedPool[j].VoteAverage
+		}
+		return ratedPool[i].AddedAt.After(ratedPool[j].AddedAt)
+	})
+	topRated := ratedPool
+	if len(topRated) > 24 {
+		topRated = topRated[:24]
+	}
+
+	// Dynamic Genre Rows from user's top library genres
+	genreMap := make(map[string][]CinemaLibraryItem)
+	for _, it := range ratedPool {
+		for _, g := range it.Genres {
+			gn := strings.TrimSpace(g)
+			if gn == "" {
+				continue
+			}
+			genreMap[gn] = append(genreMap[gn], it)
+		}
+	}
+	type gPair struct {
+		name  string
+		items []CinemaLibraryItem
+	}
+	gPairs := make([]gPair, 0, len(genreMap))
+	for gn, items := range genreMap {
+		if len(items) >= 2 {
+			gPairs = append(gPairs, gPair{name: gn, items: items})
+		}
+	}
+	sort.Slice(gPairs, func(i, j int) bool {
+		if len(gPairs[i].items) != len(gPairs[j].items) {
+			return len(gPairs[i].items) > len(gPairs[j].items)
+		}
+		return gPairs[i].name < gPairs[j].name
+	})
+	genreRows := make([]GenreLibraryRow, 0, 4)
+	for i, gp := range gPairs {
+		if i >= 4 {
+			break
+		}
+		items := gp.items
+		if len(items) > 18 {
+			items = items[:18]
+		}
+		genreRows = append(genreRows, GenreLibraryRow{Genre: gp.name, Items: items})
 	}
 	activities, _ := s.store.ListDownloadActivities(ctx, 20)
 	watchlist, _ := s.store.ListWatchlistItems(ctx, "all")
@@ -114,13 +200,103 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"continue_watching":  continueWatching,
-		"recent_movies":      movies,
-		"recent_tv":          tvShows,
+		"recent_movies":      recentMovies,
+		"recent_tv":          recentTV,
+		"top_rated":          topRated,
+		"genre_rows":         genreRows,
+		"movies_total":       len(allMovies),
+		"shows_total":        len(allShows),
 		"activities":         activities,
 		"watchlist_ready":    readyWatchlist,
 		"watchlist_upcoming": upcomingWatchlist,
 		"quick_picks":        quickPicks,
 	})
+}
+
+func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
+	mediaType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_type")))
+	if mediaType != "tv" {
+		mediaType = "movie"
+	}
+	tmdbID, err := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("tmdb_id")))
+	if err != nil || tmdbID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "valid tmdb_id required")
+		return
+	}
+	if s.discoverCache != nil {
+		info, err := s.discoverCache.Trailer(r.Context(), mediaType, tmdbID)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, info)
+		return
+	}
+	writeJSON(w, http.StatusOK, TrailerInfo{MediaType: mediaType, TMDBID: tmdbID})
+}
+
+func (s *Service) handleGetUIPrefs(w http.ResponseWriter, r *http.Request) {
+	uid := userIDFromReq(r)
+	prefs, err := s.store.GetUserUIPrefs(r.Context(), uid)
+	if err != nil || prefs == nil {
+		prefs = &UserUIPrefs{
+			UserID:           uid,
+			AutoplayTrailers: true,
+			TrailerDelaySec:  5,
+			GridColumns:      6,
+		}
+	}
+	writeJSON(w, http.StatusOK, prefs)
+}
+
+func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		AutoplayTrailers *bool `json:"autoplay_trailers"`
+		TrailerDelaySec  *int  `json:"trailer_delay_sec"`
+		GridColumns      *int  `json:"grid_columns"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid UI prefs payload")
+		return
+	}
+	uid := userIDFromReq(r)
+	cur, err := s.store.GetUserUIPrefs(r.Context(), uid)
+	if err != nil || cur == nil {
+		cur = &UserUIPrefs{
+			UserID:           uid,
+			AutoplayTrailers: true,
+			TrailerDelaySec:  5,
+			GridColumns:      6,
+		}
+	}
+	if in.AutoplayTrailers != nil {
+		cur.AutoplayTrailers = *in.AutoplayTrailers
+	}
+	if in.TrailerDelaySec != nil {
+		d := *in.TrailerDelaySec
+		if d < 1 {
+			d = 1
+		}
+		if d > 30 {
+			d = 30
+		}
+		cur.TrailerDelaySec = d
+	}
+	if in.GridColumns != nil {
+		c := *in.GridColumns
+		if c < 4 {
+			c = 4
+		}
+		if c > 8 {
+			c = 8
+		}
+		cur.GridColumns = c
+	}
+	if err := s.store.UpsertUserUIPrefs(r.Context(), cur); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, cur)
 }
 
 func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {

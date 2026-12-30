@@ -44,6 +44,10 @@ type tmdbTitleMeta struct {
 	overview    string
 	voteAverage float64
 	genres      []string
+	trailerKey  string
+	director    string
+	cast        []CastMember
+	similar     []DiscoverItem
 }
 
 // LibraryScanner performs fast, incremental, concurrent background scanning of MEDIA_ROOT
@@ -105,34 +109,83 @@ func (ls *LibraryScanner) Status() LibraryScanStatus {
 	return ls.status
 }
 
-// StartStartupCheck runs a gentle check shortly after server start:
-// if core.library_items is empty (or behind core.media_files) and MEDIA_ROOT exists, starts an async scan.
+// StartStartupCheck runs a smart check 10s after server start:
+// if core.library_items count is significantly below the video file count on MEDIA_ROOT
+// (excluding recycle/hidden dirs) OR tv count is 0 while /media/TV has files, starts the async scan.
 func (ls *LibraryScanner) StartStartupCheck(ctx context.Context) {
 	go func() {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(8 * time.Second):
+		case <-time.After(10 * time.Second):
 		}
-		cfg := ls.resolver.Resolve(ctx)
-		root := cfg.MediaRoot
-		if root == "" {
-			root = "/media"
-		}
-		if _, err := os.Stat(root); err != nil {
-			return
-		}
-		items, _ := ls.store.ListLibraryItems(ctx, "all", "", 10)
-		if len(items) == 0 {
-			ls.StartScan(false)
-			return
-		}
-		_, mfTotal, _ := ls.store.ListMediaFiles(ctx, "", "", 1, 0)
-		allItems, _ := ls.store.ListLibraryItems(ctx, "all", "", 20000)
-		if mfTotal > len(allItems) {
+		if ls.NeedsStartupScan(ctx) {
 			ls.StartScan(false)
 		}
 	}()
+}
+
+// NeedsStartupScan checks whether MEDIA_ROOT has noticeably more video files than core.library_items
+// or has unindexed TV files under MEDIA_ROOT/TV.
+func (ls *LibraryScanner) NeedsStartupScan(ctx context.Context) bool {
+	cfg := ls.resolver.Resolve(ctx)
+	root := cfg.MediaRoot
+	if root == "" {
+		root = "/media"
+	}
+	if _, err := os.Stat(root); err != nil {
+		return false
+	}
+
+	diskTotal := 0
+	diskTV := 0
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != root && shouldSkipMediaDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		if !mediaVideoExtensions[strings.ToLower(filepath.Ext(d.Name()))] {
+			return nil
+		}
+		diskTotal++
+		if rel, rErr := filepath.Rel(root, path); rErr == nil {
+			mt, _, _, _, _ := inferMediaFromPath(filepath.ToSlash(rel))
+			if mt == "tv" {
+				diskTV++
+			}
+		}
+		return nil
+	})
+	if diskTotal == 0 {
+		return false
+	}
+
+	allItems, _ := ls.store.ListLibraryItems(ctx, "all", "", 50000)
+	if len(allItems) == 0 {
+		return true
+	}
+	dbTV := 0
+	for _, it := range allItems {
+		if it.MediaType == "tv" {
+			dbTV++
+		}
+	}
+	if diskTV > 0 && dbTV == 0 {
+		return true
+	}
+	// Trigger if indexed count is <90% of disk video count
+	return len(allItems)*10 < diskTotal*9
 }
 
 // StartScan launches a detached async background scan (safe dedupe if already running).
@@ -420,6 +473,10 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 							res.genres = append(res.genres, g.Name)
 						}
 					}
+					res.trailerKey = det.TrailerKey
+					res.director = det.Director
+					res.cast = det.Cast
+					res.similar = det.Similar
 				}
 			}
 		}
@@ -538,7 +595,10 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 				tmdbID := 0
 				posterURL, backdropURL, overview := "", "", ""
 				voteAvg := 0.0
+				trailerKey, director := "", ""
 				var genres []string
+				var cast []CastMember
+				var similar []DiscoverItem
 				if meta != nil {
 					tmdbID = meta.tmdbID
 					if meta.title != "" {
@@ -552,6 +612,10 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 					overview = meta.overview
 					voteAvg = meta.voteAverage
 					genres = append([]string(nil), meta.genres...)
+					trailerKey = meta.trailerKey
+					director = meta.director
+					cast = append([]CastMember(nil), meta.cast...)
+					similar = append([]DiscoverItem(nil), meta.similar...)
 				}
 
 				item := &CinemaLibraryItem{
@@ -565,6 +629,10 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 					BackdropURL:   backdropURL,
 					VoteAverage:   voteAvg,
 					Genres:        genres,
+					TrailerKey:    trailerKey,
+					Director:      director,
+					Cast:          cast,
+					Similar:       similar,
 					SeasonNumber:  season,
 					EpisodeNumber: ep,
 					FileID:        fileID,

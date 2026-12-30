@@ -255,3 +255,21 @@ func (m *MemoryStore) PruneExpiredDiscoverCache(_ context.Context) (int, error) 
 	}
 	return removed, nil
 }
+
+func (m *MemoryStore) GetUserUIPrefs(_ context.Context, userID string) (*UserUIPrefs, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if p, ok := m.uiPrefs[userID]; ok {
+		cp := p
+		return &cp, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) UpsertUserUIPrefs(_ context.Context, prefs *UserUIPrefs) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	prefs.UpdatedAt = time.Now().UTC()
+	m.uiPrefs[prefs.UserID] = *prefs
+	return nil
+}

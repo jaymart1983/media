@@ -323,9 +323,66 @@
 {/snippet}
 
 {#snippet appearanceTab()}
-  <div style="display:flex;flex-direction:column;gap:0.75rem;">
-    <h2 style="margin:0;font-size:1.1rem;">Appearance &amp; TV Devices</h2>
+  <div style="display:flex;flex-direction:column;gap:0.9rem;">
+    <h2 style="margin:0;font-size:1.1rem;">Cinema UI, Trailers &amp; TV Devices</h2>
     <ThemePicker />
+
+    <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
+      <div>
+        <strong style="font-size:0.95rem;">Trailer Auto-Play &amp; Grid Density (Synced to /tv &amp; Web/PWA)</strong>
+        <p style="margin:0.2rem 0 0;font-size:0.84rem;color:var(--text-muted);">
+          Stream YouTube trailers automatically in the 1/3 preview pane after dwelling on any tile (zero downloaded trailer files).
+        </p>
+      </div>
+
+      <label style="display:inline-flex;align-items:center;gap:0.55rem;font-size:0.9rem;cursor:pointer;">
+        <input
+          type="checkbox"
+          checked={mediaStore.uiPrefs.autoplay_trailers}
+          onchange={(e) => {
+            void mediaStore.saveUIPrefs({
+              autoplay_trailers: (e.currentTarget as HTMLInputElement).checked
+            });
+          }}
+        />
+        <span><strong>Auto-play trailers on tile focus</strong></span>
+      </label>
+
+      <div style="display:flex;flex-wrap:wrap;gap:1.25rem;align-items:center;">
+        <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.86rem;">
+          <span>Auto-play delay (seconds):</span>
+          <input
+            type="number"
+            class="mwap-input"
+            min={1}
+            max={30}
+            style="width:76px;"
+            value={mediaStore.uiPrefs.trailer_delay_sec}
+            onchange={(e) => {
+              const val = Math.min(30, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 5));
+              void mediaStore.saveUIPrefs({ trailer_delay_sec: val });
+            }}
+          />
+        </label>
+
+        <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.86rem;">
+          <span>Default grid columns (4–8):</span>
+          <input
+            type="number"
+            class="mwap-input"
+            min={4}
+            max={8}
+            style="width:76px;"
+            value={mediaStore.uiPrefs.grid_columns}
+            onchange={(e) => {
+              const val = Math.min(8, Math.max(4, Number((e.currentTarget as HTMLInputElement).value) || 6));
+              void mediaStore.saveUIPrefs({ grid_columns: val });
+            }}
+          />
+        </label>
+      </div>
+    </div>
+
     <div class="mwap-card" style="padding:1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.75rem;">
       <div>
         <strong style="font-size:0.95rem;">10-Foot TV Mode &amp; Device Pairing</strong>

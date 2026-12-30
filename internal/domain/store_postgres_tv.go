@@ -297,3 +297,34 @@ func (s *PostgresStore) PruneExpiredDiscoverCache(ctx context.Context) (int, err
 	tag, err := s.pool.Exec(ctx, `DELETE FROM core.discover_cache WHERE stale_until < now()`)
 	return int(tag.RowsAffected()), err
 }
+
+func (s *PostgresStore) GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error) {
+	var p UserUIPrefs
+	err := s.pool.QueryRow(ctx, `
+		SELECT user_id, autoplay_trailers, trailer_delay_sec, grid_columns, updated_at
+		FROM core.user_ui_prefs
+		WHERE user_id = $1`, userID).Scan(
+		&p.UserID, &p.AutoplayTrailers, &p.TrailerDelaySec, &p.GridColumns, &p.UpdatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (s *PostgresStore) UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error {
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO core.user_ui_prefs (user_id, autoplay_trailers, trailer_delay_sec, grid_columns)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (user_id) DO UPDATE SET
+			autoplay_trailers = EXCLUDED.autoplay_trailers,
+			trailer_delay_sec = EXCLUDED.trailer_delay_sec,
+			grid_columns = EXCLUDED.grid_columns,
+			updated_at = now()
+		RETURNING updated_at`,
+		prefs.UserID, prefs.AutoplayTrailers, prefs.TrailerDelaySec, prefs.GridColumns,
+	).Scan(&prefs.UpdatedAt)
+}

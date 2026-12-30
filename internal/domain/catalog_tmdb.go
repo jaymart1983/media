@@ -496,7 +496,7 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		mediaType = "movie"
 	}
 	params := url.Values{}
-	params.Set("append_to_response", "credits,watch/providers,external_ids,videos")
+	params.Set("append_to_response", "credits,watch/providers,external_ids,videos,similar,recommendations")
 	params.Set("language", "en-US")
 	raw, err := p.doGet(ctx, fmt.Sprintf("/%s/%d", mediaType, tmdbID), params, 15*time.Minute)
 	if err != nil {
@@ -520,6 +520,9 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		NumberOfEpisodes int     `json:"number_of_episodes"`
 		Status           string  `json:"status"`
 		Genres           []Genre `json:"genres"`
+		CreatedBy        []struct {
+			Name string `json:"name"`
+		} `json:"created_by"`
 		ExternalIDs      struct {
 			IMDBID string `json:"imdb_id"`
 			TVDBID int    `json:"tvdb_id"`
@@ -530,7 +533,17 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 				Character   string `json:"character"`
 				ProfilePath string `json:"profile_path"`
 			} `json:"cast"`
+			Crew []struct {
+				Name string `json:"name"`
+				Job  string `json:"job"`
+			} `json:"crew"`
 		} `json:"credits"`
+		Similar struct {
+			Results []tmdbRawEntry `json:"results"`
+		} `json:"similar"`
+		Recommendations struct {
+			Results []tmdbRawEntry `json:"results"`
+		} `json:"recommendations"`
 		WatchProviders struct {
 			Results map[string]struct {
 				Flatrate []struct {
@@ -581,9 +594,9 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		runtime = parsed.EpisodeRunTime[0]
 	}
 
-	cast := make([]CastMember, 0, 8)
+	cast := make([]CastMember, 0, 10)
 	for i, c := range parsed.Credits.Cast {
-		if i >= 8 {
+		if i >= 10 {
 			break
 		}
 		prof := ""
@@ -592,6 +605,42 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		}
 		cast = append(cast, CastMember{Name: c.Name, Character: c.Character, ProfileURL: prof})
 	}
+
+	director := ""
+	if mediaType == "tv" && len(parsed.CreatedBy) > 0 {
+		names := make([]string, 0, 2)
+		for i, cb := range parsed.CreatedBy {
+			if i >= 2 || strings.TrimSpace(cb.Name) == "" {
+				break
+			}
+			names = append(names, strings.TrimSpace(cb.Name))
+		}
+		director = strings.Join(names, ", ")
+	} else {
+		for _, cr := range parsed.Credits.Crew {
+			if strings.EqualFold(cr.Job, "Director") && strings.TrimSpace(cr.Name) != "" {
+				director = strings.TrimSpace(cr.Name)
+				break
+			}
+		}
+	}
+
+	similar := make([]DiscoverItem, 0, 12)
+	seenSim := map[int]bool{parsed.ID: true}
+	appendSim := func(entries []tmdbRawEntry) {
+		for _, e := range entries {
+			if len(similar) >= 12 {
+				return
+			}
+			if e.ID <= 0 || seenSim[e.ID] {
+				continue
+			}
+			seenSim[e.ID] = true
+			similar = append(similar, e.toDiscoverItem(mediaType))
+		}
+	}
+	appendSim(parsed.Recommendations.Results)
+	appendSim(parsed.Similar.Results)
 
 	providers := make([]WatchProviderBadge, 0)
 	if reg, ok := parsed.WatchProviders.Results[region]; ok {
@@ -672,7 +721,9 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		IMDBID:          parsed.ExternalIDs.IMDBID,
 		TVDBID:          parsed.ExternalIDs.TVDBID,
 		Genres:          parsed.Genres,
+		Director:        director,
 		Cast:            cast,
+		Similar:         similar,
 		WatchProviders:  providers,
 		LocalStatus:     LocalStatusNotInLibrary,
 		TrailerKey:      trailerKey,

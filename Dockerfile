@@ -27,13 +27,19 @@ RUN set -eux; \
     fi; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
-      adb \
       ca-certificates \
+      curl \
       tzdata \
+      unzip \
       ffmpeg \
       mkvtoolnix \
       vainfo; \
     (apt-get install -y --no-install-recommends intel-media-va-driver-non-free || apt-get install -y --no-install-recommends intel-media-va-driver || true); \
+    curl -fsSL "https://dl.google.com/android/repository/platform-tools-latest-linux.zip" -o /tmp/platform-tools.zip; \
+    unzip -q /tmp/platform-tools.zip -d /opt; \
+    rm -f /tmp/platform-tools.zip; \
+    ln -sf /opt/platform-tools/adb /usr/local/bin/adb; \
+    adb version; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /media /temp /data/adb; \
     groupadd -g 10001 media || true; \

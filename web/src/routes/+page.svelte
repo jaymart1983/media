@@ -1,15 +1,19 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
+  import CinemaDetailModal from '$lib/components/CinemaDetailModal.svelte';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
+  import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
+  import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
     formatBytes,
-    formatDuration,
     mediaStore,
     type CinemaLibraryItem,
     type ContinueWatchingItem,
     type DiscoverItem,
     type DownloadActivity,
+    type GenreLibraryRow,
+    type PreviewCandidate,
     type TVShowGroup,
     type WatchlistItem
   } from '$lib/media.svelte';
@@ -17,14 +21,84 @@
   let loading = $state(true);
   let notice = $state('');
   let playingItemId = $state<string | null>(null);
+  let focusedItem = $state<PreviewCandidate | null>(null);
+  let detailItem = $state<PreviewCandidate | null>(null);
 
   let continueWatching = $state<ContinueWatchingItem[]>([]);
   let recentMovies = $state<CinemaLibraryItem[]>([]);
   let recentTV = $state<TVShowGroup[]>([]);
+  let topRated = $state<CinemaLibraryItem[]>([]);
+  let genreRows = $state<GenreLibraryRow[]>([]);
   let activities = $state<DownloadActivity[]>([]);
   let watchlistReady = $state<WatchlistItem[]>([]);
-  let watchlistUpcoming = $state<WatchlistItem[]>([]);
   let quickPicks = $state<DiscoverItem[]>([]);
+
+  function fromMovie(m: CinemaLibraryItem): PreviewCandidate {
+    return {
+      key: `movie:${m.id}`,
+      media_type: m.media_type,
+      tmdb_id: m.tmdb_id,
+      title: m.title,
+      year: m.year,
+      overview: m.overview,
+      poster_url: m.poster_url,
+      backdrop_url: m.backdrop_url,
+      vote_average: m.vote_average,
+      genres: m.genres,
+      trailer_key: m.trailer_key,
+      director: m.director,
+      cast: m.cast,
+      similar: m.similar,
+      local_status: 'in_library',
+      library_item_id: m.id,
+      height: m.height,
+      hdr: m.hdr,
+      video_codec: m.video_codec,
+      audio_codec: m.audio_codec,
+      audio_channels: m.audio_channels,
+      duration_sec: m.duration_sec,
+      library_item: m
+    };
+  }
+
+  function fromShow(sh: TVShowGroup): PreviewCandidate {
+    return {
+      key: `show:${sh.key}`,
+      media_type: 'tv',
+      tmdb_id: sh.tmdb_id,
+      title: sh.title,
+      year: sh.year,
+      overview: sh.overview,
+      poster_url: sh.poster_url,
+      backdrop_url: sh.backdrop_url,
+      vote_average: sh.vote_average,
+      genres: sh.genres,
+      trailer_key: sh.trailer_key,
+      director: sh.director,
+      cast: sh.cast,
+      similar: sh.similar,
+      local_status: 'in_library',
+      season_count: sh.seasons.length,
+      episode_count: sh.episode_count,
+      show_group: sh
+    };
+  }
+
+  function fromDiscover(d: DiscoverItem): PreviewCandidate {
+    return {
+      key: `disc:${d.media_type}:${d.tmdb_id}`,
+      media_type: d.media_type,
+      tmdb_id: d.tmdb_id,
+      title: d.title,
+      year: d.year,
+      overview: d.overview,
+      poster_url: d.poster_url,
+      backdrop_url: d.backdrop_url,
+      vote_average: d.vote_average,
+      local_status: d.local_status,
+      release_date: d.release_date
+    };
+  }
 
   async function loadHome() {
     loading = true;
@@ -33,18 +107,27 @@
         continue_watching: ContinueWatchingItem[];
         recent_movies: CinemaLibraryItem[];
         recent_tv: TVShowGroup[];
+        top_rated?: CinemaLibraryItem[];
+        genre_rows?: GenreLibraryRow[];
         activities: DownloadActivity[];
         watchlist_ready: WatchlistItem[];
-        watchlist_upcoming: WatchlistItem[];
         quick_picks: DiscoverItem[];
       }>('/api/home');
       continueWatching = res.continue_watching || [];
       recentMovies = res.recent_movies || [];
       recentTV = res.recent_tv || [];
+      topRated = res.top_rated || [];
+      genreRows = res.genre_rows || [];
       activities = res.activities || [];
       watchlistReady = res.watchlist_ready || [];
-      watchlistUpcoming = res.watchlist_upcoming || [];
       quickPicks = res.quick_picks || [];
+
+      if (!focusedItem) {
+        if (continueWatching.length > 0) focusedItem = fromMovie(continueWatching[0].item);
+        else if (recentMovies.length > 0) focusedItem = fromMovie(recentMovies[0]);
+        else if (recentTV.length > 0) focusedItem = fromShow(recentTV[0]);
+        else if (quickPicks.length > 0) focusedItem = fromDiscover(quickPicks[0]);
+      }
     } catch {
       // ignore
     } finally {
@@ -58,6 +141,16 @@
       await mediaStore.startLibraryScan(false);
     } catch (e) {
       notice = e instanceof Error ? e.message : 'Library scan failed to start';
+    }
+  }
+
+  function handleWatch(it: PreviewCandidate) {
+    if (it.library_item_id) {
+      playingItemId = it.library_item_id;
+    } else if (it.show_group?.seasons?.[0]?.episodes?.[0]?.id) {
+      playingItemId = it.show_group.seasons[0].episodes[0].id;
+    } else {
+      detailItem = it;
     }
   }
 
@@ -79,16 +172,14 @@
 </script>
 
 <svelte:head>
-  <title>Home — Media</title>
+  <title>Home — Cinema</title>
 </svelte:head>
 
 <section class="media-page">
   <header class="media-header">
-    <div>
-      <h1>Home</h1>
-      <p class="media-subtitle">
-        Continue watching, recently added library titles, active Usenet pipeline, and watchlist picks.
-      </p>
+    <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+      <GridZoomControl />
+      <h1 style="margin:0;">Home</h1>
     </div>
     <div class="media-toolbar">
       <button
@@ -108,54 +199,15 @@
     <div class="mwap-card" style="padding:0.75rem 1rem;border-color:var(--accent);">{notice}</div>
   {/if}
 
-  {#if continueWatching.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <h2 style="margin:0;font-size:1.1rem;">Continue Watching</h2>
-      <div class="poster-grid">
-        {#each continueWatching as cw (cw.item.id)}
-          <button type="button" class="poster-card" onclick={() => (playingItemId = cw.item.id)}>
-            <div class="poster-media">
-              {#if cw.item.poster_url}
-                <img src={cw.item.poster_url} alt={cw.item.title} loading="lazy" />
-              {:else}
-                <div class="poster-placeholder">{cw.item.title}</div>
-              {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">Resume</span>
-                <span class="poster-rating">{Math.round(cw.progress_pct)}%</span>
-              </div>
-              <div style="position:absolute;left:0;right:0;bottom:0;height:5px;background:rgba(0,0,0,0.65);">
-                <div style="height:100%;width:{Math.min(100, Math.max(4, cw.progress_pct))}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
-              </div>
-            </div>
-            <div class="poster-body">
-              <div class="poster-title">{cw.item.title}</div>
-              <div class="poster-meta">
-                <span>
-                  {#if cw.item.media_type === 'tv' && cw.item.season_number}
-                    S{String(cw.item.season_number).padStart(2, '0')}E{String(cw.item.episode_number || 1).padStart(2, '0')}
-                  {:else}
-                    {formatDuration(cw.progress.position_sec)}
-                  {/if}
-                </span>
-                <span class="status-pill ok">▶ Resume</span>
-              </div>
-            </div>
-          </button>
-        {/each}
-      </div>
-    </section>
-  {/if}
-
   {#if activeDownloads.length > 0}
-    <section class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.65rem;">
+    <section class="mwap-card" style="padding:0.85rem 1rem;display:flex;flex-direction:column;gap:0.55rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;font-size:1rem;">Active Downloads &amp; Post-Processing</h2>
+        <h2 style="margin:0;font-size:0.95rem;">Active Downloads &amp; Post-Processing</h2>
         <span class="status-pill info">{activeDownloads.length} active</span>
       </div>
       {#each activeDownloads as act (act.id)}
-        <div style="display:flex;flex-direction:column;gap:0.3rem;">
-          <div style="display:flex;justify-content:space-between;font-size:0.86rem;">
+        <div style="display:flex;flex-direction:column;gap:0.25rem;">
+          <div style="display:flex;justify-content:space-between;font-size:0.84rem;">
             <strong>{act.title}</strong>
             <span style="color:var(--text-muted);">
               {act.stage} · {act.progress_pct.toFixed(0)}%{act.speed_bps > 0 ? ` · ${formatBytes(act.speed_bps)}/s` : ''}
@@ -169,171 +221,292 @@
     </section>
   {/if}
 
-  {#if watchlistReady.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <h2 style="margin:0;font-size:1.1rem;">Watchlist Releases Ready</h2>
-      <div class="poster-grid">
-        {#each watchlistReady as item (item.id)}
-          <a
-            href={item.media_type === 'tv' ? `/tv-shows?play=${item.library_item_id || ''}` : `/movies?play=${item.library_item_id || ''}`}
-            class="poster-card"
-            style="text-decoration:none;"
-          >
-            <div class="poster-media">
-              {#if item.poster_url}
-                <img src={item.poster_url} alt={item.title} loading="lazy" />
-              {:else}
-                <div class="poster-placeholder">{item.title}</div>
-              {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">Ready</span>
-              </div>
-            </div>
-            <div class="poster-body">
-              <div class="poster-title">{item.title}</div>
-              <div class="poster-meta">
-                <span>{item.year || '—'}</span>
-                <span class="status-pill ok">Watch Now</span>
-              </div>
-            </div>
-          </a>
-        {/each}
-      </div>
-    </section>
-  {/if}
-
-  {#if !loading && recentMovies.length === 0 && recentTV.length === 0}
-    <div class="mwap-card" style="padding:1.4rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;">
-      <div>
-        <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Your Cinema Library is ready to index</h2>
-        <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-          Scan <code>/media</code> in the background to populate your Movies and TV Shows with TMDB posters, genres, and 4K/HDR/5.1 badges.
-        </p>
-      </div>
-      <div style="display:flex;gap:0.5rem;">
-        <button
-          type="button"
-          class="mwap-btn mwap-btn-primary"
-          disabled={Boolean(mediaStore.libraryScan?.running)}
-          onclick={() => void triggerIndex()}
-        >
-          {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
-        </button>
-      </div>
-    </div>
-  {/if}
-
-  {#if recentMovies.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;font-size:1.1rem;">Recently Added Movies</h2>
-        <a href="/movies" style="font-size:0.86rem;color:var(--accent);">View All →</a>
-      </div>
-      <div class="poster-grid">
-        {#each recentMovies.slice(0, 8) as m (m.id)}
-          <button type="button" class="poster-card" onclick={() => (playingItemId = m.id)}>
-            <div class="poster-media">
-              {#if m.poster_url}
-                <img src={m.poster_url} alt={m.title} loading="lazy" />
-              {:else}
-                <div class="poster-placeholder">{m.title}</div>
-              {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : m.height ? `${m.height}p` : 'Film'}</span>
-                {#if m.hdr}<span class="poster-rating">HDR</span>{/if}
-              </div>
-            </div>
-            <div class="poster-body">
-              <div class="poster-title">{m.title}</div>
-              <div class="poster-meta">
-                <span>{m.year || '—'}</span>
-                <span class="status-pill ok">{m.audio_channels && m.audio_channels >= 6 ? '5.1' : m.video_codec?.toUpperCase() || 'Local'}</span>
-              </div>
-            </div>
-          </button>
-        {/each}
-      </div>
-    </section>
-  {/if}
-
-  {#if recentTV.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;font-size:1.1rem;">Recently Added TV Shows</h2>
-        <a href="/tv-shows" style="font-size:0.86rem;color:var(--accent);">View All →</a>
-      </div>
-      <div class="poster-grid">
-        {#each recentTV.slice(0, 8) as show (show.key)}
-          <a href="/tv-shows?show={encodeURIComponent(show.key)}" class="poster-card" style="text-decoration:none;">
-            <div class="poster-media">
-              {#if show.poster_url}
-                <img src={show.poster_url} alt={show.title} loading="lazy" />
-              {:else}
-                <div class="poster-placeholder">{show.title}</div>
-              {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">{show.episode_count} ep{show.episode_count === 1 ? '' : 's'}</span>
-              </div>
-            </div>
-            <div class="poster-body">
-              <div class="poster-title">{show.title}</div>
-              <div class="poster-meta">
-                <span>{show.year || '—'}</span>
-                <span class="status-pill info">{show.seasons.length} season{show.seasons.length === 1 ? '' : 's'}</span>
-              </div>
-            </div>
-          </a>
-        {/each}
-      </div>
-    </section>
-  {/if}
-
-  {#if watchlistUpcoming.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <h2 style="margin:0;font-size:1.1rem;">Upcoming Auto-Download Watchlist</h2>
-      <div class="chip-row">
-        {#each watchlistUpcoming as w (w.id)}
-          <span class="status-pill warn">
-            {w.title} {w.release_date ? `(${w.release_date})` : ''} · {w.status}
-          </span>
-        {/each}
-      </div>
-    </section>
-  {/if}
-
-  {#if quickPicks.length > 0}
-    <section style="display:flex;flex-direction:column;gap:0.65rem;">
-      <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h2 style="margin:0;font-size:1.1rem;">Trending Picks</h2>
-      </div>
-      <div class="poster-grid">
-        {#each quickPicks.slice(0, 6) as item (`${item.media_type}-${item.tmdb_id}`)}
-          <div class="poster-card" style="cursor:default;">
-            <div class="poster-media">
-              {#if item.poster_url}
-                <img src={item.poster_url} alt={item.title} loading="lazy" />
-              {:else}
-                <div class="poster-placeholder">{item.title}</div>
-              {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">{item.media_type === 'tv' ? 'TV' : 'Film'}</span>
-                {#if item.vote_average > 0}
-                  <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
-                {/if}
-              </div>
-            </div>
-            <div class="poster-body">
-              <div class="poster-title">{item.title}</div>
-              <div class="poster-meta">
-                <span>{item.year || '—'}</span>
-              </div>
-            </div>
+  <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+    <!-- Left 2/3 Curated Sections -->
+    <div style="display:flex;flex-direction:column;gap:1.35rem;min-width:0;">
+      {#if continueWatching.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <h2 style="margin:0;font-size:1.05rem;">Continue Watching</h2>
+          <div class="cinema-grid">
+            {#each continueWatching as cw (cw.item.id)}
+              {@const cand = fromMovie(cw.item)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (playingItemId = cw.item.id)}
+              >
+                <div class="poster-media">
+                  {#if cw.item.poster_url}
+                    <img src={cw.item.poster_url} alt={cw.item.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{cw.item.title}</div>
+                  {/if}
+                  <div class="poster-top-badges">
+                    <span class="poster-type">Resume</span>
+                    <span class="poster-rating">{Math.round(cw.progress_pct)}%</span>
+                  </div>
+                  <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
+                    <div style="height:100%;width:{Math.min(100, Math.max(5, cw.progress_pct))}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
+                  </div>
+                </div>
+                <div class="cinema-tile-title">{cw.item.title}</div>
+                <div class="cinema-tile-meta">
+                  <span>{cw.item.year || '—'}</span>
+                  <span>▶</span>
+                </div>
+              </button>
+            {/each}
           </div>
-        {/each}
-      </div>
-    </section>
-  {/if}
+        </section>
+      {/if}
+
+      {#if watchlistReady.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <h2 style="margin:0;font-size:1.05rem;">Watchlist Releases Ready</h2>
+          <div class="cinema-grid">
+            {#each watchlistReady as item (item.id)}
+              <button
+                type="button"
+                class="cinema-tile"
+                onclick={() => {
+                  if (item.library_item_id) playingItemId = item.library_item_id;
+                }}
+              >
+                <div class="poster-media">
+                  {#if item.poster_url}
+                    <img src={item.poster_url} alt={item.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{item.title}</div>
+                  {/if}
+                  <div class="poster-top-badges"><span class="poster-type">Ready</span></div>
+                </div>
+                <div class="cinema-tile-title">{item.title}</div>
+                <div class="cinema-tile-meta"><span>{item.year || '—'}</span><span>Watch</span></div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if !loading && recentMovies.length === 0 && recentTV.length === 0}
+        <div class="mwap-card" style="padding:1.3rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;">
+          <div>
+            <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Your Cinema Library is ready to index</h2>
+            <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">
+              Scan <code>/media</code> in the background to populate Movies and TV Shows with posters, trailers, cast, and 4K/HDR/5.1 badges.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="mwap-btn mwap-btn-primary"
+            disabled={Boolean(mediaStore.libraryScan?.running)}
+            onclick={() => void triggerIndex()}
+          >
+            {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
+          </button>
+        </div>
+      {/if}
+
+      {#if recentMovies.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h2 style="margin:0;font-size:1.05rem;">Recently Added Movies</h2>
+            <a href="/movies" style="font-size:0.82rem;color:var(--accent);">All Movies →</a>
+          </div>
+          <div class="cinema-grid">
+            {#each recentMovies.slice(0, 18) as m (m.id)}
+              {@const cand = fromMovie(m)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (detailItem = cand)}
+              >
+                <div class="poster-media">
+                  {#if m.poster_url}
+                    <img src={m.poster_url} alt={m.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{m.title}</div>
+                  {/if}
+                  <div class="poster-top-badges">
+                    <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : 'HD'}</span>
+                    {#if m.hdr}<span class="poster-rating">HDR</span>{/if}
+                  </div>
+                </div>
+                <div class="cinema-tile-title">{m.title}</div>
+                <div class="cinema-tile-meta">
+                  <span>{m.year || '—'}</span>
+                  <span>{m.audio_channels && m.audio_channels >= 6 ? '5.1' : ''}</span>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if recentTV.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <h2 style="margin:0;font-size:1.05rem;">Recently Added TV</h2>
+            <a href="/tv-shows" style="font-size:0.82rem;color:var(--accent);">All TV →</a>
+          </div>
+          <div class="cinema-grid">
+            {#each recentTV.slice(0, 18) as show (show.key)}
+              {@const cand = fromShow(show)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (detailItem = cand)}
+              >
+                <div class="poster-media">
+                  {#if show.poster_url}
+                    <img src={show.poster_url} alt={show.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{show.title}</div>
+                  {/if}
+                  <div class="poster-top-badges">
+                    <span class="poster-type">{show.episode_count} ep</span>
+                  </div>
+                </div>
+                <div class="cinema-tile-title">{show.title}</div>
+                <div class="cinema-tile-meta">
+                  <span>{show.year || '—'}</span>
+                  <span>{show.seasons.length}S</span>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if topRated.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <h2 style="margin:0;font-size:1.05rem;">Top Rated in Your Library</h2>
+          <div class="cinema-grid">
+            {#each topRated.slice(0, 12) as tr (tr.id)}
+              {@const cand = fromMovie(tr)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (detailItem = cand)}
+              >
+                <div class="poster-media">
+                  {#if tr.poster_url}
+                    <img src={tr.poster_url} alt={tr.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{tr.title}</div>
+                  {/if}
+                  {#if tr.vote_average > 0}
+                    <div class="poster-top-badges">
+                      <span class="poster-rating">★ {tr.vote_average.toFixed(1)}</span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="cinema-tile-title">{tr.title}</div>
+                <div class="cinema-tile-meta"><span>{tr.year || '—'}</span><span>{tr.media_type === 'tv' ? 'TV' : 'Film'}</span></div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#each genreRows as gr (gr.genre)}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <h2 style="margin:0;font-size:1.05rem;">{gr.genre} in Your Library</h2>
+          <div class="cinema-grid">
+            {#each gr.items.slice(0, 12) as gi (`${gr.genre}-${gi.id}`)}
+              {@const cand = fromMovie(gi)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (detailItem = cand)}
+              >
+                <div class="poster-media">
+                  {#if gi.poster_url}
+                    <img src={gi.poster_url} alt={gi.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{gi.title}</div>
+                  {/if}
+                </div>
+                <div class="cinema-tile-title">{gi.title}</div>
+                <div class="cinema-tile-meta"><span>{gi.year || '—'}</span></div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/each}
+
+      {#if quickPicks.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.6rem;">
+          <h2 style="margin:0;font-size:1.05rem;">Trending Now</h2>
+          <div class="cinema-grid">
+            {#each quickPicks.slice(0, 12) as item (`${item.media_type}-${item.tmdb_id}`)}
+              {@const cand = fromDiscover(item)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onmouseenter={() => (focusedItem = cand)}
+                onfocus={() => (focusedItem = cand)}
+                onclick={() => (detailItem = cand)}
+              >
+                <div class="poster-media">
+                  {#if item.poster_url}
+                    <img src={item.poster_url} alt={item.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{item.title}</div>
+                  {/if}
+                  {#if item.vote_average > 0}
+                    <div class="poster-top-badges">
+                      <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
+                    </div>
+                  {/if}
+                </div>
+                <div class="cinema-tile-title">{item.title}</div>
+                <div class="cinema-tile-meta"><span>{item.year || '—'}</span><span>{item.media_type === 'tv' ? 'TV' : 'Film'}</span></div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+    </div>
+
+    <!-- Right 1/3 Sticky Preview Pane with 5s Auto-Play Trailer -->
+    <div class="cinema-preview-sticky">
+      <CinemaPreviewPane
+        item={focusedItem}
+        onWatch={handleWatch}
+        onMoreInfo={(it) => (detailItem = it)}
+      />
+    </div>
+  </div>
 </section>
+
+{#if detailItem}
+  <CinemaDetailModal
+    candidate={detailItem}
+    onClose={() => (detailItem = null)}
+    onPlayItem={(id) => {
+      detailItem = null;
+      playingItemId = id;
+    }}
+    onSelectSimilar={(next) => (detailItem = next)}
+  />
+{/if}
 
 {#if playingItemId}
   <CinemaPlayer
