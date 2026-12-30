@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Media</string>
+    <string name="setup_title">Connect to your Media server</string>
+    <string name="setup_subtitle">Enter the full URL of your self-hosted Media instance (for example: https://media.example.com). Press Menu on your remote anytime to change servers.</string>
+    <string name="setup_hint">https://media.example.com</string>
+    <string name="setup_connect">Connect &amp; Launch TV Mode</string>
+</resources>

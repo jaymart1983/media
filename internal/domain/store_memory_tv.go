@@ -134,3 +134,89 @@ func (m *MemoryStore) RevokeTVDevice(_ context.Context, id string, userID string
 	m.tvDevices[id] = d
 	return nil
 }
+
+func (m *MemoryStore) CreateTVAppDownloadCode(_ context.Context, c *TVAppDownloadCode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if c.ID == "" {
+		c.ID = uuid.NewString()
+	}
+	if c.CreatedAt.IsZero() {
+		c.CreatedAt = time.Now().UTC()
+	}
+	if c.Status == "" {
+		c.Status = "active"
+	}
+	m.appCodes[c.ID] = *c
+	return nil
+}
+
+func (m *MemoryStore) GetActiveTVAppDownloadCodeByHash(_ context.Context, codeHash string) (*TVAppDownloadCode, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, c := range m.appCodes {
+		if c.CodeHash == codeHash && c.Status == "active" && c.ExpiresAt.After(now) {
+			cp := c
+			return &cp, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListTVAppDownloadCodes(_ context.Context, userID string, limit int) ([]TVAppDownloadCode, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]TVAppDownloadCode, 0)
+	now := time.Now().UTC()
+	for _, c := range m.appCodes {
+		if c.UserID == userID {
+			if c.Status == "active" && !c.ExpiresAt.After(now) {
+				c.Status = "expired"
+			}
+			out = append(out, c)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) UpdateTVAppDownloadCode(_ context.Context, c *TVAppDownloadCode) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.appCodes[c.ID] = *c
+	return nil
+}
+
+func (m *MemoryStore) IncrementFailedTVAppDownloadCodes(_ context.Context, maxFailures int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().UTC()
+	for id, c := range m.appCodes {
+		if c.Status == "active" && c.ExpiresAt.After(now) {
+			c.FailedAttempts++
+			if c.FailedAttempts >= maxFailures {
+				c.Status = "invalidated"
+			}
+			m.appCodes[id] = c
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) RevokeTVAppDownloadCode(_ context.Context, id string, userID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.appCodes[id]
+	if !ok || c.UserID != userID {
+		return ErrNotFound
+	}
+	c.Status = "revoked"
+	m.appCodes[id] = c
+	return nil
+}

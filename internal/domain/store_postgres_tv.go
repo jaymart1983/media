@@ -168,3 +168,95 @@ func (s *PostgresStore) RevokeTVDevice(ctx context.Context, id string, userID st
 	}
 	return nil
 }
+
+func (s *PostgresStore) CreateTVAppDownloadCode(ctx context.Context, c *TVAppDownloadCode) error {
+	if c.ID == "" {
+		c.ID = uuid.NewString()
+	}
+	if c.Status == "" {
+		c.Status = "active"
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO core.tv_app_download_codes (id, user_id, code_hash, failed_attempts, status, expires_at)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6)
+		RETURNING created_at`,
+		c.ID, c.UserID, c.CodeHash, c.FailedAttempts, c.Status, c.ExpiresAt,
+	).Scan(&c.CreatedAt)
+}
+
+func (s *PostgresStore) GetActiveTVAppDownloadCodeByHash(ctx context.Context, codeHash string) (*TVAppDownloadCode, error) {
+	var c TVAppDownloadCode
+	err := s.pool.QueryRow(ctx, `
+		SELECT id::text, user_id, code_hash, failed_attempts, status, expires_at, used_at, created_at
+		FROM core.tv_app_download_codes
+		WHERE code_hash = $1 AND status = 'active' AND expires_at > now()`, codeHash).Scan(
+		&c.ID, &c.UserID, &c.CodeHash, &c.FailedAttempts, &c.Status, &c.ExpiresAt, &c.UsedAt, &c.CreatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &c, nil
+}
+
+func (s *PostgresStore) ListTVAppDownloadCodes(ctx context.Context, userID string, limit int) ([]TVAppDownloadCode, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id::text, user_id, code_hash, failed_attempts,
+		       CASE WHEN status = 'active' AND expires_at <= now() THEN 'expired' ELSE status END,
+		       expires_at, used_at, created_at
+		FROM core.tv_app_download_codes
+		WHERE user_id = $1
+		ORDER BY created_at DESC
+		LIMIT $2`, userID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]TVAppDownloadCode, 0)
+	for rows.Next() {
+		var c TVAppDownloadCode
+		if err := rows.Scan(&c.ID, &c.UserID, &c.CodeHash, &c.FailedAttempts, &c.Status, &c.ExpiresAt, &c.UsedAt, &c.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpdateTVAppDownloadCode(ctx context.Context, c *TVAppDownloadCode) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE core.tv_app_download_codes
+		SET failed_attempts = $2, status = $3, used_at = $4
+		WHERE id = $1::uuid`,
+		c.ID, c.FailedAttempts, c.Status, c.UsedAt,
+	)
+	return err
+}
+
+func (s *PostgresStore) IncrementFailedTVAppDownloadCodes(ctx context.Context, maxFailures int) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE core.tv_app_download_codes
+		SET failed_attempts = failed_attempts + 1,
+		    status = CASE WHEN failed_attempts + 1 >= $1 THEN 'invalidated' ELSE status END
+		WHERE status = 'active' AND expires_at > now()`, maxFailures)
+	return err
+}
+
+func (s *PostgresStore) RevokeTVAppDownloadCode(ctx context.Context, id string, userID string) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE core.tv_app_download_codes
+		SET status = 'revoked'
+		WHERE id = $1::uuid AND user_id = $2`, id, userID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

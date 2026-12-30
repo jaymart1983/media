@@ -81,6 +81,7 @@ services:
       MEDIA_SUBFOLDERS: ${MEDIA_SUBFOLDERS:-}
       DOWNLOADS_ROOT: ${DOWNLOADS_ROOT:-/downloads}
       TRANSCODE_TEMP_DIR: ${TRANSCODE_TEMP_DIR:-/temp}
+      MEDIA_ADB_KEY_DIR: ${MEDIA_ADB_KEY_DIR:-/data/adb}
       TRANSCODE_CONCURRENCY: ${TRANSCODE_CONCURRENCY:-1}
       TRANSCODE_KEEP_BACKUP: ${TRANSCODE_KEEP_BACKUP:-false}
       MEDIA_NEWZNAB_INDEXERS_JSON: ${MEDIA_NEWZNAB_INDEXERS_JSON:-}
@@ -94,6 +95,7 @@ services:
       - ${MEDIA_HOST_PATH:-./data/media}:/media
       - ${DOWNLOADS_HOST_PATH:-./data/downloads}:/downloads
       - ${TRANSCODE_TEMP_HOST_PATH:-./data/temp}:/temp
+      - ${MEDIA_ADB_HOST_PATH:-./data/adb}:/data/adb
 
   cloudflared:
     image: cloudflare/cloudflared:latest

@@ -149,6 +149,12 @@ jobs:
               IF has_table_privilege('media_explorer', 'core.tv_devices', 'SELECT') THEN
                 RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.tv_devices';
               END IF;
+              IF has_table_privilege('media_readonly', 'core.tv_app_download_codes', 'SELECT') THEN
+                RAISE EXCEPTION 'media_readonly must NOT have SELECT on core.tv_app_download_codes';
+              END IF;
+              IF has_table_privilege('media_explorer', 'core.tv_app_download_codes', 'SELECT') THEN
+                RAISE EXCEPTION 'media_explorer must NOT have SELECT on core.tv_app_download_codes';
+              END IF;
             END
             \$\$;
           "

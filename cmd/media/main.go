@@ -169,7 +169,7 @@ func main() {
 		Mux:             mux,
 		WebFS:           web.StaticFS(),
 		Logger:          logger,
-		ExtraCSRFExempt: []string{"/api/tv/pair/start"},
+		ExtraCSRFExempt: []string{"/api/tv/pair/start", "/api/app/redeem"},
 	}))
 
 	srv := &http.Server{

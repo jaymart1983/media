@@ -122,6 +122,7 @@
           stopPolling();
           tvToken = data.device_token;
           localStorage.setItem(TV_TOKEN_STORAGE_KEY, tvToken);
+          notifyNativeBridgePaired(tvToken);
           paired = true;
           connectTVStream();
           await loadAllTabs();
@@ -352,6 +353,12 @@
     }
   }
 
+  function notifyNativeBridgePaired(tok: string) {
+    if (!tok || typeof window === 'undefined') return;
+    const bridge = (window as unknown as { MediaTVBridge?: { onPaired?: (t: string) => void } }).MediaTVBridge;
+    bridge?.onPaired?.(tok);
+  }
+
   async function bootstrapTV() {
     pairOrigin = window.location.origin;
     const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
@@ -363,6 +370,7 @@
       if (res.ok) {
         paired = true;
         checkingAuth = false;
+        if (tvToken) notifyNativeBridgePaired(tvToken);
         connectTVStream();
         await loadAllTabs();
         return;
@@ -405,7 +413,7 @@
       <img src="/logo.svg" alt="Media" width="72" height="72" />
       <h1 style="margin:0;font-size:2.2rem;">Pair this TV with Media</h1>
       <p style="margin:0;font-size:1.15rem;color:#cbd5e1;max-width:600px;text-align:center;">
-        On your phone or computer, open <strong style="color:#a78bfa;">{pairOrigin}/pair</strong> and enter this 6-character code:
+        On your phone or computer, open <strong style="color:#a78bfa;">{pairOrigin}/link</strong> and enter this 6-character code:
       </p>
 
       {#if pairCode}

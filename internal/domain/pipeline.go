@@ -283,16 +283,35 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 	}()
 
 	cfg := p.resolver.Resolve(ctx)
-	searchDir := destDir
-	if searchDir == "" || !pathExists(searchDir) {
-		dlRoot := cfg.DownloadsRoot
-		if dlRoot == "" {
-			dlRoot = "/downloads"
+	dlRoot := cfg.DownloadsRoot
+	if dlRoot == "" {
+		dlRoot = "/downloads"
+	}
+	baseName := filepath.Base(destDir)
+	catSub := "movies"
+	if act.MediaType == "tv" {
+		catSub = "tv"
+	}
+	candidates := []string{
+		destDir,
+		filepath.Join(dlRoot, "completed", catSub, baseName),
+		filepath.Join(dlRoot, "completed", baseName),
+		filepath.Join(dlRoot, baseName),
+		filepath.Join(dlRoot, "completed", catSub),
+		filepath.Join(dlRoot, "completed"),
+		dlRoot,
+	}
+	searchDir := ""
+	for _, cand := range candidates {
+		if cand != "" && pathExists(cand) {
+			if findLargestVideoFile(cand) != "" {
+				searchDir = cand
+				break
+			}
 		}
-		searchDir = filepath.Join(dlRoot, filepath.Base(destDir))
-		if !pathExists(searchDir) {
-			searchDir = dlRoot
-		}
+	}
+	if searchDir == "" {
+		searchDir = dlRoot
 	}
 
 	mainFile := findLargestVideoFile(searchDir)
@@ -392,6 +411,9 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 		_ = p.store.UpdateDownloadActivity(ctx, &act)
 		p.broadcast("activity.updated", &act)
 		return
+	}
+	if workingFile != mainFile {
+		_ = os.Remove(mainFile)
 	}
 
 	// Index into core.library_items + optional Plex refresh

@@ -22,3 +22,11 @@ web/build/*
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Android TV Gradle build outputs & signing artifacts
+android-tv/.gradle/
+android-tv/build/
+android-tv/app/build/
+*.apk
+*.jks
+*.keystore

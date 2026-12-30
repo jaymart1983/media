@@ -79,7 +79,10 @@
         Enter the 6-character code displayed on your Google TV, Chromecast, or <code>/tv</code> screen to link it to your household account.
       </p>
     </div>
-    <a href="/tv" class="mwap-btn">Open 10-Foot /tv View</a>
+    <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+      <a href="/link" class="mwap-btn mwap-btn-primary">TV Download Code &amp; LAN ADB (/link)</a>
+      <a href="/tv" class="mwap-btn">Open 10-Foot /tv View</a>
+    </div>
   </header>
 
   <form class="mwap-card" style="padding:1.25rem;display:grid;gap:0.85rem;" onsubmit={approveTV}>

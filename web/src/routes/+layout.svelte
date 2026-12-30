@@ -9,6 +9,7 @@
   let { children }: { children: Snippet } = $props();
 
   const isTVMode = $derived(page.url.pathname === '/tv' || page.url.pathname.startsWith('/tv/'));
+  const isCodeGatedAppPage = $derived(page.url.pathname === '/app');
 
   const navItems = $derived.by<NavItem[]>(() => {
     // Primary 4-Tab Unified Cinema Navigation (Home, TV, Movies, Discover)
@@ -31,6 +32,7 @@
         badge: mediaStore.auditBadge || undefined
       },
       { href: '/assistant', label: 'Assistant' },
+      { href: '/link', label: 'Link TV' },
       { href: '/settings', label: 'Settings' }
     ];
     return [...primary, ...ops];
@@ -58,7 +60,7 @@
   const authError = $derived(page.url.searchParams.get('auth_error') || '');
 </script>
 
-{#if isTVMode}
+{#if isTVMode || isCodeGatedAppPage}
   {@render children()}
 {:else if !mediaStore.loaded}
   <div style="min-height:100dvh;display:grid;place-items:center;color:var(--text-muted);">

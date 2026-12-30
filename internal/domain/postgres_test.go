@@ -200,4 +200,25 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err := store.RevokeTVDevice(ctx, dev.ID, "pg-test"); err != nil {
 		t.Fatalf("RevokeTVDevice: %v", err)
 	}
+
+	// 7. Phase 3B 4-Digit TV APK Download Codes
+	dlCode := &TVAppDownloadCode{
+		UserID:    "pg-test",
+		CodeHash:  hashAppDownloadCode("4242"),
+		Status:    "active",
+		ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+	}
+	if err := store.CreateTVAppDownloadCode(ctx, dlCode); err != nil {
+		t.Fatalf("CreateTVAppDownloadCode: %v", err)
+	}
+	gotDL, err := store.GetActiveTVAppDownloadCodeByHash(ctx, dlCode.CodeHash)
+	if err != nil || gotDL.ID != dlCode.ID {
+		t.Fatalf("GetActiveTVAppDownloadCodeByHash: %+v err=%v", gotDL, err)
+	}
+	if err := store.IncrementFailedTVAppDownloadCodes(ctx, 5); err != nil {
+		t.Fatalf("IncrementFailedTVAppDownloadCodes: %v", err)
+	}
+	if err := store.RevokeTVAppDownloadCode(ctx, dlCode.ID, "pg-test"); err != nil {
+		t.Fatalf("RevokeTVAppDownloadCode: %v", err)
+	}
 }
