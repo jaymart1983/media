@@ -493,6 +493,20 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 	jobsCh := make(chan scanCandidate, workerCount*2)
 	var wg sync.WaitGroup
 	var scannedCtr, skippedCtr, addedCtr, updatedCtr, failedCtr, moviesCtr, tvCtr atomic.Int64
+	syncCounts := func(currentItem string) {
+		ls.mu.Lock()
+		ls.status.Scanned = int(scannedCtr.Load())
+		ls.status.Skipped = int(skippedCtr.Load())
+		ls.status.Added = int(addedCtr.Load())
+		ls.status.Updated = int(updatedCtr.Load())
+		ls.status.Failed = int(failedCtr.Load())
+		ls.status.MoviesCount = int(moviesCtr.Load())
+		ls.status.TVCount = int(tvCtr.Load())
+		if currentItem != "" {
+			ls.status.CurrentItem = currentItem
+		}
+		ls.mu.Unlock()
+	}
 
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
@@ -514,8 +528,8 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 					// Fast incremental skip when file_path & size_bytes unchanged and already enriched
 					if existingItem.VideoCodec != "" && (len(existingItem.Genres) > 0 || !ls.catalog.Configured(ctx)) {
 						skippedCtr.Add(1)
-						scanned := int(scannedCtr.Add(1))
-						ls.updateLiveCounts(scanned, int(skippedCtr.Load()), int(addedCtr.Load()), int(updatedCtr.Load()), int(failedCtr.Load()), int(moviesCtr.Load()), int(tvCtr.Load()), title)
+						scannedCtr.Add(1)
+						syncCounts(title)
 						ls.emitProgress(false)
 						continue
 					}
@@ -659,8 +673,8 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 					addedCtr.Add(1)
 				}
 
-				scanned := int(scannedCtr.Add(1))
-				ls.updateLiveCounts(scanned, int(skippedCtr.Load()), int(addedCtr.Load()), int(updatedCtr.Load()), int(failedCtr.Load()), int(moviesCtr.Load()), int(tvCtr.Load()), finalTitle)
+				scannedCtr.Add(1)
+				syncCounts(finalTitle)
 				ls.emitProgress(false)
 			}
 		}()
@@ -675,6 +689,7 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 	}
 	close(jobsCh)
 	wg.Wait()
+	syncCounts("")
 
 	// Phase 3: Finalize — prune deleted files when walk wasn't cancelled
 	if ctx.Err() == nil {
@@ -686,17 +701,4 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 		_, _ = ls.store.DeleteMissingLibraryItems(ctx, seen)
 		_, _ = ls.store.DeleteMissingMediaFiles(ctx, seen)
 	}
-}
-
-func (ls *LibraryScanner) updateLiveCounts(scanned, skipped, added, updated, failed, movies, tv int, currentItem string) {
-	ls.mu.Lock()
-	ls.status.Scanned = scanned
-	ls.status.Skipped = skipped
-	ls.status.Added = added
-	ls.status.Updated = updated
-	ls.status.Failed = failed
-	ls.status.MoviesCount = movies
-	ls.status.TVCount = tv
-	ls.status.CurrentItem = currentItem
-	ls.mu.Unlock()
 }
