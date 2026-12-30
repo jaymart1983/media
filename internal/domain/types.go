@@ -33,12 +33,17 @@ const (
 	FlagHEAAC51             = "he_aac_51"
 	FlagIncompatibleAudio   = "incompatible_audio"
 	FlagMissingDefaultAudio = "missing_default_audio"
+	FlagSubtitleMismatch    = "subtitle_flag_mismatch"
+	FlagSuspectedCAM        = "suspected_cam_ts"
+	FlagCorruptFile         = "corrupt_file"
 )
 
 // Audit fix actions.
 const (
 	FixActionNone           = "none"
 	FixActionQueueTranscode = "queue_transcode"
+	FixActionFixSubtitles   = "fix_subtitles"
+	FixActionReplaceRelease = "act_replace"
 	FixActionSonarrSearch   = "sonarr_search"
 	FixActionRadarrSearch   = "radarr_search"
 	FixActionNZBGetResume   = "nzbget_resume"
@@ -226,13 +231,16 @@ type LibrarySection struct {
 
 // LibraryItem represents a movie or show known to Plex.
 type LibraryItem struct {
-	RatingKey string `json:"rating_key"`
-	Title     string `json:"title"`
-	Year      int    `json:"year"`
-	Type      string `json:"type"` // movie | tv
-	TMDBID    int    `json:"tmdb_id,omitempty"`
-	IMDBID    string `json:"imdb_id,omitempty"`
-	AddedAt   int64  `json:"added_at,omitempty"`
+	RatingKey       string `json:"rating_key"`
+	Title           string `json:"title"`
+	Year            int    `json:"year"`
+	Type            string `json:"type"` // movie | tv
+	TMDBID          int    `json:"tmdb_id,omitempty"`
+	IMDBID          string `json:"imdb_id,omitempty"`
+	AddedAt         int64  `json:"added_at,omitempty"`
+	DurationMinutes int    `json:"duration_minutes,omitempty"`
+	ThumbPath       string `json:"thumb_path,omitempty"`
+	PosterURL       string `json:"poster_url,omitempty"`
 }
 
 // LibraryInventory is an indexed snapshot of Plex holdings for fast lookup.
@@ -245,15 +253,25 @@ type LibraryInventory struct {
 
 // ArrItemStatus holds Radarr/Sonarr status for one TMDB title.
 type ArrItemStatus struct {
-	TMDBID        int
-	ExternalID    int
-	Title         string
-	Monitored     bool
-	HasFile       bool
-	Downloading   bool
-	MissingCount  int
-	Service       string // radarr | sonarr
-	Path          string
+	TMDBID          int
+	ExternalID      int
+	Title           string
+	Monitored       bool
+	HasFile         bool
+	Downloading     bool
+	MissingCount    int
+	Service         string // radarr | sonarr
+	Path            string
+	Status          string // announced | inCinemas | released
+	InCinemas       string
+	DigitalRelease  string
+	PhysicalRelease string
+	RuntimeMinutes  int
+	MovieFileID     int
+	FilePath        string
+	ReleaseGroup    string
+	QualityName     string
+	VideoCodec      string
 }
 
 // QueueProblem represents a stuck, failed, or stalled queue/history item.
@@ -342,22 +360,49 @@ type MediaFile struct {
 	UpdatedAt       time.Time         `json:"updated_at"`
 }
 
+// SubtitleStreamInfo describes one subtitle stream parsed from ffprobe.
+type SubtitleStreamInfo struct {
+	StreamIndex int    `json:"stream_index"` // absolute stream index
+	SubIndex    int    `json:"sub_index"`    // 0-based subtitle track index (mkvpropedit uses sub_index+1)
+	Codec       string `json:"codec"`
+	Language    string `json:"language,omitempty"`
+	Title       string `json:"title,omitempty"`
+	IsDefault   bool   `json:"is_default"`
+	IsForced    bool   `json:"is_forced"`
+	IsSDH       bool   `json:"is_sdh"`
+}
+
+// IntegrityCheckResult captures deep integrity validation of a media file.
+type IntegrityCheckResult struct {
+	FilePath          string   `json:"file_path"`
+	Exists            bool     `json:"exists"`
+	SizeBytes         int64    `json:"size_bytes"`
+	AllZeroSuspected  bool     `json:"all_zero_suspected"`
+	FFprobeError      string   `json:"ffprobe_error,omitempty"`
+	DecodeErrors      []string `json:"decode_errors,omitempty"`
+	RuntimeRatio      float64  `json:"runtime_ratio,omitempty"`
+	Truncated         bool     `json:"truncated"`
+	Healthy           bool     `json:"healthy"`
+	Summary           string   `json:"summary"`
+}
+
 // ProbeResult is the structured output of ffprobe on a media file.
 type ProbeResult struct {
-	Container      string
-	SizeBytes      int64
-	DurationSec    float64
-	VideoCodec     string
-	VideoProfile   string
-	Width          int
-	Height         int
-	HDR            bool
-	AudioCodec     string
-	AudioProfile   string
-	AudioChannels  int
-	AudioDefaultOK bool
-	AudioStreams   []AudioStreamInfo
-	RawJSON        map[string]any
+	Container       string
+	SizeBytes       int64
+	DurationSec     float64
+	VideoCodec      string
+	VideoProfile    string
+	Width           int
+	Height          int
+	HDR             bool
+	AudioCodec      string
+	AudioProfile    string
+	AudioChannels   int
+	AudioDefaultOK  bool
+	AudioStreams    []AudioStreamInfo
+	SubtitleStreams []SubtitleStreamInfo
+	RawJSON         map[string]any
 }
 
 // TranscodeProfile defines configurable video/audio encoding rules.
@@ -385,15 +430,16 @@ type TranscodeProfile struct {
 	UpdatedAt                  time.Time `json:"updated_at"`
 }
 
-// TranscodeCapabilities reports ffmpeg, ffprobe, and Intel QSV/VAAPI hardware availability.
+// TranscodeCapabilities reports ffmpeg, ffprobe, mkvpropedit, and Intel QSV/VAAPI hardware availability.
 type TranscodeCapabilities struct {
-	FFmpegAvailable  bool   `json:"ffmpeg_available"`
-	FFprobeAvailable bool   `json:"ffprobe_available"`
-	DRIAvailable     bool   `json:"dri_available"`
-	DRIDevice        string `json:"dri_device,omitempty"`
-	QSVAvailable     bool   `json:"qsv_available"`
-	ActiveEncoder    string `json:"active_encoder"` // hevc_qsv | libx265 | unavailable
-	FFmpegVersion    string `json:"ffmpeg_version,omitempty"`
+	FFmpegAvailable      bool   `json:"ffmpeg_available"`
+	FFprobeAvailable     bool   `json:"ffprobe_available"`
+	MkvpropeditAvailable bool   `json:"mkvpropedit_available"`
+	DRIAvailable         bool   `json:"dri_available"`
+	DRIDevice            string `json:"dri_device,omitempty"`
+	QSVAvailable         bool   `json:"qsv_available"`
+	ActiveEncoder        string `json:"active_encoder"` // hevc_qsv | libx265 | unavailable
+	FFmpegVersion        string `json:"ffmpeg_version,omitempty"`
 }
 
 // TranscodePlan describes the exact action and ffmpeg argv computed for a file + profile.
@@ -549,10 +595,13 @@ type IntegrationConfig struct {
 	TMDBRegion           string
 	PlexURL              string
 	PlexToken            string
+	PlexWebURL           string
 	SonarrURL            string
 	SonarrAPIKey         string
+	SonarrWebURL         string
 	RadarrURL            string
 	RadarrAPIKey         string
+	RadarrWebURL         string
 	NZBGetURL            string
 	NZBGetUsername       string
 	NZBGetPassword       string

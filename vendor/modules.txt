@@ -59,6 +59,7 @@ github.com/jackc/puddle/v2/internal/genstack
 ## explicit; go 1.26.0
 github.com/jaymart1983/homelab-ops/platform/pkg/aithread
 github.com/jaymart1983/homelab-ops/platform/pkg/auth
+github.com/jaymart1983/homelab-ops/platform/pkg/comms
 github.com/jaymart1983/homelab-ops/platform/pkg/config
 github.com/jaymart1983/homelab-ops/platform/pkg/db
 github.com/jaymart1983/homelab-ops/platform/pkg/jobs

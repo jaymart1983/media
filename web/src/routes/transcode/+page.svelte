@@ -150,6 +150,20 @@
     }
   }
 
+  async function fixSubtitles(fileId: string) {
+    notice = '';
+    try {
+      const res = await apiFetch<{ message: string }>(
+        `/api/transcode/files/${encodeURIComponent(fileId)}/fix-subtitles`,
+        { method: 'POST' }
+      );
+      notice = res.message || 'Updated MKV subtitle header flags.';
+      await Promise.all([loadOverview(), loadFiles()]);
+    } catch (e) {
+      notice = e instanceof Error ? e.message : 'Subtitle header fix failed';
+    }
+  }
+
   async function toggleWorkerPause() {
     const action = worker?.paused ? 'resume' : 'pause';
     const res = await apiFetch<{ worker: WorkerState }>('/api/transcode/worker', {
@@ -459,6 +473,7 @@
           ['needs_transcode', 'Needs Transcode'],
           ['he_aac_51', 'HE-AAC 5.1'],
           ['missing_default_audio', 'Missing Default Eng'],
+          ['subtitle_flag_mismatch', 'MKV Subtitles'],
           ['non_hevc', 'Non-HEVC']
         ] as [key, label] (key)}
           <button
@@ -538,6 +553,9 @@
                 <td>
                   <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
                     <button type="button" class="mwap-btn" onclick={() => void openInspector(f)}>Inspect</button>
+                    {#if f.compliance_flags.includes('subtitle_flag_mismatch')}
+                      <button type="button" class="mwap-btn" onclick={() => void fixSubtitles(f.id)}>Fix Subs</button>
+                    {/if}
                     <button type="button" class="mwap-btn" onclick={() => void queueSingleFile(f.id, 'dry_run')}>Dry-Run</button>
                     <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => void queueSingleFile(f.id, 'execute')}>Transcode</button>
                   </div>
