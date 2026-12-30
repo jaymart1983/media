@@ -48,6 +48,7 @@ type Service struct {
 	engine      TranscodeEngine
 	transcoder  *TranscodeManager
 	pipeline    *CinemaPipeline
+	streamEngine *StreamEngine
 	audit       AuditEngine
 	broker      *sse.Broker
 	notifySvc   *notify.Service
@@ -86,6 +87,7 @@ func NewService(opts Options) *Service {
 	newznab := NewNewznabClient(store, resolver, opts.SecretBox, nil)
 	transcoder := NewTranscodeManager(store, resolver, engine, library, acquisition, opts.Broker, logger)
 	pipeline := NewCinemaPipeline(store, resolver, catalog, library, acquisition, newznab, engine, opts.Broker, opts.NotifySvc, logger)
+	streamEngine := NewStreamEngine(store, resolver, engine, logger)
 
 	audit := opts.Audit
 	if audit == nil {
@@ -102,9 +104,10 @@ func NewService(opts Options) *Service {
 		acquisition: acquisition,
 		newznab:     newznab,
 		engine:      engine,
-		transcoder:  transcoder,
-		pipeline:    pipeline,
-		audit:       audit,
+		transcoder:   transcoder,
+		pipeline:     pipeline,
+		streamEngine: streamEngine,
+		audit:        audit,
 		broker:      opts.Broker,
 		notifySvc:   opts.NotifySvc,
 		scheduler:   opts.Scheduler,
@@ -116,6 +119,9 @@ func NewService(opts Options) *Service {
 func (s *Service) Start(ctx context.Context) {
 	s.transcoder.Start(ctx)
 	s.pipeline.Start(ctx)
+	if s.streamEngine != nil {
+		s.streamEngine.Start(ctx)
+	}
 	if s.scheduler != nil {
 		s.scheduler.Register(jobs.Job{
 			Name:     "daily_media_audit",
@@ -154,11 +160,11 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		})
 	}
 
-	// Discover & Requests (Streaming Explorer + Plex Poster Proxy)
-	mux.Handle("GET /api/discover/meta", reqAuth(s.handleDiscoverMeta))
-	mux.Handle("GET /api/discover", reqAuth(s.handleDiscover))
-	mux.Handle("GET /api/discover/{mediaType}/{tmdbId}", reqAuth(s.handleDiscoverDetails))
-	mux.Handle("GET /api/poster", reqAuth(s.handlePosterProxy))
+	// Discover & Requests (Streaming Explorer + Plex Poster Proxy; accessible to paired TVs)
+	mux.Handle("GET /api/discover/meta", s.requireMediaOrTVAuth(s.handleDiscoverMeta))
+	mux.Handle("GET /api/discover", s.requireMediaOrTVAuth(s.handleDiscover))
+	mux.Handle("GET /api/discover/{mediaType}/{tmdbId}", s.requireMediaOrTVAuth(s.handleDiscoverDetails))
+	mux.Handle("GET /api/poster", s.requireMediaOrTVAuth(s.handlePosterProxy))
 	mux.Handle("GET /api/requests", reqAuth(s.handleListRequests))
 	mux.Handle("POST /api/requests", reqAuth(s.handleCreateRequest))
 
@@ -192,7 +198,11 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	mux.Handle("POST /api/settings/integrations/test", reqAdmin(s.handleTestIntegrations))
 
 	// Phase 2 Cinema Library, Watchlist, Newznab & Live Download Activities
-	s.registerCinemaRoutes(mux, reqAuth, reqAdmin)
+	s.registerCinemaRoutes(mux, s.requireMediaOrTVAuth, reqAuth, reqAdmin)
+
+	// Phase 3 Built-in Streaming Engine (HTTP 206 Direct Play, QSV HLS, WebVTT, Watch Progress) & 6-Char TV Pairing
+	s.registerStreamingRoutes(mux)
+	s.registerTVPairingRoutes(mux, reqAuth)
 
 	if mcpSrv != nil {
 		s.registerMCPTools(mcpSrv)
@@ -210,6 +220,9 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 }
 
 func userIDFromReq(r *http.Request) string {
+	if tvUID, ok := r.Context().Value(tvUserCtxKey{}).(string); ok && tvUID != "" {
+		return tvUID
+	}
 	if u, ok := auth.UserFromContext(r.Context()); ok {
 		return u.ID
 	}

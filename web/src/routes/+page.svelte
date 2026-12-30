@@ -1,9 +1,12 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
+  import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import {
     formatBytes,
+    formatDuration,
     mediaStore,
     type CinemaLibraryItem,
+    type ContinueWatchingItem,
     type DiscoverItem,
     type DownloadActivity,
     type TVShowGroup,
@@ -13,7 +16,9 @@
   let loading = $state(true);
   let indexing = $state(false);
   let notice = $state('');
+  let playingItemId = $state<string | null>(null);
 
+  let continueWatching = $state<ContinueWatchingItem[]>([]);
   let recentMovies = $state<CinemaLibraryItem[]>([]);
   let recentTV = $state<TVShowGroup[]>([]);
   let activities = $state<DownloadActivity[]>([]);
@@ -25,6 +30,7 @@
     loading = true;
     try {
       const res = await apiFetch<{
+        continue_watching: ContinueWatchingItem[];
         recent_movies: CinemaLibraryItem[];
         recent_tv: TVShowGroup[];
         activities: DownloadActivity[];
@@ -32,6 +38,7 @@
         watchlist_upcoming: WatchlistItem[];
         quick_picks: DiscoverItem[];
       }>('/api/home');
+      continueWatching = res.continue_watching || [];
       recentMovies = res.recent_movies || [];
       recentTV = res.recent_tv || [];
       activities = res.activities || [];
@@ -98,6 +105,45 @@
 
   {#if notice}
     <div class="mwap-card" style="padding:0.75rem 1rem;border-color:var(--accent);">{notice}</div>
+  {/if}
+
+  {#if continueWatching.length > 0}
+    <section style="display:flex;flex-direction:column;gap:0.65rem;">
+      <h2 style="margin:0;font-size:1.1rem;">Continue Watching</h2>
+      <div class="poster-grid">
+        {#each continueWatching as cw (cw.item.id)}
+          <button type="button" class="poster-card" onclick={() => (playingItemId = cw.item.id)}>
+            <div class="poster-media">
+              {#if cw.item.poster_url}
+                <img src={cw.item.poster_url} alt={cw.item.title} loading="lazy" />
+              {:else}
+                <div class="poster-placeholder">{cw.item.title}</div>
+              {/if}
+              <div class="poster-top-badges">
+                <span class="poster-type">Resume</span>
+                <span class="poster-rating">{Math.round(cw.progress_pct)}%</span>
+              </div>
+              <div style="position:absolute;left:0;right:0;bottom:0;height:5px;background:rgba(0,0,0,0.65);">
+                <div style="height:100%;width:{Math.min(100, Math.max(4, cw.progress_pct))}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
+              </div>
+            </div>
+            <div class="poster-body">
+              <div class="poster-title">{cw.item.title}</div>
+              <div class="poster-meta">
+                <span>
+                  {#if cw.item.media_type === 'tv' && cw.item.season_number}
+                    S{String(cw.item.season_number).padStart(2, '0')}E{String(cw.item.episode_number || 1).padStart(2, '0')}
+                  {:else}
+                    {formatDuration(cw.progress.position_sec)}
+                  {/if}
+                </span>
+                <span class="status-pill ok">▶ Resume</span>
+              </div>
+            </div>
+          </button>
+        {/each}
+      </div>
+    </section>
   {/if}
 
   {#if activeDownloads.length > 0}
@@ -180,7 +226,7 @@
       </div>
       <div class="poster-grid">
         {#each recentMovies.slice(0, 8) as m (m.id)}
-          <a href="/movies?play={m.id}" class="poster-card" style="text-decoration:none;">
+          <button type="button" class="poster-card" onclick={() => (playingItemId = m.id)}>
             <div class="poster-media">
               {#if m.poster_url}
                 <img src={m.poster_url} alt={m.title} loading="lazy" />
@@ -199,7 +245,7 @@
                 <span class="status-pill ok">{m.audio_channels && m.audio_channels >= 6 ? '5.1' : m.video_codec?.toUpperCase() || 'Local'}</span>
               </div>
             </div>
-          </a>
+          </button>
         {/each}
       </div>
     </section>
@@ -284,3 +330,16 @@
     </section>
   {/if}
 </section>
+
+{#if playingItemId}
+  <CinemaPlayer
+    itemId={playingItemId}
+    onClose={() => {
+      playingItemId = null;
+      void loadHome();
+    }}
+    onPlayNext={(nextId) => {
+      playingItemId = nextId;
+    }}
+  />
+{/if}

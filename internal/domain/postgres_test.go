@@ -150,4 +150,54 @@ func TestPostgresStoreRoundTrip(t *testing.T) {
 	if err := store.CreateDownloadActivity(ctx, act); err != nil {
 		t.Fatalf("CreateDownloadActivity: %v", err)
 	}
+
+	// 6. Phase 3 Watch Progress & 6-Char TV Pairing / Devices
+	wp := &WatchProgress{UserID: "pg-test", LibraryItemID: libItem.ID, PositionSec: 420, DurationSec: 7200, Completed: false, AudioTrack: 0, SubtitleTrack: -1}
+	if err := store.UpsertWatchProgress(ctx, wp); err != nil {
+		t.Fatalf("UpsertWatchProgress: %v", err)
+	}
+	gotWP, err := store.GetWatchProgress(ctx, "pg-test", libItem.ID)
+	if err != nil || gotWP.PositionSec != 420 {
+		t.Fatalf("GetWatchProgress: %+v err=%v", gotWP, err)
+	}
+	wpList, err := store.ListWatchProgress(ctx, "pg-test", 10)
+	if err != nil || len(wpList) < 1 {
+		t.Fatalf("ListWatchProgress: len=%d err=%v", len(wpList), err)
+	}
+
+	pc := &TVPairingCode{
+		Code:           "PG42TV",
+		PollSecretHash: hashTVToken("poll-secret-pg"),
+		DeviceName:     "PG Living Room TV",
+		Status:         "pending",
+		ExpiresAt:      time.Now().UTC().Add(10 * time.Minute),
+	}
+	if err := store.CreateTVPairingCode(ctx, pc); err != nil {
+		t.Fatalf("CreateTVPairingCode: %v", err)
+	}
+	gotPC, err := store.GetTVPairingCode(ctx, "PG42TV")
+	if err != nil || gotPC.DeviceName != "PG Living Room TV" {
+		t.Fatalf("GetTVPairingCode: %+v err=%v", gotPC, err)
+	}
+	gotPC.Status = "approved"
+	gotPC.ApprovedUserID = "pg-test"
+	if err := store.UpdateTVPairingCode(ctx, gotPC); err != nil {
+		t.Fatalf("UpdateTVPairingCode: %v", err)
+	}
+
+	dev := &TVDevice{UserID: "pg-test", DeviceName: "PG Living Room TV", TokenHash: hashTVToken("media_tv_pgtest123")}
+	if err := store.CreateTVDevice(ctx, dev); err != nil {
+		t.Fatalf("CreateTVDevice: %v", err)
+	}
+	gotDev, err := store.GetTVDeviceByTokenHash(ctx, dev.TokenHash)
+	if err != nil || gotDev.ID != dev.ID {
+		t.Fatalf("GetTVDeviceByTokenHash: %+v err=%v", gotDev, err)
+	}
+	devs, err := store.ListTVDevices(ctx, "pg-test")
+	if err != nil || len(devs) < 1 {
+		t.Fatalf("ListTVDevices: len=%d err=%v", len(devs), err)
+	}
+	if err := store.RevokeTVDevice(ctx, dev.ID, "pg-test"); err != nil {
+		t.Fatalf("RevokeTVDevice: %v", err)
+	}
 }

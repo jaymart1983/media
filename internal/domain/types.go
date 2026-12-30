@@ -749,3 +749,69 @@ type DownloadActivity struct {
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
 }
+
+// WatchProgress records a user's playback resume position for a library item.
+type WatchProgress struct {
+	UserID        string    `json:"user_id"`
+	LibraryItemID string    `json:"library_item_id"`
+	PositionSec   float64   `json:"position_sec"`
+	DurationSec   float64   `json:"duration_sec"`
+	Completed     bool      `json:"completed"`
+	AudioTrack    int       `json:"audio_track"`
+	SubtitleTrack int       `json:"subtitle_track"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// ContinueWatchingItem pairs a CinemaLibraryItem with the user's WatchProgress.
+type ContinueWatchingItem struct {
+	Item        CinemaLibraryItem `json:"item"`
+	Progress    WatchProgress     `json:"progress"`
+	ProgressPct float64           `json:"progress_pct"`
+}
+
+// TVPairingCode represents an active 6-character TV pairing request.
+type TVPairingCode struct {
+	Code             string    `json:"code"`
+	PollSecretHash   string    `json:"-"`
+	DeviceName       string    `json:"device_name"`
+	Status           string    `json:"status"` // pending | approved | redeemed | expired
+	ApprovedUserID   string    `json:"approved_user_id,omitempty"`
+	ApprovedTokenEnc string    `json:"-"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	CreatedAt        time.Time `json:"created_at"`
+}
+
+// TVDevice represents a long-lived paired 10-foot TV session.
+type TVDevice struct {
+	ID         string     `json:"id"`
+	UserID     string     `json:"user_id"`
+	DeviceName string     `json:"device_name"`
+	TokenHash  string     `json:"-"`
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// StreamTrackOption describes a selectable audio or subtitle track for the Cinema Player.
+type StreamTrackOption struct {
+	Index    int    `json:"index"`
+	Language string `json:"language"`
+	Label    string `json:"label"`
+	Codec    string `json:"codec"`
+	Channels int    `json:"channels,omitempty"`
+	Default  bool   `json:"default"`
+	Forced   bool   `json:"forced,omitempty"`
+	URL      string `json:"url,omitempty"` // populated for WebVTT subtitle tracks
+}
+
+// StreamInfo is returned by GET /api/stream/{id}/info for PWA, Cast, AirPlay, and Android TV ExoPlayer.
+type StreamInfo struct {
+	Item           CinemaLibraryItem   `json:"item"`
+	DirectPlayURL  string              `json:"direct_play_url"`
+	HLSURL         string              `json:"hls_url"`
+	PreferDirect   bool                `json:"prefer_direct"`
+	AudioTracks    []StreamTrackOption `json:"audio_tracks"`
+	SubtitleTracks []StreamTrackOption `json:"subtitle_tracks"`
+	Progress       *WatchProgress      `json:"progress,omitempty"`
+	NextEpisode    *CinemaLibraryItem  `json:"next_episode,omitempty"`
+}

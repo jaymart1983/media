@@ -8,22 +8,27 @@ import (
 	"strings"
 )
 
-func (s *Service) registerCinemaRoutes(mux *http.ServeMux, reqAuth func(http.HandlerFunc) http.Handler, reqAdmin func(http.HandlerFunc) http.Handler) {
-	// Unified Cinema Library (Home, Movies, TV Shows)
-	mux.Handle("GET /api/home", reqAuth(s.handleHomeOverview))
-	mux.Handle("GET /api/library/movies", reqAuth(s.handleLibraryMovies))
-	mux.Handle("GET /api/library/tv", reqAuth(s.handleLibraryTV))
+func (s *Service) registerCinemaRoutes(
+	mux *http.ServeMux,
+	reqCinemaAuth func(http.HandlerFunc) http.Handler,
+	reqAuth func(http.HandlerFunc) http.Handler,
+	reqAdmin func(http.HandlerFunc) http.Handler,
+) {
+	// Unified Cinema Library (Home, Movies, TV Shows — accessible to Web, PWA & paired /tv)
+	mux.Handle("GET /api/home", reqCinemaAuth(s.handleHomeOverview))
+	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
+	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
 	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
 
 	// Watchlist (Future Auto-Download)
-	mux.Handle("GET /api/watchlist", reqAuth(s.handleListWatchlist))
-	mux.Handle("POST /api/watchlist", reqAuth(s.handleAddWatchlist))
-	mux.Handle("DELETE /api/watchlist/{id}", reqAuth(s.handleDeleteWatchlist))
+	mux.Handle("GET /api/watchlist", reqCinemaAuth(s.handleListWatchlist))
+	mux.Handle("POST /api/watchlist", reqCinemaAuth(s.handleAddWatchlist))
+	mux.Handle("DELETE /api/watchlist/{id}", reqCinemaAuth(s.handleDeleteWatchlist))
 	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
 
 	// Direct Download & Live Activity Pipeline (Newznab + NZBGet, fallback to *arr)
-	mux.Handle("GET /api/activities", reqAuth(s.handleListActivities))
-	mux.Handle("POST /api/downloads", reqAuth(s.handleStartDownload))
+	mux.Handle("GET /api/activities", reqCinemaAuth(s.handleListActivities))
+	mux.Handle("POST /api/downloads", reqCinemaAuth(s.handleStartDownload))
 	mux.Handle("GET /api/newznab/search", reqAuth(s.handleNewznabSearch))
 
 	// Admin Newznab Indexers CRUD (AES-256-GCM encrypted in core.newznab_indexers)
@@ -66,8 +71,38 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Continue Watching rail from core.watch_progress
+	continueWatching := make([]ContinueWatchingItem, 0)
+	if wps, err := s.store.ListWatchProgress(ctx, userIDFromReq(r), 16); err == nil {
+		for _, wp := range wps {
+			if wp.Completed || wp.PositionSec < 10 {
+				continue
+			}
+			li, err := s.store.GetLibraryItem(ctx, wp.LibraryItemID)
+			if err != nil || li == nil {
+				continue
+			}
+			dur := wp.DurationSec
+			if dur <= 0 {
+				dur = li.DurationSec
+			}
+			pct := 0.0
+			if dur > 0 {
+				pct = (wp.PositionSec / dur) * 100
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			continueWatching = append(continueWatching, ContinueWatchingItem{
+				Item:        *li,
+				Progress:    wp,
+				ProgressPct: pct,
+			})
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"continue_watching":  []any{}, // populated with core.watch_progress in PR #4
+		"continue_watching":  continueWatching,
 		"recent_movies":      movies,
 		"recent_tv":          tvShows,
 		"activities":         activities,

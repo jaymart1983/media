@@ -163,6 +163,54 @@ export interface ReadyToast {
   watch_url: string;
 }
 
+export interface WatchProgress {
+  user_id: string;
+  library_item_id: string;
+  position_sec: number;
+  duration_sec: number;
+  completed: boolean;
+  audio_track: number;
+  subtitle_track: number;
+  updated_at: string;
+}
+
+export interface ContinueWatchingItem {
+  item: CinemaLibraryItem;
+  progress: WatchProgress;
+  progress_pct: number;
+}
+
+export interface StreamTrackOption {
+  index: number;
+  language: string;
+  label: string;
+  codec: string;
+  channels?: number;
+  default: boolean;
+  forced?: boolean;
+  url?: string;
+}
+
+export interface StreamInfo {
+  item: CinemaLibraryItem;
+  direct_play_url: string;
+  hls_url: string;
+  prefer_direct: boolean;
+  audio_tracks: StreamTrackOption[];
+  subtitle_tracks: StreamTrackOption[];
+  progress?: WatchProgress | null;
+  next_episode?: CinemaLibraryItem | null;
+}
+
+export interface TVDevice {
+  id: string;
+  user_id: string;
+  device_name: string;
+  last_seen_at?: string;
+  revoked_at?: string;
+  created_at: string;
+}
+
 export interface NewznabIndexer {
   id: string;
   name: string;

@@ -165,10 +165,11 @@ func main() {
 	}
 
 	handler := withMediaTrailerAndCastCSP(server.NewHandler(server.Options{
-		Config: cfg,
-		Mux:    mux,
-		WebFS:  web.StaticFS(),
-		Logger: logger,
+		Config:          cfg,
+		Mux:             mux,
+		WebFS:           web.StaticFS(),
+		Logger:          logger,
+		ExtraCSRFExempt: []string{"/api/tv/pair/start"},
 	}))
 
 	srv := &http.Server{

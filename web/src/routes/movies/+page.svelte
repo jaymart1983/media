@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { page } from '$app/state';
   import { apiFetch, Dialog } from '@mwap/ui';
+  import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import { formatBytes, formatDuration, type CinemaLibraryItem } from '$lib/media.svelte';
 
   let movies = $state<CinemaLibraryItem[]>([]);
@@ -8,6 +10,8 @@
   let indexing = $state(false);
   let selectedMovie = $state<CinemaLibraryItem | null>(null);
   let modalOpen = $state(false);
+  let playingItemId = $state<string | null>(null);
+  let autoPlayHandled = $state(false);
 
   async function loadMovies() {
     loading = true;
@@ -39,6 +43,11 @@
 
   $effect(() => {
     void loadMovies();
+    const playParam = page.url.searchParams.get('play');
+    if (playParam && !autoPlayHandled) {
+      autoPlayHandled = true;
+      playingItemId = playParam;
+    }
   });
 </script>
 
@@ -140,9 +149,29 @@
       {#if selectedMovie.overview}
         <p style="margin:0;line-height:1.5;font-size:0.92rem;">{selectedMovie.overview}</p>
       {/if}
+      <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
+        <button
+          type="button"
+          class="mwap-btn mwap-btn-primary"
+          onclick={() => {
+            modalOpen = false;
+            playingItemId = selectedMovie?.id || null;
+          }}
+        >
+          ▶ Watch Now
+        </button>
+      </div>
       {#if selectedMovie.file_path}
         <div class="code-block">{selectedMovie.file_path}</div>
       {/if}
     </div>
   {/if}
 </Dialog>
+
+{#if playingItemId}
+  <CinemaPlayer
+    itemId={playingItemId}
+    onClose={() => (playingItemId = null)}
+    onPlayNext={(nextId) => (playingItemId = nextId)}
+  />
+{/if}
