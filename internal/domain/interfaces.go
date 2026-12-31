@@ -1,9 +1,12 @@
 package domain
 
-import "context"
+import (
+	"context"
+
+	"github.com/jaymart1983/media/internal/usenet"
+)
 
 // CatalogProvider abstracts external movie/TV discovery & metadata catalogs.
-// V1 implements TMDB Watch Providers; Phase 2 can add alternative catalogs without UI/DB changes.
 type CatalogProvider interface {
 	Name() string
 	Configured(ctx context.Context) bool
@@ -14,32 +17,8 @@ type CatalogProvider interface {
 	Genres(ctx context.Context, mediaType string) ([]Genre, error)
 }
 
-// LibraryProvider abstracts the media server library (V1: Plex; Phase 2: native HLS / Jellyfin).
-type LibraryProvider interface {
-	Name() string
-	Configured(ctx context.Context) bool
-	Health(ctx context.Context) LibraryHealth
-	Inventory(ctx context.Context) (*LibraryInventory, error)
-	RefreshLibrary(ctx context.Context, sectionKey string) error
-	ProxyPoster(ctx context.Context, plexPath string) ([]byte, string, error)
-}
-
-// AcquisitionProvider abstracts title requests, downloaders, and *arr queues.
-// V1 implements Radarr + Sonarr + NZBGet; Phase 2 can plug in direct Newznab/Prowlarr.
-type AcquisitionProvider interface {
-	Name() string
-	Configured(ctx context.Context) bool
-	StatusSnapshot(ctx context.Context) (*AcquisitionSnapshot, error)
-	ListProfilesAndFolders(ctx context.Context, mediaType string) (*ArrOptions, error)
-	RequestTitle(ctx context.Context, req RequestTitleInput) (*RequestTitleResult, error)
-	TriggerSearch(ctx context.Context, service string, externalID int) error
-	TriggerRefresh(ctx context.Context, service string, path string) error
-	BlocklistAndReplace(ctx context.Context, service string, externalID int, fileID int) (string, error)
-	NZBGetAction(ctx context.Context, action string, nzbID int) error
-}
-
 // TranscodeEngine abstracts file probing, rule evaluation, and hardware/CPU transcoding.
-// V1 implements ffmpeg/ffprobe with Intel QSV (hevc_qsv) and CPU libx265 fallback.
+// Implements ffmpeg/ffprobe with Intel QSV (hevc_qsv) and CPU libx265 fallback.
 type TranscodeEngine interface {
 	Name() string
 	Capabilities(ctx context.Context) TranscodeCapabilities
@@ -116,6 +95,7 @@ type Store interface {
 	UpdateDownloadActivity(ctx context.Context, act *DownloadActivity) error
 	GetDownloadActivity(ctx context.Context, id string) (*DownloadActivity, error)
 	ListDownloadActivities(ctx context.Context, limit int) ([]DownloadActivity, error)
+	DeleteDownloadActivity(ctx context.Context, id string) error
 
 	// Phase 2/3: Watch Progress & 6-Char TV Pairing
 	UpsertWatchProgress(ctx context.Context, wp *WatchProgress) error
@@ -148,4 +128,28 @@ type Store interface {
 	// Phase 5 (PR #7): Persisted Cinema UI Preferences
 	GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error)
 	UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error
+
+	// Phase 6: Native Go Usenet Engine, Quality Profiles, Blocklist & TV Monitoring
+	ListUsenetServers(ctx context.Context) ([]UsenetServerRecord, error)
+	UpsertUsenetServer(ctx context.Context, srv *UsenetServerRecord) error
+	DeleteUsenetServer(ctx context.Context, id string) error
+
+	ListQualityProfiles(ctx context.Context) ([]QualityProfile, error)
+	GetQualityProfile(ctx context.Context, id string) (*QualityProfile, error)
+	GetDefaultQualityProfile(ctx context.Context) (*QualityProfile, error)
+	UpsertQualityProfile(ctx context.Context, p *QualityProfile) error
+	DeleteQualityProfile(ctx context.Context, id string) error
+
+	ListReleaseBlocklist(ctx context.Context, limit int) ([]ReleaseBlocklistEntry, error)
+	AddReleaseBlocklist(ctx context.Context, entry *ReleaseBlocklistEntry) error
+	DeleteReleaseBlocklist(ctx context.Context, id string) error
+
+	UpsertUsenetJob(ctx context.Context, job *usenet.Job) error
+	GetUsenetJob(ctx context.Context, id string) (*usenet.Job, error)
+	ListUsenetJobs(ctx context.Context, limit int) ([]usenet.Job, error)
+	DeleteUsenetJob(ctx context.Context, id string) error
+
+	ListMonitoredSeries(ctx context.Context) ([]MonitoredSeries, error)
+	GetMonitoredSeries(ctx context.Context, tmdbID int) (*MonitoredSeries, error)
+	UpsertMonitoredSeries(ctx context.Context, ms *MonitoredSeries) error
 }

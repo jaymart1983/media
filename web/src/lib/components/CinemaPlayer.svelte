@@ -1,7 +1,7 @@
 <script lang="ts">
   import Hls from 'hls.js';
   import { apiFetch } from '@mwap/ui';
-  import { formatDuration, type StreamInfo } from '$lib/media.svelte';
+  import { formatDuration, tmdbImageUrl, type StreamInfo } from '$lib/media.svelte';
 
   interface MediaTVBridge {
     play?: (
@@ -34,12 +34,16 @@
     itemId,
     tvToken = '',
     startFromZero = false,
+    coverUrl = '',
+    titleHint = '',
     onClose,
     onPlayNext
   }: {
     itemId: string;
     tvToken?: string;
     startFromZero?: boolean;
+    coverUrl?: string;
+    titleHint?: string;
     onClose: () => void;
     onPlayNext?: (nextId: string) => void;
   } = $props();
@@ -63,7 +67,16 @@
   let castReady = $state(false);
   let castStatus = $state('');
   let nativeHandedOff = $state(false);
+  let isNativeTVApp = $state(false);
   let showNextOverlay = $state(false);
+
+  const splashCoverUrl = $derived(
+    tmdbImageUrl(
+      info?.item?.backdrop_url || info?.item?.poster_url || coverUrl || '',
+      'w780',
+      tvToken
+    )
+  );
 
   let hlsInstance: Hls | null = null;
   let lastSavedSec = 0;
@@ -405,26 +418,29 @@
         }).catch(() => {});
       }
 
-      // Native Hybrid APK / desktop mpv bridge handoff (4K HDR / HEVC / EAC3 5.1)
+      // Native Hybrid APK / desktop mpv bridge handoff
       const bridge = (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge;
       if (bridge?.play) {
+        isNativeTVApp = true;
         const resumeSec = startFromZero
           ? 0
           : data.progress && !data.progress.completed
             ? data.progress.position_sec
             : 0;
         const headersJson = JSON.stringify(authHeaders());
-        const subsJson = JSON.stringify(
-          (data.subtitle_tracks || []).map((st) => ({
-            index: st.index,
-            language: st.language,
-            label: st.label,
-            url: absUrl(st.url || '')
-          }))
-        );
-        // Native Media3/ExoPlayer supports Direct Play MKV/HEVC/EAC3 5.1 natively!
+        const subsJson = '[]';
+        // Direct Play <=1080p H.264/HEVC natively on Chromecast HD hardware decoder (0% QuickSync);
+        // use Intel QSV 1080p VOD HLS only when >1080p (4K exceeds Chromecast HD's 1920x1088 hardware decoder limit).
+        const itemW = data.item.width || 0;
+        const itemH = data.item.height || 0;
+        const vc = (data.item.video_codec || '').toLowerCase();
+        const canNativeDirect =
+          itemW <= 1920 &&
+          itemH <= 1088 &&
+          (vc === 'h264' || vc === 'avc' || vc === 'hevc' || vc === 'h265' || vc === '');
+        const playUrl = absUrl(canNativeDirect ? data.direct_play_url : currentStreamURL());
         bridge.play(
-          absUrl(data.direct_play_url),
+          playUrl,
           displayTitle(),
           resumeSec,
           headersJson,
@@ -454,14 +470,31 @@
 
   $effect(() => {
     void itemId;
+    isNativeTVApp = Boolean(
+      typeof window !== 'undefined' &&
+        (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge?.play
+    );
     initGoogleCastSDK();
     void loadStream();
+
+    let sawHidden = false;
+    const onVisChange = () => {
+      if (!nativeHandedOff) return;
+      if (document.hidden) {
+        sawHidden = true;
+      } else if (sawHidden) {
+        // User pressed Back from native PlayerActivity -> cleanly return straight to Details with zero flash!
+        onClose();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisChange);
 
     const interval = window.setInterval(() => {
       if (playing) void saveProgress(false);
     }, 10000);
 
     return () => {
+      document.removeEventListener('visibilitychange', onVisChange);
       window.clearInterval(interval);
       destroyHls();
     };
@@ -470,6 +503,21 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#if isNativeTVApp && !errorMsg}
+  <!-- Seamless full-bleed cover-art transition while native TV playback launches (ZERO ExoPlayer text/chrome!) -->
+  <div
+    bind:this={containerEl}
+    class="tv-launch-cover"
+    role="dialog"
+    aria-modal="true"
+    aria-label={titleHint || displayTitle()}
+  >
+    {#if splashCoverUrl}
+      <img src={splashCoverUrl} alt={titleHint || displayTitle()} class="tv-launch-cover-img" />
+    {/if}
+    <div class="tv-launch-cover-scrim"></div>
+  </div>
+{:else}
 <div
   bind:this={containerEl}
   class="cinema-player-backdrop"
@@ -713,8 +761,31 @@
     </footer>
   {/if}
 </div>
+{/if}
 
 <style>
+  .tv-launch-cover {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: #000;
+    overflow: hidden;
+  }
+
+  .tv-launch-cover-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    opacity: 0.72;
+  }
+
+  .tv-launch-cover-scrim {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at center, rgba(0, 0, 0, 0.15), rgba(0, 0, 0, 0.78));
+  }
+
   .cinema-player-backdrop {
     position: fixed;
     inset: 0;

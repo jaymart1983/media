@@ -45,6 +45,7 @@
 
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
+  let openDetailWithNzb = $state(false);
   let playingItemId = $state<string | null>(null);
   let playStartFromZero = $state(false);
   let actionNotice = $state('');
@@ -154,6 +155,29 @@
     }
   }
 
+  function selectTile(cand: PreviewCandidate) {
+    if (focusedItem?.key === cand.key) {
+      openDetailWithNzb = false;
+      detailItem = cand;
+      return;
+    }
+    focusedItem = cand;
+  }
+
+  function reconcileFocusedItem(nextItems: DiscoverItem[]) {
+    if (!focusedItem) return;
+    const curKey = focusedItem.key;
+    const visibleInMain = nextItems.some((it) => `disc:${it.media_type}:${it.tmdb_id}` === curKey);
+    const visibleInCurated =
+      isDefaultBrowse &&
+      (trendingItems.some((it) => `disc:${it.media_type}:${it.tmdb_id}` === curKey) ||
+        becauseGenreItems.some((it) => `disc:${it.media_type}:${it.tmdb_id}` === curKey) ||
+        futureItems.some((it) => `disc:${it.media_type}:${it.tmdb_id}` === curKey));
+    if (!visibleInMain && !visibleInCurated) {
+      focusedItem = null;
+    }
+  }
+
   async function loadDiscover() {
     const params = new URLSearchParams();
     params.set('media_type', mediaKind);
@@ -171,9 +195,7 @@
       tmdbConfigured = cached.data.configured;
       loading = false;
       errorMsg = '';
-      if (!focusedItem && cached.data.items.length > 0) {
-        focusedItem = toCandidate(cached.data.items[0]);
-      }
+      reconcileFocusedItem(cached.data.items);
       if (!cached.stale) return;
       void apiFetch<DiscoverResult>(`/api/discover?${cacheKey}`)
         .then((fresh) => {
@@ -181,6 +203,7 @@
           if (cacheKey === params.toString()) {
             result = fresh;
             tmdbConfigured = fresh.configured;
+            reconcileFocusedItem(fresh.items);
           }
         })
         .catch(() => {});
@@ -194,9 +217,7 @@
       discoverCache.setResult(cacheKey, fresh);
       result = fresh;
       tmdbConfigured = fresh.configured;
-      if (!focusedItem && fresh.items.length > 0) {
-        focusedItem = toCandidate(fresh.items[0]);
-      }
+      reconcileFocusedItem(fresh.items);
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : 'Failed to load catalog';
     } finally {
@@ -252,6 +273,7 @@
     selectedGenre = 0;
     activeQuery = '';
     pageNum = 1;
+    focusedItem = null;
     void loadDiscover();
     void loadCuratedRows();
   }
@@ -260,6 +282,7 @@
     releaseFilter = next;
     activeQuery = '';
     pageNum = 1;
+    focusedItem = null;
     void loadDiscover();
   }
 
@@ -267,6 +290,7 @@
     selectedProvider = selectedProvider === id ? 0 : id;
     activeQuery = '';
     pageNum = 1;
+    focusedItem = null;
     void loadDiscover();
   }
 
@@ -274,6 +298,7 @@
     e.preventDefault();
     activeQuery = searchInput.trim();
     pageNum = 1;
+    focusedItem = null;
     void loadDiscover();
   }
 
@@ -281,8 +306,16 @@
     searchInput = '';
     activeQuery = '';
     pageNum = 1;
+    focusedItem = null;
     void loadDiscover();
   }
+
+  $effect(() => {
+    void hideInLibrary;
+    if (!loading && result) {
+      reconcileFocusedItem(displayedItems);
+    }
+  });
 
   $effect(() => {
     if (!metaLoaded) {
@@ -293,6 +326,14 @@
     }
   });
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && focusedItem && !detailItem && !playingItemId) {
+      focusedItem = null;
+    }
+  }}
+/>
 
 <svelte:head>
   <title>Discover — Cinema</title>
@@ -462,7 +503,7 @@
     </div>
   {/if}
 
-  <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+  <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
     <!-- Left 2/3 Curated Sections & Poster Grid -->
     <div style="display:flex;flex-direction:column;gap:1.35rem;min-width:0;">
       {#if isDefaultBrowse && trendingItems.length > 0}
@@ -475,9 +516,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if item.poster_url}
@@ -518,9 +557,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if item.poster_url}
@@ -590,9 +627,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if item.poster_url}
@@ -619,9 +654,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if item.poster_url}
@@ -639,28 +672,47 @@
       {/if}
     </div>
 
-    <!-- Right 1/3 Sticky Preview Pane with 5s Auto-Play Trailer -->
-    <div class="cinema-preview-sticky">
-      <CinemaPreviewPane
-        item={focusedItem}
-        onDownload={(it) => void quickDownload(it)}
-        onWatchlist={(it) => void quickWatchlist(it)}
-        onMoreInfo={(it) => (detailItem = it)}
-      />
-    </div>
+    <!-- Right 1/3 Sticky Preview Pane (hidden until a tile is clicked in Web UI) -->
+    {#if focusedItem}
+      <div class="cinema-preview-sticky">
+        <CinemaPreviewPane
+          item={focusedItem}
+          paused={Boolean(playingItemId || detailItem)}
+          onDownload={(it) => void quickDownload(it)}
+          onWatchlist={(it) => void quickWatchlist(it)}
+          onPickNZB={(it) => {
+            openDetailWithNzb = true;
+            detailItem = it;
+          }}
+          onMoreInfo={(it) => {
+            openDetailWithNzb = false;
+            detailItem = it;
+          }}
+          onDismiss={() => (focusedItem = null)}
+        />
+      </div>
+    {/if}
   </div>
 </section>
 
 {#if detailItem}
   <CinemaDetailModal
     candidate={detailItem}
-    onClose={() => (detailItem = null)}
+    initialOpenNzbPicker={openDetailWithNzb}
+    onClose={() => {
+      openDetailWithNzb = false;
+      detailItem = null;
+    }}
     onPlayItem={(id, fromZero = false) => {
+      openDetailWithNzb = false;
       detailItem = null;
       playStartFromZero = fromZero;
       playingItemId = id;
     }}
-    onSelectSimilar={(next) => (detailItem = next)}
+    onSelectSimilar={(next) => {
+      openDetailWithNzb = false;
+      detailItem = next;
+    }}
   />
 {/if}
 

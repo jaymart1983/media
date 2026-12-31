@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,35 +17,35 @@ import (
 	"github.com/google/uuid"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
-// CinemaPipeline coordinates native Newznab + NZBGet downloads, auto-retry with blacklisting,
-// atomic /downloads -> /temp -> /media post-processing, Future Watchlist auto-grabbing,
-// local library indexing into core.library_items, and Ready-to-Watch notifications.
+// CinemaPipeline coordinates 100% native Newznab + Built-in Go Usenet NNTP downloads,
+// auto-retry with blocklisting, atomic /downloads -> /temp -> /media post-processing,
+// Future Watchlist auto-grabbing, local library indexing into core.library_items & core.media_files,
+// and Ready-to-Watch notifications.
 type CinemaPipeline struct {
-	store       Store
-	resolver    *SettingsResolver
-	catalog     CatalogProvider
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	newznab     *NewznabClient
-	engine      TranscodeEngine
-	broker      *sse.Broker
-	notifySvc   *notify.Service
-	logger      *slog.Logger
+	store            Store
+	resolver         *SettingsResolver
+	catalog          CatalogProvider
+	newznab          *NewznabClient
+	usenetMgr        *usenet.Manager
+	engine           TranscodeEngine
+	broker           *sse.Broker
+	notifySvc        *notify.Service
+	logger           *slog.Logger
+	onLibraryUpdated func()
 
 	mu       sync.Mutex
 	indexing bool
 	postBusy map[string]bool
 }
 
-// NewCinemaPipeline constructs the Phase 2 acquisition & library pipeline.
+// NewCinemaPipeline constructs the 100% native acquisition & library pipeline.
 func NewCinemaPipeline(
 	store Store,
 	resolver *SettingsResolver,
 	catalog CatalogProvider,
-	library LibraryProvider,
-	acquisition AcquisitionProvider,
 	newznab *NewznabClient,
 	engine TranscodeEngine,
 	broker *sse.Broker,
@@ -57,18 +56,26 @@ func NewCinemaPipeline(
 		logger = slog.Default()
 	}
 	return &CinemaPipeline{
-		store:       store,
-		resolver:    resolver,
-		catalog:     catalog,
-		library:     library,
-		acquisition: acquisition,
-		newznab:     newznab,
-		engine:      engine,
-		broker:      broker,
-		notifySvc:   notifySvc,
-		logger:      logger,
-		postBusy:    make(map[string]bool),
+		store:     store,
+		resolver:  resolver,
+		catalog:   catalog,
+		newznab:   newznab,
+		engine:    engine,
+		broker:    broker,
+		notifySvc: notifySvc,
+		logger:    logger,
+		postBusy:  make(map[string]bool),
 	}
+}
+
+// SetUsenetManager attaches the built-in native Go Usenet downloader to CinemaPipeline.
+func (p *CinemaPipeline) SetUsenetManager(mgr *usenet.Manager) {
+	p.usenetMgr = mgr
+}
+
+// SetOnLibraryUpdated registers a callback invoked after a newly imported media file is indexed.
+func (p *CinemaPipeline) SetOnLibraryUpdated(fn func()) {
+	p.onLibraryUpdated = fn
 }
 
 func (p *CinemaPipeline) broadcast(eventType string, data any) {
@@ -77,24 +84,78 @@ func (p *CinemaPipeline) broadcast(eventType string, data any) {
 	}
 }
 
-// Start launches the live NZBGet activity poller in the background.
+// Start reconciles any orphaned pre-native legacy download activities on startup.
 func (p *CinemaPipeline) Start(ctx context.Context) {
-	go func() {
-		ticker := time.NewTicker(4 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				p.pollActiveDownloads(ctx)
-			}
-		}
-	}()
+	p.ReconcileOrphanedActivities(ctx)
 }
 
-// StartDownload triggers a non-blocking download pipeline using native Newznab + NZBGet first,
-// with graceful fallback to Radarr/Sonarr when zero Newznab indexers are configured.
+func isLegacyPreNativeIndexer(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "radarr", "sonarr", "nzbget":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActivityActiveStage(stage string) bool {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "ready", "failed", "cancelled":
+		return false
+	default:
+		return true
+	}
+}
+
+// ReconcileOrphanedActivities cleans up any legacy pre-native active download_activities
+// (from radarr/sonarr/nzbget) so orphaned jobs can never stay stuck in the UI or cross-ref index.
+func (p *CinemaPipeline) ReconcileOrphanedActivities(ctx context.Context) int {
+	acts, err := p.store.ListDownloadActivities(ctx, 200)
+	if err != nil || len(acts) == 0 {
+		return 0
+	}
+	cleaned := 0
+	for _, a := range acts {
+		if !isLegacyPreNativeIndexer(a.IndexerName) || !isActivityActiveStage(a.Stage) {
+			continue
+		}
+		if err := p.store.DeleteDownloadActivity(ctx, a.ID); err == nil {
+			cleaned++
+			p.broadcast("activity.deleted", map[string]any{
+				"id":    a.ID,
+				"stage": "cancelled",
+			})
+		}
+	}
+	if cleaned > 0 && p.logger != nil {
+		p.logger.Info("cleaned up orphaned pre-native download activities", "count", cleaned)
+	}
+	return cleaned
+}
+
+// DismissActivity cancels any linked active native Usenet job, removes the activity record,
+// and broadcasts an SSE deletion event so all open tabs clear it immediately.
+func (p *CinemaPipeline) DismissActivity(ctx context.Context, id string) error {
+	if p.usenetMgr != nil {
+		if jobs, err := p.store.ListUsenetJobs(ctx, 100); err == nil {
+			for _, j := range jobs {
+				if j.ActivityID == id && j.Status != usenet.StatusCompleted && j.Status != usenet.StatusFailed && j.Status != usenet.StatusCancelled {
+					_, _ = p.usenetMgr.CancelJob(ctx, j.ID)
+				}
+			}
+		}
+	}
+	if err := p.store.DeleteDownloadActivity(ctx, id); err != nil {
+		return err
+	}
+	p.broadcast("activity.deleted", map[string]any{
+		"id":    id,
+		"stage": "cancelled",
+	})
+	return nil
+}
+
+// StartDownload triggers a non-blocking download pipeline using 100% native Newznab + Built-in Go Usenet NNTP.
 func (p *CinemaPipeline) StartDownload(ctx context.Context, in RequestTitleInput, userID string) (*DownloadActivity, error) {
 	act := &DownloadActivity{
 		ID:          uuid.NewString(),
@@ -118,20 +179,131 @@ func (p *CinemaPipeline) StartDownload(ctx context.Context, in RequestTitleInput
 	return act, nil
 }
 
+// GrabReleaseInput describes a manual 1-click grab from Interactive NZB Release Picker.
+type GrabReleaseInput struct {
+	Title         string
+	ReleaseTitle  string
+	NZBURL        string
+	IndexerName   string
+	MediaType     string
+	Category      string
+	TMDBID        int
+	Year          int
+	PosterURL     string
+	SeasonNumber  int
+	EpisodeNumber int
+	UserID        string
+}
+
+// GrabSpecificRelease routes a chosen NZB release exclusively through the Built-in Native Go Usenet Engine.
+func (p *CinemaPipeline) GrabSpecificRelease(ctx context.Context, in GrabReleaseInput) (*DownloadActivity, *usenet.Job, error) {
+	cat := strings.TrimSpace(in.Category)
+	if cat == "" {
+		if in.MediaType == "tv" {
+			cat = "TV"
+		} else {
+			cat = "Movies"
+		}
+	}
+	act := &DownloadActivity{
+		ID:          uuid.NewString(),
+		UserID:      in.UserID,
+		TMDBID:      in.TMDBID,
+		MediaType:   in.MediaType,
+		Title:       in.Title,
+		Year:        in.Year,
+		PosterURL:   in.PosterURL,
+		Stage:       "downloading",
+		ProgressPct: 5,
+		NZBName:     in.ReleaseTitle,
+		IndexerName: in.IndexerName,
+		CreatedAt:   time.Now().UTC(),
+		UpdatedAt:   time.Now().UTC(),
+	}
+	if err := p.store.CreateDownloadActivity(ctx, act); err != nil {
+		return nil, nil, err
+	}
+
+	if p.usenetMgr == nil || p.usenetMgr.Pool().ServerCount() == 0 {
+		err := fmt.Errorf("no Usenet NNTP server configured — add one under Downloads -> Usenet Servers & Indexers")
+		act.Stage = "failed"
+		act.ErrorMessage = err.Error()
+		_ = p.store.UpdateDownloadActivity(ctx, act)
+		p.broadcast("activity.updated", act)
+		return act, nil, err
+	}
+
+	job, err := p.usenetMgr.EnqueueNZBURL(ctx, &usenet.Job{
+		Title:         in.Title,
+		ReleaseTitle:  in.ReleaseTitle,
+		Category:      cat,
+		MediaType:     in.MediaType,
+		TMDBID:        in.TMDBID,
+		SeasonNumber:  in.SeasonNumber,
+		EpisodeNumber: in.EpisodeNumber,
+		ActivityID:    act.ID,
+		IndexerName:   in.IndexerName,
+	}, in.NZBURL)
+	if err != nil {
+		act.Stage = "failed"
+		act.ErrorMessage = err.Error()
+		_ = p.store.UpdateDownloadActivity(ctx, act)
+		p.broadcast("activity.updated", act)
+		return act, nil, err
+	}
+	p.broadcast("activity.updated", act)
+	return act, job, nil
+}
+
 func (p *CinemaPipeline) executeGrab(ctx context.Context, act *DownloadActivity, in RequestTitleInput) {
-	// Try native Newznab + NZBGet first
-	releases, err := p.newznab.SearchAll(ctx, act.MediaType, act.TMDBID, act.Title, act.Year, act.BlacklistedReleases)
-	if err == nil && len(releases) > 0 {
-		best := releases[0]
+	prof, _ := p.store.GetDefaultQualityProfile(ctx)
+	blEntries, _ := p.store.ListReleaseBlocklist(ctx, 500)
+
+	candidates, err := p.newznab.SearchInteractive(ctx, InteractiveSearchParams{
+		Query:     strings.TrimSpace(act.Title),
+		Year:      act.Year,
+		MediaType: act.MediaType,
+		TMDBID:    act.TMDBID,
+		Season:    in.SeasonNumber,
+		Episode:   in.EpisodeNumber,
+	}, prof, blEntries, act.BlacklistedReleases)
+
+	var best *InteractiveRelease
+	if err == nil {
+		for i := range candidates {
+			if !candidates[i].Rejected && !candidates[i].IsBlocklisted {
+				best = &candidates[i]
+				break
+			}
+		}
+	}
+
+	if best != nil {
 		cat := "Movies"
 		if act.MediaType == "tv" {
 			cat = "TV"
 		}
-		nzbID, appendErr := p.newznab.NZBGetAppend(ctx, best.Title+".nzb", best.Link, cat)
-		if appendErr == nil {
+		if p.usenetMgr == nil || p.usenetMgr.Pool().ServerCount() == 0 {
+			act.Stage = "failed"
+			act.ErrorMessage = "No Usenet NNTP server configured — add one under Downloads -> Usenet Servers & Indexers."
+			_ = p.store.UpdateDownloadActivity(ctx, act)
+			p.broadcast("activity.updated", act)
+			return
+		}
+		_, enqErr := p.usenetMgr.EnqueueNZBURL(ctx, &usenet.Job{
+			Title:         act.Title,
+			ReleaseTitle:  best.Title,
+			Category:      cat,
+			MediaType:     act.MediaType,
+			TMDBID:        act.TMDBID,
+			SeasonNumber:  in.SeasonNumber,
+			EpisodeNumber: in.EpisodeNumber,
+			ActivityID:    act.ID,
+			IndexerName:   best.IndexerName,
+		}, best.NZBURL)
+		if enqErr == nil {
 			act.Stage = "downloading"
 			act.ProgressPct = 10
-			act.NZBID = nzbID
 			act.NZBName = best.Title
 			act.IndexerName = best.IndexerName
 			act.ErrorMessage = ""
@@ -139,143 +311,139 @@ func (p *CinemaPipeline) executeGrab(ctx context.Context, act *DownloadActivity,
 			p.broadcast("activity.updated", act)
 			return
 		}
-		err = appendErr
-	}
-
-	// Graceful coexistence fallback to Radarr / Sonarr if Newznab/NZBGet isn't configured yet
-	if p.acquisition != nil && p.acquisition.Configured(ctx) {
-		in.SearchNow = true
-		if res, reqErr := p.acquisition.RequestTitle(ctx, in); reqErr == nil {
-			act.Stage = "downloading"
-			act.ProgressPct = 15
-			act.IndexerName = res.Service
-			act.NZBName = act.Title
-			act.ErrorMessage = ""
-			_ = p.store.UpdateDownloadActivity(ctx, act)
-			p.broadcast("activity.updated", act)
-			return
-		}
+		err = enqErr
 	}
 
 	act.Stage = "failed"
 	if err != nil {
 		act.ErrorMessage = err.Error()
 	} else {
-		act.ErrorMessage = "No suitable Usenet releases found across configured Newznab indexers."
+		act.ErrorMessage = "No Usenet releases found on configured Newznab indexers yet"
 	}
 	_ = p.store.UpdateDownloadActivity(ctx, act)
 	p.broadcast("activity.updated", act)
 }
 
-func (p *CinemaPipeline) pollActiveDownloads(ctx context.Context) {
-	acts, err := p.store.ListDownloadActivities(ctx, 25)
-	if err != nil || len(acts) == 0 {
+// HandleUsenetJobProgress syncs native Usenet download progress into DownloadActivity + SSE.
+func (p *CinemaPipeline) HandleUsenetJobProgress(job *usenet.Job) {
+	if job == nil || job.ActivityID == "" {
 		return
 	}
-	hasActive := false
-	for _, a := range acts {
-		if (a.Stage == "downloading" || a.Stage == "unpacking") && a.NZBID > 0 {
-			hasActive = true
-			break
-		}
-	}
-	if !hasActive {
+	ctx := context.Background()
+	act, err := p.store.GetDownloadActivity(ctx, job.ActivityID)
+	if err != nil || act == nil {
 		return
 	}
-
-	rateBPS, groups, hist, err := p.newznab.NZBGetPoll(ctx)
-	if err != nil {
-		return
+	stage := "downloading"
+	switch job.Status {
+	case usenet.StatusVerifying, usenet.StatusUnpacking:
+		stage = "unpacking"
+	case usenet.StatusPostprocessing:
+		stage = "transcoding"
 	}
-	groupByID := make(map[int]NZBGetGroupInfo, len(groups))
-	for _, g := range groups {
-		groupByID[g.NZBID] = g
-	}
-	histByID := make(map[int]NZBGetHistoryInfo, len(hist))
-	for _, h := range hist {
-		histByID[h.NZBID] = h
-	}
-
-	for i := range acts {
-		a := acts[i]
-		if (a.Stage != "downloading" && a.Stage != "unpacking") || a.NZBID <= 0 {
-			continue
-		}
-		if g, ok := groupByID[a.NZBID]; ok {
-			pct := a.ProgressPct
-			if g.FileSizeMB > 0 {
-				doneMB := g.FileSizeMB - g.RemainingSizeMB
-				if doneMB < 0 {
-					doneMB = 0
-				}
-				pct = math.Round((float64(doneMB)/float64(g.FileSizeMB))*1000) / 10
-			}
-			stage := "downloading"
-			stUp := strings.ToUpper(g.Status)
-			if strings.Contains(stUp, "UNPACK") || strings.Contains(stUp, "PP") || strings.Contains(stUp, "PAR") {
-				stage = "unpacking"
-			}
-			eta := 0
-			if rateBPS > 0 && g.RemainingSizeMB > 0 {
-				eta = int((g.RemainingSizeMB * 1024 * 1024) / rateBPS)
-			}
-			a.Stage = stage
-			a.ProgressPct = pct
-			a.SpeedBPS = rateBPS
-			a.ETASeconds = eta
-			_ = p.store.UpdateDownloadActivity(ctx, &a)
-			p.broadcast("activity.updated", &a)
-			continue
-		}
-
-		if h, ok := histByID[a.NZBID]; ok {
-			stUp := strings.ToUpper(h.Status)
-			failed := strings.HasPrefix(stUp, "FAILURE") || strings.EqualFold(h.ParStatus, "FAILURE") || strings.EqualFold(h.UnpackStatus, "FAILURE")
-			if failed {
-				// Auto-blacklist failed release and retry next-best NZB (up to 3 attempts)
-				if a.NZBName != "" {
-					a.BlacklistedReleases = append(a.BlacklistedReleases, a.NZBName)
-				}
-				if a.RetryCount < 3 {
-					a.RetryCount++
-					a.Stage = "searching"
-					a.ProgressPct = 5
-					a.NZBID = 0
-					a.ErrorMessage = fmt.Sprintf("Previous NZB failed (%s); blacklisted & retrying #%d", h.Status, a.RetryCount)
-					_ = p.store.UpdateDownloadActivity(ctx, &a)
-					p.broadcast("activity.updated", &a)
-					go p.executeGrab(context.Background(), &a, RequestTitleInput{
-						TMDBID:    a.TMDBID,
-						MediaType: a.MediaType,
-						Title:     a.Title,
-						Year:      a.Year,
-						PosterURL: a.PosterURL,
-					})
-				} else {
-					a.Stage = "failed"
-					a.ErrorMessage = "NZBGet failed after 3 automatic release retries (" + h.Status + ")"
-					_ = p.store.UpdateDownloadActivity(ctx, &a)
-					p.broadcast("activity.updated", &a)
-				}
-				continue
-			}
-
-			if strings.HasPrefix(stUp, "SUCCESS") {
-				p.mu.Lock()
-				already := p.postBusy[a.ID]
-				if !already {
-					p.postBusy[a.ID] = true
-				}
-				p.mu.Unlock()
-				if !already {
-					go p.postProcessCompletedDownload(context.Background(), a, h.DestDir)
-				}
-			}
-		}
-	}
+	act.Stage = stage
+	act.ProgressPct = job.ComputeProgress()
+	act.SpeedBPS = job.SpeedBPS
+	act.ETASeconds = job.ETASec
+	_ = p.store.UpdateDownloadActivity(ctx, act)
+	p.broadcast("activity.updated", act)
 }
 
-func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act DownloadActivity, destDir string) {
+// HandleUsenetJobCompleted runs QSV 5.1 / mkvpropedit / atomic move / library index / Ready notification.
+func (p *CinemaPipeline) HandleUsenetJobCompleted(ctx context.Context, job *usenet.Job, pp *usenet.PostProcessResult) error {
+	if job == nil || pp == nil {
+		return nil
+	}
+	var act *DownloadActivity
+	if job.ActivityID != "" {
+		act, _ = p.store.GetDownloadActivity(ctx, job.ActivityID)
+	}
+	if act == nil {
+		act = &DownloadActivity{
+			ID:          uuid.NewString(),
+			TMDBID:      job.TMDBID,
+			MediaType:   job.MediaType,
+			Title:       job.Title,
+			Stage:       "transcoding",
+			ProgressPct: 75,
+			NZBName:     job.ReleaseTitle,
+			IndexerName: job.IndexerName,
+			CreatedAt:   time.Now().UTC(),
+			UpdatedAt:   time.Now().UTC(),
+		}
+		if act.MediaType != "tv" {
+			act.MediaType = "movie"
+		}
+		_ = p.store.CreateDownloadActivity(ctx, act)
+	}
+
+	finalPath := p.postProcessCompletedDownloadWithHint(ctx, *act, pp.WorkDir, pp.PrimaryVideo, job.SeasonNumber, job.EpisodeNumber)
+	if finalPath != "" {
+		job.OutputPath = finalPath
+	}
+	return nil
+}
+
+// HandleUsenetJobFailed auto-blocklists the failed NZB release and retries the next best release.
+func (p *CinemaPipeline) HandleUsenetJobFailed(ctx context.Context, job *usenet.Job, reason string) {
+	if job == nil {
+		return
+	}
+	relTitle := job.ReleaseTitle
+	if relTitle == "" {
+		relTitle = job.Title
+	}
+	if relTitle != "" {
+		_ = p.store.AddReleaseBlocklist(ctx, &ReleaseBlocklistEntry{
+			MediaType:    job.MediaType,
+			TMDBID:       job.TMDBID,
+			Season:       job.SeasonNumber,
+			Episode:      job.EpisodeNumber,
+			ReleaseTitle: relTitle,
+			IndexerName:  job.IndexerName,
+			Reason:       reason,
+		})
+	}
+	if job.ActivityID == "" {
+		return
+	}
+	act, err := p.store.GetDownloadActivity(ctx, job.ActivityID)
+	if err != nil || act == nil {
+		return
+	}
+	if relTitle != "" {
+		act.BlacklistedReleases = append(act.BlacklistedReleases, relTitle)
+	}
+	if act.RetryCount < 3 && (act.TMDBID > 0 || act.Title != "") {
+		act.RetryCount++
+		act.Stage = "searching"
+		act.ProgressPct = 5
+		act.SpeedBPS = 0
+		act.ETASeconds = 0
+		act.ErrorMessage = fmt.Sprintf("Previous NZB failed (%s); blocklisted & retrying #%d", reason, act.RetryCount)
+		_ = p.store.UpdateDownloadActivity(ctx, act)
+		p.broadcast("activity.updated", act)
+		go p.executeGrab(context.Background(), act, RequestTitleInput{
+			TMDBID:        act.TMDBID,
+			MediaType:     act.MediaType,
+			Title:         act.Title,
+			Year:          act.Year,
+			PosterURL:     act.PosterURL,
+			SeasonNumber:  job.SeasonNumber,
+			EpisodeNumber: job.EpisodeNumber,
+		})
+		return
+	}
+
+	act.Stage = "failed"
+	act.SpeedBPS = 0
+	act.ETASeconds = 0
+	act.ErrorMessage = "Usenet download failed: " + reason
+	_ = p.store.UpdateDownloadActivity(ctx, act)
+	p.broadcast("activity.updated", act)
+}
+
+func (p *CinemaPipeline) postProcessCompletedDownloadWithHint(ctx context.Context, act DownloadActivity, destDir string, hintedVideo string, hintedSeason int, hintedEpisode int) string {
 	defer func() {
 		p.mu.Lock()
 		delete(p.postBusy, act.ID)
@@ -287,40 +455,44 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 	if dlRoot == "" {
 		dlRoot = "/downloads"
 	}
-	baseName := filepath.Base(destDir)
-	catSub := "movies"
-	if act.MediaType == "tv" {
-		catSub = "tv"
-	}
-	candidates := []string{
-		destDir,
-		filepath.Join(dlRoot, "completed", catSub, baseName),
-		filepath.Join(dlRoot, "completed", baseName),
-		filepath.Join(dlRoot, baseName),
-		filepath.Join(dlRoot, "completed", catSub),
-		filepath.Join(dlRoot, "completed"),
-		dlRoot,
-	}
-	searchDir := ""
-	for _, cand := range candidates {
-		if cand != "" && pathExists(cand) {
-			if findLargestVideoFile(cand) != "" {
-				searchDir = cand
-				break
+
+	mainFile := hintedVideo
+	searchDir := destDir
+	if mainFile == "" || !pathExists(mainFile) {
+		baseName := filepath.Base(destDir)
+		catSub := "movies"
+		if act.MediaType == "tv" {
+			catSub = "tv"
+		}
+		candidates := []string{
+			destDir,
+			filepath.Join(dlRoot, "completed", catSub, baseName),
+			filepath.Join(dlRoot, "completed", baseName),
+			filepath.Join(dlRoot, baseName),
+			filepath.Join(dlRoot, "completed", catSub),
+			filepath.Join(dlRoot, "completed"),
+			dlRoot,
+		}
+		searchDir = ""
+		for _, cand := range candidates {
+			if cand != "" && pathExists(cand) {
+				if findLargestVideoFile(cand) != "" {
+					searchDir = cand
+					break
+				}
 			}
 		}
+		if searchDir == "" {
+			searchDir = dlRoot
+		}
+		mainFile = findLargestVideoFile(searchDir)
 	}
-	if searchDir == "" {
-		searchDir = dlRoot
-	}
-
-	mainFile := findLargestVideoFile(searchDir)
 	if mainFile == "" {
 		act.Stage = "failed"
 		act.ErrorMessage = "No playable video file found in completed download directory " + searchDir
 		_ = p.store.UpdateDownloadActivity(ctx, &act)
 		p.broadcast("activity.updated", &act)
-		return
+		return ""
 	}
 
 	// Stage: transcoding / 5.1 audio / subtitle header hygiene
@@ -386,6 +558,15 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 	seasonNum, epNum := 0, 0
 	if act.MediaType == "tv" {
 		seasonNum, epNum = parseSeasonEpisode(filepath.Base(workingFile))
+		if seasonNum == 0 && act.NZBName != "" {
+			seasonNum, epNum = parseSeasonEpisode(act.NZBName)
+		}
+		if seasonNum == 0 && hintedSeason > 0 {
+			seasonNum = hintedSeason
+		}
+		if epNum == 0 && hintedEpisode > 0 {
+			epNum = hintedEpisode
+		}
 		if seasonNum == 0 {
 			seasonNum = 1
 		}
@@ -410,18 +591,62 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 		act.ErrorMessage = "Atomic move to library failed: " + err.Error()
 		_ = p.store.UpdateDownloadActivity(ctx, &act)
 		p.broadcast("activity.updated", &act)
-		return
+		return ""
 	}
 	if workingFile != mainFile {
 		_ = os.Remove(mainFile)
 	}
 
-	// Index into core.library_items + optional Plex refresh
+	// Index natively into core.media_files & core.library_items and invalidate cross-ref cache
+	fileID := ""
+	if probe != nil {
+		info, _ := os.Stat(finalPath)
+		sz := probe.SizeBytes
+		mtime := time.Now().UTC().Unix()
+		if info != nil {
+			sz = info.Size()
+			mtime = info.ModTime().Unix()
+		}
+		relPath, _ := filepath.Rel(mediaRoot, finalPath)
+		folder := ""
+		if parts := strings.Split(filepath.ToSlash(relPath), "/"); len(parts) > 1 {
+			folder = parts[0]
+		}
+		mf := &MediaFile{
+			FilePath:       finalPath,
+			RelPath:        filepath.ToSlash(relPath),
+			LibraryFolder:  folder,
+			FileName:       filepath.Base(finalPath),
+			Container:      probe.Container,
+			SizeBytes:      sz,
+			MtimeUnix:      mtime,
+			DurationSec:    probe.DurationSec,
+			VideoCodec:     probe.VideoCodec,
+			VideoProfile:   probe.VideoProfile,
+			Width:          probe.Width,
+			Height:         probe.Height,
+			HDR:            probe.HDR,
+			AudioCodec:     probe.AudioCodec,
+			AudioProfile:   probe.AudioProfile,
+			AudioChannels:  probe.AudioChannels,
+			AudioDefaultOK: probe.AudioDefaultOK,
+			AudioStreams:   probe.AudioStreams,
+			ProbeJSON:      probe.RawJSON,
+			LastScannedAt:  time.Now().UTC(),
+		}
+		flags, needs := ComputeComplianceFlags(mf, prof)
+		mf.ComplianceFlags = flags
+		mf.NeedsTranscode = needs
+		if err := p.store.UpsertMediaFile(ctx, mf); err == nil {
+			fileID = mf.ID
+		}
+	}
 	libItem := p.buildLibraryItem(ctx, act.MediaType, act.TMDBID, act.Title, act.Year, seasonNum, epNum, finalPath, probe)
+	libItem.FileID = fileID
 	_ = p.store.UpsertLibraryItem(ctx, libItem)
 
-	if p.library != nil {
-		_ = p.library.RefreshLibrary(ctx, "")
+	if p.onLibraryUpdated != nil {
+		p.onLibraryUpdated()
 	}
 
 	// Mark watchlist item ready if present
@@ -462,6 +687,7 @@ func (p *CinemaPipeline) postProcessCompletedDownload(ctx context.Context, act D
 			Level:   "ok",
 		})
 	}
+	return finalPath
 }
 
 func watchLinkForItem(it *CinemaLibraryItem) string {
@@ -475,12 +701,14 @@ func watchLinkForItem(it *CinemaLibraryItem) string {
 }
 
 // RunWatchlistAutoGrab checks watchlisted Future/ongoing titles whose release date has arrived
-// and automatically queues downloads via Newznab + NZBGet.
+// and automatically queues downloads exclusively via Newznab + Built-in Native Go Usenet Engine.
 func (p *CinemaPipeline) RunWatchlistAutoGrab(ctx context.Context) (int, error) {
 	items, err := p.store.ListWatchlistItems(ctx, "watching")
 	if err != nil {
 		return 0, err
 	}
+	prof, _ := p.store.GetDefaultQualityProfile(ctx)
+	blEntries, _ := p.store.ListReleaseBlocklist(ctx, 500)
 	today := time.Now().UTC().Format("2006-01-02")
 	grabbed := 0
 	for _, w := range items {
@@ -492,14 +720,28 @@ func (p *CinemaPipeline) RunWatchlistAutoGrab(ctx context.Context) (int, error) 
 		}
 		now := time.Now().UTC()
 		w.LastCheckedAt = &now
-		rels, err := p.newznab.SearchAll(ctx, w.MediaType, w.TMDBID, w.Title, w.Year, nil)
-		if err != nil || len(rels) == 0 {
-			w.LastNote = "Checked " + today + " — no qualified release yet"
+		rels, err := p.newznab.SearchInteractive(ctx, InteractiveSearchParams{
+			Query:     w.Title,
+			Year:      w.Year,
+			MediaType: w.MediaType,
+			TMDBID:    w.TMDBID,
+		}, prof, blEntries, nil)
+		var best *InteractiveRelease
+		if err == nil {
+			for i := range rels {
+				if !rels[i].Rejected && !rels[i].IsBlocklisted {
+					best = &rels[i]
+					break
+				}
+			}
+		}
+		if best == nil {
+			w.LastNote = "Checked " + today + " — no Usenet release on configured Newznab indexers yet"
 			_ = p.store.UpsertWatchlistItem(ctx, &w)
 			continue
 		}
 		w.Status = "downloading"
-		w.LastNote = "Auto-grabbed: " + rels[0].Title
+		w.LastNote = "Auto-grabbed: " + best.Title
 		_ = p.store.UpsertWatchlistItem(ctx, &w)
 		_, _ = p.StartDownload(ctx, RequestTitleInput{
 			TMDBID:    w.TMDBID,

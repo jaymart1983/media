@@ -14,9 +14,7 @@ COPY --from=web /src/web/build ./web/build
 RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/app ./cmd/media
 
 FROM debian:bookworm-slim
-ARG APP_COMMIT=""
-ENV APP_COMMIT=${APP_COMMIT} \
-    MEDIA_ROOT=/media \
+ENV MEDIA_ROOT=/media \
     TRANSCODE_TEMP_DIR=/temp \
     MEDIA_ADB_KEY_DIR=/data/adb \
     LIBVA_DRIVER_NAME=iHD
@@ -31,6 +29,9 @@ RUN set -eux; \
       curl \
       tzdata \
       unzip \
+      par2 \
+      unar \
+      p7zip-full \
       ffmpeg \
       mkvtoolnix \
       vainfo; \
@@ -40,11 +41,17 @@ RUN set -eux; \
     rm -f /tmp/platform-tools.zip; \
     ln -sf /opt/platform-tools/adb /usr/local/bin/adb; \
     adb version; \
+    curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o /usr/local/bin/yt-dlp; \
+    chmod 0755 /usr/local/bin/yt-dlp; \
+    /usr/local/bin/yt-dlp --version; \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p /media /temp /data/adb; \
+    mkdir -p /media /temp /downloads /data/adb; \
     groupadd -g 10001 media || true; \
     useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin media || true; \
-    chown -R 10001:10001 /media /temp /data/adb
+    chown -R 10001:10001 /media /temp /downloads /data/adb
+
+ARG APP_COMMIT=""
+ENV APP_COMMIT=${APP_COMMIT}
 
 COPY --from=builder /out/app /app
 EXPOSE 8080

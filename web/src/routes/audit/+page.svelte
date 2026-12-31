@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, Dialog } from '@mwap/ui';
-  import { mediaStore, type AuditFinding, type AuditRun } from '$lib/media.svelte';
+  import { formatBytes, mediaStore, type AuditFinding, type AuditRun } from '$lib/media.svelte';
 
   let currentRun = $state<AuditRun | null>(null);
   let findings = $state<AuditFinding[]>([]);
@@ -12,18 +12,6 @@
   let contactSheetOpen = $state(false);
   let contactSheetTitle = $state('');
   let contactSheetUrl = $state('');
-
-  interface RecentPlexItem {
-    rating_key: string;
-    title: string;
-    year?: number;
-    poster_url?: string;
-  }
-
-  const recentPlexItems = $derived.by<RecentPlexItem[]>(() => {
-    const raw = currentRun?.metrics?.plex_recently_added;
-    return Array.isArray(raw) ? (raw as RecentPlexItem[]) : [];
-  });
 
   const filteredFindings = $derived(
     findings.filter((f) => categoryFilter === 'all' || f.category === categoryFilter)
@@ -102,21 +90,15 @@
   function fixLabel(action: string): string {
     switch (action) {
       case 'queue_transcode':
-        return 'Queue Transcode Fix';
+        return 'Queue QSV Transcode';
       case 'fix_subtitles':
         return 'Fix MKV Subtitles';
-      case 'act_replace':
-        return 'Blocklist & Replace';
-      case 'sonarr_search':
-        return 'Trigger Sonarr Search';
-      case 'radarr_search':
-        return 'Trigger Radarr Search';
-      case 'nzbget_resume':
-        return 'Resume NZBGet';
-      case 'nzbget_retry':
-        return 'Retry NZBGet Item';
-      case 'plex_scan':
-        return 'Trigger Plex Scan';
+      case 'usenet_resume':
+        return 'Resume Usenet Engine';
+      case 'usenet_retry':
+        return 'Retry Usenet Job';
+      case 'usenet_blocklist_regrab':
+        return 'Blocklist & Re-grab';
       default:
         return '';
     }
@@ -148,6 +130,11 @@
     return typeof v === 'number' ? v : 0;
   }
 
+  function metricStr(key: string): string {
+    const v = currentRun?.metrics?.[key];
+    return typeof v === 'string' ? v : '';
+  }
+
   $effect(() => {
     void Promise.all([loadLatest(), loadHistory()]);
     const unsub = mediaStore.subscribe((type) => {
@@ -168,14 +155,14 @@
     <div>
       <h1>Gemini AI Media Audit</h1>
       <p class="media-subtitle">
-        Scheduled daily &amp; on-demand health checks across Plex, Sonarr, Radarr, NZBGet, and local ffprobe compliance.
+        100% native health checks across Local Library, Built-in Go Usenet Engine, Intel QSV Transcoder, 5.1 audio, MKV subtitles &amp; file integrity.
       </p>
     </div>
 
     <div class="media-toolbar">
       <span class="status-pill muted">Daily Schedule: Active</span>
       <button type="button" class="mwap-btn mwap-btn-primary" disabled={running} onclick={() => void runAuditNow()}>
-        {running ? 'Auditing Media Stack…' : 'Run Audit Now'}
+        {running ? 'Auditing Native Stack…' : 'Run Audit Now'}
       </button>
     </div>
   </header>
@@ -193,7 +180,7 @@
     <div class="mwap-card" style="padding:1.5rem;display:flex;flex-direction:column;gap:0.75rem;align-items:flex-start;">
       <h2 style="margin:0;font-size:1.1rem;">No media health audits recorded yet</h2>
       <p style="margin:0;color:var(--text-muted);">
-        Click <strong>Run Audit Now</strong> to inspect local codec/audio compliance, NZBGet queues, Sonarr/Radarr missing media, and Plex library health.
+        Click <strong>Run Audit Now</strong> to inspect your local Movies &amp; TV library, Native Usenet jobs, Intel QSV transcodes, 5.1 audio compliance, MKV subtitles, and file integrity.
       </p>
       <button type="button" class="mwap-btn mwap-btn-primary" disabled={running} onclick={() => void runAuditNow()}>
         {running ? 'Running…' : 'Run First Audit'}
@@ -202,62 +189,57 @@
   {:else}
     <div class="stat-grid">
       <div class="stat-card">
-        <span class="stat-label">Plex Library</span>
+        <span class="stat-label">Library (Movies &amp; TV)</span>
         <span class="stat-value">
-          {#if !metricBool('plex_configured')}Not Set{:else if metricBool('plex_reachable')}{metricNum('plex_total_items')} items{:else}Offline{/if}
+          {metricNum('library_movies_count')} / {metricNum('library_shows_count')}
         </span>
-        <span class="stat-sub">{metricBool('plex_reachable') ? 'Healthy & reachable' : 'Configure in Settings'}</span>
+        <span class="stat-sub">
+          {metricNum('library_movies_count')} movies · {metricNum('library_shows_count')} shows ({metricNum('library_episodes_count')} eps)
+        </span>
       </div>
 
       <div class="stat-card">
-        <span class="stat-label">Radarr / Sonarr</span>
-        <span class="stat-value">{metricNum('radarr_movies')} / {metricNum('sonarr_series')}</span>
-        <span class="stat-sub">{metricNum('radarr_missing')} missing films · {metricNum('sonarr_missing')} missing eps</span>
-      </div>
-
-      <div class="stat-card">
-        <span class="stat-label">NZBGet Queue</span>
+        <span class="stat-label">Native Usenet Engine</span>
         <span class="stat-value">
-          {#if !metricBool('nzbget_configured')}Not Set{:else if metricBool('nzbget_paused')}Paused{:else}{metricNum('nzbget_queue_count')} active{/if}
+          {#if metricBool('usenet_paused')}
+            Paused
+          {:else}
+            {metricNum('usenet_active_jobs') + metricNum('usenet_queued_jobs')} active · {metricNum('usenet_failed_jobs')} failed
+          {/if}
         </span>
-        <span class="stat-sub">{metricBool('nzbget_reachable') ? 'JSON-RPC connected' : 'Configure in Settings'}</span>
+        <span class="stat-sub">
+          {metricNum('usenet_servers_count')} NNTP server(s) configured
+        </span>
       </div>
 
       <div class="stat-card">
-        <span class="stat-label">Codec &amp; Hygiene</span>
+        <span class="stat-label">QSV Transcoder</span>
+        <span class="stat-value">
+          {metricBool('transcode_qsv_available') ? 'Intel QSV' : metricStr('transcode_active_encoder') || 'Ready'}
+        </span>
+        <span class="stat-sub">
+          {formatBytes(metricNum('total_bytes_saved'))} saved · {metricNum('transcode_failed_jobs')} failed job(s)
+        </span>
+      </div>
+
+      <div class="stat-card">
+        <span class="stat-label">Codec &amp; 5.1 Audio Hygiene</span>
         <span class="stat-value">{metricNum('needs_transcode_count')} flagged</span>
         <span class="stat-sub">
-          {metricNum('he_aac_51_count')} HE-AAC 5.1 · {metricNum('subtitle_mismatch_count')} MKV subs · {metricNum('cam_ts_count')} CAM/TS · {metricNum('corrupt_count')} integrity
+          {metricNum('he_aac_51_count')} HE-AAC 5.1 · {metricNum('missing_default_count')} default audio · {metricNum('non_hevc_count')} non-HEVC
+        </span>
+      </div>
+
+      <div class="stat-card">
+        <span class="stat-label">Subtitles &amp; Integrity</span>
+        <span class="stat-value">
+          {metricNum('subtitle_mismatch_count') + metricNum('corrupt_count') + metricNum('cam_ts_count')} issues
+        </span>
+        <span class="stat-sub">
+          {metricNum('subtitle_mismatch_count')} MKV subs · {metricNum('cam_ts_count')} CAM/TS · {metricNum('corrupt_count')} integrity
         </span>
       </div>
     </div>
-
-    {#if recentPlexItems.length > 0}
-      <div class="mwap-card" style="padding:0.9rem 1rem;display:flex;flex-direction:column;gap:0.55rem;">
-        <div class="stat-label">Recently Added on Plex (Server-Proxied Artwork)</div>
-        <div style="display:flex;gap:0.65rem;overflow-x:auto;padding-bottom:0.2rem;">
-          {#each recentPlexItems as item (item.rating_key)}
-            <div style="flex:0 0 96px;display:flex;flex-direction:column;gap:0.25rem;">
-              {#if item.poster_url}
-                <img
-                  src={item.poster_url}
-                  alt={item.title}
-                  loading="lazy"
-                  style="width:96px;height:140px;object-fit:cover;border-radius:8px;border:1px solid var(--border);"
-                />
-              {:else}
-                <div style="width:96px;height:140px;border-radius:8px;background:var(--surface-2);display:grid;place-items:center;font-size:0.7rem;padding:0.35rem;text-align:center;">
-                  {item.title}
-                </div>
-              {/if}
-              <span style="font-size:0.74rem;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
-                {item.title}
-              </span>
-            </div>
-          {/each}
-        </div>
-      </div>
-    {/if}
 
     <article class="mwap-card" style="padding:1.15rem;display:flex;flex-direction:column;gap:0.75rem;">
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
@@ -289,11 +271,11 @@
     <div class="chip-row">
       {#each [
         ['all', `All Findings (${findings.length})`],
-        ['transcode', 'Transcode'],
-        ['nzbget', 'NZBGet'],
-        ['sonarr', 'Sonarr'],
-        ['radarr', 'Radarr'],
-        ['plex', 'Plex']
+        ['library', 'Library'],
+        ['usenet', 'Native Usenet'],
+        ['transcode', 'QSV Transcode'],
+        ['subtitles', 'Subtitles'],
+        ['integrity', 'Integrity']
       ] as [key, label] (key)}
         <button
           type="button"
@@ -332,7 +314,7 @@
                   6-Frame Preview
                 </button>
               {/if}
-              {#if f.fix_action && f.fix_action !== 'none' && !f.resolved}
+              {#if f.fix_action && f.fix_action !== 'none' && !f.resolved && fixLabel(f.fix_action)}
                 <button
                   type="button"
                   class="mwap-btn mwap-btn-primary"

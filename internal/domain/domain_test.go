@@ -217,7 +217,7 @@ func TestAtomicReplaceMediaFile(t *testing.T) {
 }
 
 func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
-	// Mock TMDB, Plex, Radarr, Sonarr, NZBGet, and Gemini servers.
+	// Mock TMDB server (100% native cross-ref uses local DB only — ZERO Plex/Sonarr/Radarr HTTP calls).
 	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -241,63 +241,6 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 					},
 				},
 			})
-		case r.URL.Path == "/plex/":
-			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{"friendlyName": "HomePlex", "version": "1.41"}})
-		case r.URL.Path == "/plex/library/sections":
-			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{
-				"Directory": []map[string]any{{"key": "1", "title": "Movies", "type": "movie"}},
-			}})
-		case r.URL.Path == "/plex/library/sections/1/all":
-			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{
-				"Metadata": []map[string]any{
-					{"ratingKey": "99", "title": "Prism Horizon", "year": 2026, "Guid": []map[string]any{{"id": "tmdb://101"}}},
-				},
-			}})
-		case strings.HasPrefix(r.URL.Path, "/plex/library/recentlyAdded"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"MediaContainer": map[string]any{"Metadata": []any{}}})
-		case strings.HasPrefix(r.URL.Path, "/plex/library/sections/all/refresh"):
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == "/radarr/api/v3/movie":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 10, "title": "Missing Classic", "tmdbId": 999, "monitored": true, "hasFile": false},
-			})
-		case strings.HasPrefix(r.URL.Path, "/radarr/api/v3/movie/lookup/tmdb"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"title": "New SciFi", "tmdbId": 555})
-		case r.URL.Path == "/radarr/api/v3/qualityprofile":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "name": "HD-1080p"}})
-		case r.URL.Path == "/radarr/api/v3/rootfolder":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 1, "path": "/media/Movies", "freeSpace": 1000000}})
-		case r.URL.Path == "/radarr/api/v3/queue":
-			_ = json.NewEncoder(w).Encode(map[string]any{"records": []any{}})
-		case r.URL.Path == "/radarr/api/v3/health":
-			_ = json.NewEncoder(w).Encode([]any{})
-		case r.URL.Path == "/radarr/api/v3/command":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-		case r.URL.Path == "/sonarr/api/v3/series":
-			_ = json.NewEncoder(w).Encode([]map[string]any{
-				{"id": 20, "title": "Signal Drift", "tmdbId": 202, "monitored": true, "statistics": map[string]any{"episodeCount": 8, "episodeFileCount": 0}},
-			})
-		case r.URL.Path == "/sonarr/api/v3/queue":
-			_ = json.NewEncoder(w).Encode(map[string]any{"records": []any{}})
-		case r.URL.Path == "/sonarr/api/v3/health":
-			_ = json.NewEncoder(w).Encode([]any{})
-		case r.URL.Path == "/sonarr/api/v3/command":
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 2})
-		case r.URL.Path == "/nzbget/jsonrpc":
-			var rpc struct {
-				Method string `json:"method"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&rpc)
-			switch rpc.Method {
-			case "status":
-				_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"DownloadPaused": true}})
-			case "listgroups":
-				_ = json.NewEncoder(w).Encode(map[string]any{"result": []map[string]any{{"NZBID": 7, "NZBName": "Stalled.Release", "Status": "PAUSED", "Health": 1000}}})
-			case "history":
-				_ = json.NewEncoder(w).Encode(map[string]any{"result": []any{}})
-			default:
-				_ = json.NewEncoder(w).Encode(map[string]any{"result": true})
-			}
 		default:
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
@@ -309,17 +252,25 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 	box, _ := NewSecretBox("", []byte("0123456789abcdef0123456789abcdef"))
 	resolver := NewSettingsResolver(store, box)
 	_ = resolver.SaveOverrides(context.Background(), map[string]string{
-		"tmdb_api_key":   "test-tmdb",
-		"plex_url":       mockSrv.URL + "/plex",
-		"plex_token":     "test-plex-tok",
-		"radarr_url":     mockSrv.URL + "/radarr",
-		"radarr_api_key": "test-radarr",
-		"sonarr_url":     mockSrv.URL + "/sonarr",
-		"sonarr_api_key": "test-sonarr",
-		"nzbget_url":     mockSrv.URL + "/nzbget",
+		"tmdb_api_key": "test-tmdb",
 	}, nil, "admin")
 
-	// Seed a non-compliant HE-AAC 5.1 media file
+	// Seed local library item (movie 101), watchlist item (tv 202), and non-compliant HE-AAC 5.1 media file
+	_ = store.UpsertLibraryItem(context.Background(), &CinemaLibraryItem{
+		MediaType: "movie",
+		TMDBID:    101,
+		Title:     "Prism Horizon",
+		Year:      2026,
+		FilePath:  "/media/Movies/Prism Horizon (2026)/Prism Horizon (2026).mkv",
+	})
+	_ = store.UpsertWatchlistItem(context.Background(), &WatchlistItem{
+		TMDBID:       202,
+		MediaType:    "tv",
+		Title:        "Signal Drift",
+		Year:         2026,
+		Status:       "watching",
+		AutoDownload: true,
+	})
 	_ = store.UpsertMediaFile(context.Background(), &MediaFile{
 		FilePath:        "/media/Movies/Problem.mkv",
 		RelPath:         "Movies/Problem.mkv",
@@ -337,8 +288,6 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 
 	tmdb := NewTMDBProvider(resolver, mockSrv.Client())
 	tmdb.SetBaseURL(mockSrv.URL + "/tmdb")
-	plex := NewPlexLibraryProvider(resolver, mockSrv.Client())
-	arr := NewArrAcquisitionProvider(resolver, mockSrv.Client())
 	engine := NewFFmpegTranscodeEngine(resolver)
 
 	cfg := &config.Config{
@@ -352,22 +301,19 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 	mcpSrv := mcp.NewServer(cfg, mcp.NewMemoryStore(), authSvc, authStore)
 
 	svc := NewService(Options{
-		Config:      cfg,
-		Store:       store,
-		SecretBox:   box,
-		Broker:      sse.NewBroker(),
-		Catalog:     tmdb,
-		Library:     plex,
-		Acquisition: arr,
-		Engine:      engine,
+		Config:    cfg,
+		Store:     store,
+		SecretBox: box,
+		Broker:    sse.NewBroker(),
+		Catalog:   tmdb,
+		Engine:    engine,
 	})
 
 	mux := http.NewServeMux()
 	svc.Register(mux, mcpSrv)
 	svc.crossRef.RefreshLocal(context.Background())
-	svc.crossRef.RefreshRemote(context.Background())
 
-	// 1. Test /api/discover cross-referencing Plex (In Library) + Sonarr (Monitored)
+	// 1. Test /api/discover native cross-referencing (Local Library = in_library, Watchlist = monitored)
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/discover?section=trending", nil))
 	if rec.Code != http.StatusOK {
@@ -387,7 +333,7 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 		t.Fatalf("expected Signal Drift to be monitored, got %q", disc.Items[1].LocalStatus)
 	}
 
-	// 2. Test /api/audit/run + 1-click fix
+	// 2. Test /api/audit/run + 1-click native fix
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/audit/run", nil))
 	if rec.Code != http.StatusOK {
@@ -397,8 +343,8 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &auditDetail); err != nil {
 		t.Fatal(err)
 	}
-	if auditDetail.Run.FindingsCount < 3 || auditDetail.Run.ExecutiveSummary == "" {
-		t.Fatalf("expected rich audit findings & summary, got %+v", auditDetail.Run)
+	if auditDetail.Run.FindingsCount < 2 || auditDetail.Run.ExecutiveSummary == "" {
+		t.Fatalf("expected rich native audit findings & summary, got %+v", auditDetail.Run)
 	}
 
 	// Apply 1-click transcode fix on HE-AAC finding

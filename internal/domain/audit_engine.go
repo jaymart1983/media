@@ -8,34 +8,35 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
-// MediaAuditEngine implements AuditEngine combining local compliance, Plex, Sonarr, Radarr,
-// NZBGet checks, Gemini AI triage (with deterministic fallback), and 1-click fixes.
+// MediaAuditEngine implements AuditEngine combining 100% native local library & media_files compliance,
+// deep integrity checks, MKV subtitle hygiene, Native Go Usenet Engine health, Intel QSV Transcoder stats,
+// Gemini AI triage (with deterministic fallback), and native 1-click fixes.
 type MediaAuditEngine struct {
-	store       Store
-	resolver    *SettingsResolver
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	transcoder  *TranscodeManager
-	broker      *sse.Broker
-	httpClient  *http.Client
-	geminiBase  string
+	store      Store
+	resolver   *SettingsResolver
+	transcoder *TranscodeManager
+	usenetMgr  *usenet.Manager
+	pipeline   *CinemaPipeline
+	broker     *sse.Broker
+	httpClient *http.Client
+	geminiBase string
 }
 
-// NewMediaAuditEngine builds a MediaAuditEngine.
+// NewMediaAuditEngine builds a 100% native MediaAuditEngine.
 func NewMediaAuditEngine(
 	store Store,
 	resolver *SettingsResolver,
-	library LibraryProvider,
-	acquisition AcquisitionProvider,
 	transcoder *TranscodeManager,
+	usenetMgr *usenet.Manager,
+	pipeline *CinemaPipeline,
 	broker *sse.Broker,
 	httpClient *http.Client,
 ) *MediaAuditEngine {
@@ -43,14 +44,14 @@ func NewMediaAuditEngine(
 		httpClient = &http.Client{Timeout: 25 * time.Second}
 	}
 	return &MediaAuditEngine{
-		store:       store,
-		resolver:    resolver,
-		library:     library,
-		acquisition: acquisition,
-		transcoder:  transcoder,
-		broker:      broker,
-		httpClient:  httpClient,
-		geminiBase:  "https://generativelanguage.googleapis.com/v1beta",
+		store:      store,
+		resolver:   resolver,
+		transcoder: transcoder,
+		usenetMgr:  usenetMgr,
+		pipeline:   pipeline,
+		broker:     broker,
+		httpClient: httpClient,
+		geminiBase: "https://generativelanguage.googleapis.com/v1beta",
 	}
 }
 
@@ -89,8 +90,35 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 		})
 	}
 
-	// 1. Local library codec, audio, subtitle hygiene, CAM/TS, and deep integrity checks
+	// 1. Local Cinema Library inventory (core.library_items)
+	allLibItems, _ := e.store.ListLibraryItems(ctx, "all", "", 50000)
+	libByPath := make(map[string]CinemaLibraryItem, len(allLibItems))
+	moviesCount := 0
+	tvEpCount := 0
+	tvShowKeys := make(map[string]struct{})
+	for _, it := range allLibItems {
+		if it.FilePath != "" {
+			libByPath[it.FilePath] = it
+		}
+		if it.MediaType == "tv" {
+			tvEpCount++
+			k := strings.ToLower(strings.TrimSpace(it.Title))
+			if it.TMDBID > 0 {
+				k = fmt.Sprintf("tmdb:%d", it.TMDBID)
+			}
+			tvShowKeys[k] = struct{}{}
+		} else {
+			moviesCount++
+		}
+	}
+	showsCount := len(tvShowKeys)
+
+	// 2. Local media_files compliance: integrity, zero-block/ffprobe/decode, HEVC, HE-AAC 5.1, default audio, MKV subtitles, CAM/TS
 	stats, _ := e.store.GetTranscodeStats(ctx)
+	caps := TranscodeCapabilities{}
+	if e.transcoder != nil && e.transcoder.engine != nil {
+		caps = e.transcoder.engine.Capabilities(ctx)
+	}
 	allScannedFiles, _, _ := e.store.ListMediaFiles(ctx, "all", "", 150, 0)
 	subtitleMismatchCount := 0
 	corruptCount := 0
@@ -115,7 +143,7 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 			}
 		}
 
-		// Subtitle hygiene check (forced-English MKV header policy)
+		// Subtitle hygiene check (forced-English MKV header policy via mkvpropedit)
 		subs := ExtractSubtitleStreamsFromProbe(f.ProbeJSON)
 		if subNeeds, _, subSummary := EvaluateSubtitleHygiene(subs); subNeeds || hasSubMismatch {
 			subtitleMismatchCount++
@@ -123,23 +151,35 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 			if detail == "" {
 				detail = "MKV subtitle default/forced flags diverge from forced-English policy."
 			}
-			addFinding("transcode", "warning",
+			addFinding("subtitles", "warning",
 				"MKV subtitle flag mismatch: "+f.FileName,
 				detail+" (Zero-remux fix via mkvpropedit.)",
 				f.RelPath, FixActionFixSubtitles, map[string]any{"file_id": f.ID},
 			)
 		}
 
-		// Filename CAM/TS detection + contact sheet preview
+		// Filename CAM/TS detection + 6-frame contact sheet preview + native blocklist & re-grab
 		if isCAM, reason := DetectCAMTSRelease(f.FileName, "", ""); isCAM {
 			camTSCount++
-			addFinding("radarr", "critical",
+			fixAct := FixActionNone
+			payload := map[string]any{
+				"file_id":           f.ID,
+				"release_title":     f.FileName,
+				"contact_sheet_url": "/api/audit/contact-sheet?file_id=" + url.QueryEscape(f.ID),
+			}
+			if li, ok := libByPath[f.FilePath]; ok && li.TMDBID > 0 {
+				fixAct = FixActionUsenetBlocklistRegrab
+				payload["media_type"] = li.MediaType
+				payload["tmdb_id"] = li.TMDBID
+				payload["title"] = li.Title
+				payload["year"] = li.Year
+				payload["season"] = li.SeasonNumber
+				payload["episode"] = li.EpisodeNumber
+			}
+			addFinding("library", "critical",
 				"Suspected CAM/TS release on disk: "+f.FileName,
-				reason+". Inspect 6-frame contact sheet preview or trigger Blocklist & Replace.",
-				f.RelPath, FixActionNone, map[string]any{
-					"file_id":           f.ID,
-					"contact_sheet_url": "/api/audit/contact-sheet?file_id=" + url.QueryEscape(f.ID),
-				},
+				reason+". Inspect 6-frame contact sheet preview or blocklist & re-grab via Native Usenet.",
+				f.RelPath, fixAct, payload,
 			)
 		}
 
@@ -150,10 +190,21 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 				chk := CheckFileIntegrity(ctx, "ffmpeg", "ffprobe", f.FilePath, f.DurationSec, 0)
 				if !chk.Healthy {
 					corruptCount++
-					addFinding("transcode", "critical",
+					fixAct := FixActionNone
+					payload := map[string]any{"file_id": f.ID, "release_title": f.FileName}
+					if li, ok := libByPath[f.FilePath]; ok && li.TMDBID > 0 {
+						fixAct = FixActionUsenetBlocklistRegrab
+						payload["media_type"] = li.MediaType
+						payload["tmdb_id"] = li.TMDBID
+						payload["title"] = li.Title
+						payload["year"] = li.Year
+						payload["season"] = li.SeasonNumber
+						payload["episode"] = li.EpisodeNumber
+					}
+					addFinding("integrity", "critical",
 						"File integrity failure: "+f.FileName,
 						chk.Summary,
-						f.RelPath, FixActionNone, map[string]any{"file_id": f.ID},
+						f.RelPath, fixAct, payload,
 					)
 				}
 			}
@@ -180,147 +231,89 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 		}
 	}
 
-	// 2. Plex library health
-	var plexHealth LibraryHealth
-	if e.library != nil {
-		plexHealth = e.library.Health(ctx)
-		if plexHealth.Configured && !plexHealth.Reachable {
-			addFinding("plex", "critical",
-				"Plex Media Server unreachable",
-				"Failed to reach Plex API: "+plexHealth.Error,
-				"plex", FixActionNone, nil,
-			)
-		} else if plexHealth.Configured && plexHealth.Reachable {
-			addFinding("plex", "info",
-				fmt.Sprintf("Plex healthy (%s — %d items across %d libraries)", plexHealth.ServerName, plexHealth.TotalItems, len(plexHealth.Sections)),
-				fmt.Sprintf("Server version %s. Recently added items checked: %d.", plexHealth.Version, len(plexHealth.RecentlyAdded)),
-				"plex", FixActionPlexScan, map[string]any{"section_key": ""},
-			)
-		}
-	}
+	// 3. Native Go Usenet Engine health (core.usenet_jobs + NNTP pool status)
+	usenetServersCount := 0
+	usenetActiveJobs := 0
+	usenetQueuedJobs := 0
+	usenetFailedJobs := 0
+	usenetPaused := false
+	if e.usenetMgr != nil {
+		uStats, uQueue, uHist := e.usenetMgr.StatusSnapshot(ctx)
+		usenetServersCount = uStats.ServersCount
+		usenetActiveJobs = uStats.ActiveJobs
+		usenetQueuedJobs = uStats.QueuedJobs
+		usenetPaused = uStats.Paused
 
-	// 3. Sonarr / Radarr / NZBGet checks
-	var acqSnap *AcquisitionSnapshot
-	if e.acquisition != nil {
-		acqSnap, _ = e.acquisition.StatusSnapshot(ctx)
-	}
-	if acqSnap != nil {
-		if acqSnap.NZBGetConfigured && !acqSnap.NZBGetReachable {
-			addFinding("nzbget", "critical", "NZBGet unreachable", acqSnap.NZBGetError, "nzbget", FixActionNone, nil)
-		}
-		if acqSnap.NZBGetReachable && acqSnap.NZBGetPaused {
-			addFinding("nzbget", "warning",
-				"NZBGet download queue is paused",
-				fmt.Sprintf("NZBGet downloader is globally paused with %d queued item(s).", acqSnap.NZBGetQueueCount),
-				"nzbget", FixActionNZBGetResume, map[string]any{"nzb_id": 0},
+		if usenetServersCount == 0 {
+			addFinding("usenet", "warning",
+				"No Usenet NNTP servers configured",
+				"Add a primary NNTP provider under Downloads -> Usenet Servers & Indexers to enable native downloads.",
+				"usenet", FixActionNone, nil,
 			)
 		}
-		if acqSnap.RadarrConfigured && !acqSnap.RadarrReachable {
-			addFinding("radarr", "critical", "Radarr unreachable", acqSnap.RadarrError, "radarr", FixActionNone, nil)
-		}
-		if acqSnap.SonarrConfigured && !acqSnap.SonarrReachable {
-			addFinding("sonarr", "critical", "Sonarr unreachable", acqSnap.SonarrError, "sonarr", FixActionNone, nil)
-		}
-
-		for _, qp := range acqSnap.QueueProblems {
-			sev := "warning"
-			if strings.Contains(strings.ToUpper(qp.Status), "FAIL") || strings.Contains(strings.ToLower(qp.Reason), "error") {
-				sev = "critical"
-			}
-			payload := map[string]any{"external_id": qp.ID, "nzb_id": qp.ID}
-			addFinding(qp.Service, sev,
-				fmt.Sprintf("%s queue issue: %s", strings.ToUpper(qp.Service[:1])+qp.Service[1:], qp.Title),
-				qp.Reason,
-				qp.Title, qp.FixAction, payload,
-			)
-		}
-		for _, hi := range acqSnap.HealthIssues {
-			sev := "warning"
-			if strings.EqualFold(hi.Type, "error") {
-				sev = "critical"
-			}
-			addFinding(hi.Service, sev,
-				fmt.Sprintf("%s health warning", strings.ToUpper(hi.Service[:1])+hi.Service[1:]),
-				hi.Message, hi.Service, FixActionNone, nil,
-			)
-		}
-		if acqSnap.RadarrMissing > 0 {
-			addFinding("radarr", "warning",
-				fmt.Sprintf("%d monitored movie(s) missing in Radarr", acqSnap.RadarrMissing),
-				"Trigger a Radarr missing movies search to retry release acquisition.",
-				"radarr", FixActionRadarrSearch, map[string]any{"external_id": 0},
-			)
-		}
-		if acqSnap.SonarrMissing > 0 {
-			addFinding("sonarr", "warning",
-				fmt.Sprintf("%d monitored episode(s) missing in Sonarr", acqSnap.SonarrMissing),
-				"Trigger a Sonarr missing episode search across monitored series.",
-				"sonarr", FixActionSonarrSearch, map[string]any{"external_id": 0},
+		if usenetPaused && (len(uQueue) > 0 || usenetQueuedJobs > 0) {
+			addFinding("usenet", "warning",
+				"Native Usenet queue is paused",
+				fmt.Sprintf("Built-in Usenet engine is paused with %d queued job(s).", len(uQueue)),
+				"usenet", FixActionUsenetResume, map[string]any{},
 			)
 		}
 
-		// Radarr CAM/TS release-tag + pre-digital release-window + runtime truncation + H.265 upgrade candidates
-		nowUTC := time.Now().UTC()
-		h265Candidates := 0
-		for _, m := range acqSnap.MoviesByTMDB {
-			if !m.HasFile {
-				continue
-			}
-			baseName := filepath.Base(m.FilePath)
-			isCAM, camReason := DetectCAMTSRelease(baseName, m.ReleaseGroup, m.QualityName)
-			isPreDig, preReason := IsPreDigitalRelease(m.Status, m.InCinemas, m.DigitalRelease, m.PhysicalRelease, nowUTC)
-			if isCAM || isPreDig {
-				camTSCount++
-				reason := camReason
+		// Inspect recent failed Usenet jobs (missing articles, PAR2 failures, unpack failures)
+		for _, job := range uHist {
+			if job.Status == usenet.StatusFailed {
+				usenetFailedJobs++
+				if usenetFailedJobs > 15 {
+					continue
+				}
+				reason := job.ErrorMessage
 				if reason == "" {
-					reason = preReason
-				} else if preReason != "" {
-					reason += "; " + preReason
+					reason = "Download or PAR2/unpack verification failed"
 				}
+				if job.FailedArticles > 0 && job.TotalArticles > 0 {
+					reason = fmt.Sprintf("%s (%d/%d missing articles)", reason, job.FailedArticles, job.TotalArticles)
+				}
+				fixAction := FixActionUsenetRetry
 				payload := map[string]any{
-					"service":     "radarr",
-					"external_id": m.ExternalID,
-					"arr_file_id": m.MovieFileID,
+					"job_id":        job.ID,
+					"media_type":    job.MediaType,
+					"tmdb_id":       job.TMDBID,
+					"title":         job.Title,
+					"release_title": job.ReleaseTitle,
+					"indexer_name":  job.IndexerName,
+					"season":        job.SeasonNumber,
+					"episode":       job.EpisodeNumber,
 				}
-				if m.FilePath != "" {
-					payload["contact_sheet_url"] = "/api/audit/contact-sheet?path=" + url.QueryEscape(m.FilePath)
+				if job.TMDBID > 0 && (strings.Contains(strings.ToLower(reason), "article") || strings.Contains(strings.ToLower(reason), "par2") || strings.Contains(strings.ToLower(reason), "unpack")) {
+					fixAction = FixActionUsenetBlocklistRegrab
 				}
-				addFinding("radarr", "critical",
-					"Suspected CAM/TS or pre-digital movie: "+m.Title,
-					reason+". Review 6-frame contact sheet or click Blocklist & Replace to grab a proper release.",
-					m.Title, FixActionReplaceRelease, payload,
-				)
-			}
-
-			// Runtime truncation check (< 0.85 of Radarr expected runtime) against local ffprobe index
-			if m.RuntimeMinutes > 15 && m.FilePath != "" {
-				if localFile, err := e.store.GetMediaFileByPath(ctx, m.FilePath); err == nil && localFile != nil && localFile.DurationSec > 0 {
-					ratio := localFile.DurationSec / float64(m.RuntimeMinutes*60)
-					if ratio < 0.85 {
-						corruptCount++
-						addFinding("radarr", "critical",
-							fmt.Sprintf("Truncated movie runtime (%.0f%%): %s", ratio*100, m.Title),
-							fmt.Sprintf("Probed duration %.0fm is under 85%% of expected %dm runtime.", localFile.DurationSec/60.0, m.RuntimeMinutes),
-							m.Title, FixActionReplaceRelease, map[string]any{
-								"service":     "radarr",
-								"external_id": m.ExternalID,
-								"arr_file_id": m.MovieFileID,
-							},
-						)
-					}
-				}
-			}
-
-			// H.265 upgrade candidate lookup in Radarr
-			if m.VideoCodec != "" && !strings.Contains(m.VideoCodec, "265") && !strings.Contains(m.VideoCodec, "hevc") && h265Candidates < 10 {
-				h265Candidates++
-				addFinding("radarr", "info",
-					fmt.Sprintf("H.265 upgrade candidate (%s): %s", strings.ToUpper(m.VideoCodec), m.Title),
-					"Tracked Radarr movie is non-HEVC. Search Radarr for an HEVC release or transcode locally via Intel QSV.",
-					m.Title, FixActionRadarrSearch, map[string]any{"external_id": m.ExternalID},
+				addFinding("usenet", "critical",
+					"Native Usenet job failed: "+job.Title,
+					reason,
+					job.ReleaseTitle, fixAction, payload,
 				)
 			}
 		}
+	}
+
+	// 4. Native QSV Transcode jobs health (core.transcode_jobs)
+	failedTranscodeJobs, _ := e.store.ListTranscodeJobs(ctx, JobStatusFailed, 15)
+	for _, tj := range failedTranscodeJobs {
+		detail := tj.ErrorMessage
+		if detail == "" {
+			detail = "Transcode job failed during execution"
+		}
+		fixAct := FixActionNone
+		payload := map[string]any{"job_id": tj.ID}
+		if tj.FileID != "" {
+			fixAct = FixActionQueueTranscode
+			payload["file_id"] = tj.FileID
+		}
+		addFinding("transcode", "warning",
+			"Failed transcode job: "+tj.FilePath,
+			detail,
+			tj.FilePath, fixAct, payload,
+		)
 	}
 
 	// Tally counts
@@ -335,44 +328,34 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 	}
 
 	metrics := map[string]any{
-		"total_files":             stats.TotalFiles,
-		"needs_transcode_count":   stats.NeedsTranscodeCount,
-		"he_aac_51_count":         stats.HEAAC51Count,
-		"missing_default_count":   stats.MissingDefaultCount,
-		"non_hevc_count":          stats.NonHEVCCount,
-		"subtitle_mismatch_count": subtitleMismatchCount,
-		"cam_ts_count":            camTSCount,
-		"corrupt_count":           corruptCount,
-		"total_bytes_saved":       stats.TotalBytesSaved,
-		"plex_configured":        plexHealth.Configured,
-		"plex_reachable":         plexHealth.Reachable,
-		"plex_total_items":       plexHealth.TotalItems,
-		"plex_sections":          plexHealth.Sections,
-		"plex_recently_added":    plexHealth.RecentlyAdded,
-		"radarr_configured":      acqSnap != nil && acqSnap.RadarrConfigured,
-		"radarr_reachable":       acqSnap != nil && acqSnap.RadarrReachable,
-		"radarr_movies":          0,
-		"radarr_missing":         0,
-		"sonarr_configured":      acqSnap != nil && acqSnap.SonarrConfigured,
-		"sonarr_reachable":       acqSnap != nil && acqSnap.SonarrReachable,
-		"sonarr_series":          0,
-		"sonarr_missing":         0,
-		"nzbget_configured":      acqSnap != nil && acqSnap.NZBGetConfigured,
-		"nzbget_reachable":       acqSnap != nil && acqSnap.NZBGetReachable,
-		"nzbget_paused":          acqSnap != nil && acqSnap.NZBGetPaused,
-		"nzbget_queue_count":     0,
-	}
-	if acqSnap != nil {
-		metrics["radarr_movies"] = acqSnap.RadarrMovieCount
-		metrics["radarr_missing"] = acqSnap.RadarrMissing
-		metrics["sonarr_series"] = acqSnap.SonarrSeriesCount
-		metrics["sonarr_missing"] = acqSnap.SonarrMissing
-		metrics["nzbget_queue_count"] = acqSnap.NZBGetQueueCount
+		"library_movies_count":     moviesCount,
+		"library_shows_count":      showsCount,
+		"library_episodes_count":   tvEpCount,
+		"library_total_items":      len(allLibItems),
+		"total_files":              stats.TotalFiles,
+		"needs_transcode_count":    stats.NeedsTranscodeCount,
+		"he_aac_51_count":          stats.HEAAC51Count,
+		"missing_default_count":    stats.MissingDefaultCount,
+		"non_hevc_count":           stats.NonHEVCCount,
+		"subtitle_mismatch_count":  subtitleMismatchCount,
+		"cam_ts_count":             camTSCount,
+		"corrupt_count":            corruptCount,
+		"total_bytes_saved":        stats.TotalBytesSaved,
+		"transcode_qsv_available":  caps.QSVAvailable,
+		"transcode_active_encoder": caps.ActiveEncoder,
+		"transcode_running_jobs":   stats.RunningJobs,
+		"transcode_queued_jobs":    stats.QueuedJobs,
+		"transcode_failed_jobs":    stats.FailedJobs,
+		"usenet_servers_count":     usenetServersCount,
+		"usenet_active_jobs":       usenetActiveJobs,
+		"usenet_queued_jobs":       usenetQueuedJobs,
+		"usenet_failed_jobs":       usenetFailedJobs,
+		"usenet_paused":            usenetPaused,
 	}
 
-	// 4. Gemini AI Triage with graceful deterministic fallback
+	// 5. Gemini AI Triage with graceful deterministic fallback
 	aiProvider := "deterministic"
-	summary, recs := buildDeterministicSummary(stats, plexHealth, acqSnap, findings, criticalCount, warningCount)
+	summary, recs := buildDeterministicSummary(stats, moviesCount, showsCount, tvEpCount, usenetServersCount, usenetFailedJobs, usenetPaused, subtitleMismatchCount, corruptCount, findings, criticalCount, warningCount)
 	cfg := e.resolver.Resolve(ctx)
 	if cfg.GeminiAPIKey != "" {
 		if aiSummary, aiRecs, err := e.generateGeminiTriage(ctx, cfg, metrics, findings); err == nil && strings.TrimSpace(aiSummary) != "" {
@@ -411,49 +394,53 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 
 func buildDeterministicSummary(
 	stats TranscodeStats,
-	plex LibraryHealth,
-	acq *AcquisitionSnapshot,
+	moviesCount, showsCount, tvEpCount int,
+	usenetServers, usenetFailed int,
+	usenetPaused bool,
+	subtitleMismatchCount, corruptCount int,
 	findings []AuditFinding,
 	critical, warnings int,
 ) (string, []string) {
 	var parts []string
 	if critical == 0 && warnings == 0 {
-		parts = append(parts, "All connected media services and scanned library files look healthy with zero critical or warning findings.")
+		parts = append(parts, "Your 100% native media stack (Local Library, Built-in Go Usenet Engine, Intel QSV Transcoder, and ffprobe compliance) looks healthy with zero critical or warning findings.")
 	} else {
-		parts = append(parts, fmt.Sprintf("Audit identified %d critical and %d warning finding(s) across your media stack (%d total items).", critical, warnings, len(findings)))
+		parts = append(parts, fmt.Sprintf("Native media audit identified %d critical and %d warning finding(s) across %d total item(s).", critical, warnings, len(findings)))
 	}
+	parts = append(parts, fmt.Sprintf("Local library holds %d movie(s) and %d TV show(s) (%d episodes).", moviesCount, showsCount, tvEpCount))
 	if stats.TotalFiles > 0 {
-		parts = append(parts, fmt.Sprintf("Local ffprobe index covers %d files: %d non-HEVC, %d HE-AAC 5.1 audio incompatibilities, and %d missing default English audio flags.",
-			stats.TotalFiles, stats.NonHEVCCount, stats.HEAAC51Count, stats.MissingDefaultCount))
+		parts = append(parts, fmt.Sprintf("Local ffprobe index covers %d file(s): %d non-HEVC, %d HE-AAC 5.1 audio incompatibilities, %d missing default English audio flags, and %d MKV subtitle mismatches.",
+			stats.TotalFiles, stats.NonHEVCCount, stats.HEAAC51Count, stats.MissingDefaultCount, subtitleMismatchCount))
 	} else {
-		parts = append(parts, "No local media files have been scanned yet — run a Library Scan in /transcode to audit codecs and audio tracks.")
+		parts = append(parts, "No local media files have been scanned by ffprobe yet — run a Library Scan in /transcode to audit codecs, audio tracks, and subtitles.")
 	}
-	if plex.Configured {
-		if plex.Reachable {
-			parts = append(parts, fmt.Sprintf("Plex (%s) is online with %d indexed items.", plex.ServerName, plex.TotalItems))
-		} else {
-			parts = append(parts, "Plex is configured but currently unreachable.")
-		}
-	}
-	if acq != nil && acq.NZBGetPaused {
-		parts = append(parts, "NZBGet downloads are currently paused.")
+	if usenetPaused {
+		parts = append(parts, "Built-in Native Usenet queue is currently paused.")
+	} else if usenetFailed > 0 {
+		parts = append(parts, fmt.Sprintf("Native Usenet engine has %d failed download job(s) ready for retry or blocklist re-grab.", usenetFailed))
 	}
 
 	recs := make([]string, 0, 5)
+	if corruptCount > 0 {
+		recs = append(recs, fmt.Sprintf("Inspect and replace %d file(s) with integrity/decode failures.", corruptCount))
+	}
 	if stats.HEAAC51Count > 0 {
-		recs = append(recs, fmt.Sprintf("Queue transcode normalization to EAC3 5.1 @ 384 kbps for %d HE-AAC 5.1 file(s).", stats.HEAAC51Count))
+		recs = append(recs, fmt.Sprintf("Queue Intel QSV transcode normalization to EAC3 5.1 @ 384 kbps for %d HE-AAC 5.1 file(s).", stats.HEAAC51Count))
 	}
 	if stats.MissingDefaultCount > 0 {
 		recs = append(recs, fmt.Sprintf("Fix disposition:a:0 default on %d file(s) missing a default English audio track.", stats.MissingDefaultCount))
 	}
-	if stats.NonHEVCCount > 0 {
-		recs = append(recs, fmt.Sprintf("Encode %d non-HEVC file(s) to HEVC via Intel QSV to reduce disk usage.", stats.NonHEVCCount))
+	if subtitleMismatchCount > 0 {
+		recs = append(recs, fmt.Sprintf("Apply zero-remux mkvpropedit forced-English subtitle header fix on %d MKV file(s).", subtitleMismatchCount))
 	}
-	if acq != nil && acq.NZBGetPaused {
-		recs = append(recs, "Resume the NZBGet download queue to unblock pending downloads.")
+	if usenetPaused {
+		recs = append(recs, "Resume the Built-in Native Usenet queue to unblock pending downloads.")
 	}
-	if acq != nil && (acq.RadarrMissing > 0 || acq.SonarrMissing > 0) {
-		recs = append(recs, fmt.Sprintf("Run missing media searches in Radarr (%d missing) and Sonarr (%d missing).", acq.RadarrMissing, acq.SonarrMissing))
+	if usenetFailed > 0 {
+		recs = append(recs, fmt.Sprintf("Use 1-click Blocklist & Re-grab or Retry on %d failed Usenet job(s).", usenetFailed))
+	}
+	if usenetServers == 0 {
+		recs = append(recs, "Configure a primary Usenet NNTP server under Downloads -> Usenet Servers & Indexers.")
 	}
 	if len(recs) == 0 {
 		recs = append(recs, "Continue daily scheduled audits; no immediate remediation required.")
@@ -474,7 +461,7 @@ func (e *MediaAuditEngine) generateGeminiTriage(ctx context.Context, cfg Integra
 		"metrics":  metrics,
 		"findings": trimmedFindings,
 	})
-	prompt := "You are the Media Stack SRE & Transcode Auditor. Analyze this JSON audit snapshot for Plex, Sonarr, Radarr, NZBGet, and local ffprobe media files. Return strictly valid JSON with keys `executive_summary` (2-4 crisp plain-English sentences) and `recommendations` (array of 3-5 concise prioritized action items). Snapshot:\n" + string(snapshotJSON)
+	prompt := "You are the Native Media Stack SRE & Transcode Auditor. Analyze this JSON audit snapshot for our 100% native media stack (Local Cinema Library, Built-in Go Usenet NNTP Engine, Intel QSV HEVC/EAC3 Transcoder, mkvpropedit forced-English subtitle hygiene, and file integrity checks). Return strictly valid JSON with keys `executive_summary` (2-4 crisp plain-English sentences) and `recommendations` (array of 3-5 concise prioritized action items). Snapshot:\n" + string(snapshotJSON)
 
 	reqBody, _ := json.Marshal(map[string]any{
 		"contents": []map[string]any{
@@ -486,8 +473,8 @@ func (e *MediaAuditEngine) generateGeminiTriage(ctx context.Context, cfg Integra
 		},
 	})
 
-	url := fmt.Sprintf("%s/models/%s:generateContent?key=%s", e.geminiBase, model, cfg.GeminiAPIKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(reqBody))
+	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", e.geminiBase, model, cfg.GeminiAPIKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
 	if err != nil {
 		return "", nil, err
 	}
@@ -569,7 +556,7 @@ func (e *MediaAuditEngine) ApplyFix(ctx context.Context, finding *AuditFinding, 
 			return nil, fmt.Errorf("file no longer found in index")
 		}
 		res.Success = true
-		res.Message = fmt.Sprintf("Queued transcode fix job %s (%s).", jobs[0].ID[:8], jobs[0].PlannedAction)
+		res.Message = fmt.Sprintf("Queued QSV transcode fix job %s (%s).", jobs[0].ID[:8], jobs[0].PlannedAction)
 
 	case FixActionFixSubtitles:
 		fid := payloadStr("file_id")
@@ -588,45 +575,71 @@ func (e *MediaAuditEngine) ApplyFix(ctx context.Context, finding *AuditFinding, 
 		res.Success = true
 		res.Message = msg
 
-	case FixActionReplaceRelease:
-		svcName := payloadStr("service")
-		if svcName == "" {
-			svcName = "radarr"
+	case FixActionUsenetResume:
+		if e.usenetMgr == nil {
+			return nil, fmt.Errorf("native Usenet engine not initialized")
 		}
-		msg, err := e.acquisition.BlocklistAndReplace(ctx, svcName, payloadInt("external_id"), payloadInt("arr_file_id"))
+		e.usenetMgr.ResumeAll(ctx)
+		res.Success = true
+		res.Message = "Resumed Built-in Native Usenet download queue."
+
+	case FixActionUsenetRetry:
+		if e.usenetMgr == nil {
+			return nil, fmt.Errorf("native Usenet engine not initialized")
+		}
+		jobID := payloadStr("job_id")
+		if jobID == "" {
+			return nil, fmt.Errorf("finding missing job_id for Usenet retry")
+		}
+		job, err := e.usenetMgr.RetryJob(ctx, jobID)
 		if err != nil {
 			return nil, err
 		}
 		res.Success = true
-		res.Message = msg
+		res.Message = fmt.Sprintf("Re-queued Native Usenet job for %s.", job.Title)
 
-	case FixActionSonarrSearch:
-		if err := e.acquisition.TriggerSearch(ctx, "sonarr", payloadInt("external_id")); err != nil {
+	case FixActionUsenetBlocklistRegrab:
+		if e.pipeline == nil {
+			return nil, fmt.Errorf("native acquisition pipeline not initialized")
+		}
+		relTitle := payloadStr("release_title")
+		title := payloadStr("title")
+		mediaType := payloadStr("media_type")
+		if mediaType != "tv" {
+			mediaType = "movie"
+		}
+		tmdbID := payloadInt("tmdb_id")
+		season := payloadInt("season")
+		episode := payloadInt("episode")
+		year := payloadInt("year")
+		if relTitle != "" {
+			_ = e.store.AddReleaseBlocklist(ctx, &ReleaseBlocklistEntry{
+				MediaType:    mediaType,
+				TMDBID:       tmdbID,
+				Season:       season,
+				Episode:      episode,
+				ReleaseTitle: relTitle,
+				IndexerName:  payloadStr("indexer_name"),
+				Reason:       "Blocklisted via AI Media Audit 1-click fix",
+			})
+		}
+		if tmdbID <= 0 && title == "" {
+			return nil, fmt.Errorf("finding missing title/tmdb_id for re-grab")
+		}
+		act, err := e.pipeline.StartDownload(ctx, RequestTitleInput{
+			TMDBID:        tmdbID,
+			MediaType:     mediaType,
+			Title:         title,
+			Year:          year,
+			SeasonNumber:  season,
+			EpisodeNumber: episode,
+			SearchNow:     true,
+		}, userID)
+		if err != nil {
 			return nil, err
 		}
 		res.Success = true
-		res.Message = "Triggered Sonarr search command."
-
-	case FixActionRadarrSearch:
-		if err := e.acquisition.TriggerSearch(ctx, "radarr", payloadInt("external_id")); err != nil {
-			return nil, err
-		}
-		res.Success = true
-		res.Message = "Triggered Radarr search command."
-
-	case FixActionNZBGetResume, FixActionNZBGetRetry:
-		if err := e.acquisition.NZBGetAction(ctx, finding.FixAction, payloadInt("nzb_id")); err != nil {
-			return nil, err
-		}
-		res.Success = true
-		res.Message = "Sent NZBGet remediation command (" + finding.FixAction + ")."
-
-	case FixActionPlexScan:
-		if err := e.library.RefreshLibrary(ctx, payloadStr("section_key")); err != nil {
-			return nil, err
-		}
-		res.Success = true
-		res.Message = "Triggered Plex library scan."
+		res.Message = fmt.Sprintf("Blocklisted bad release and queued native Usenet re-grab for %s (activity %s).", act.Title, act.ID[:8])
 
 	default:
 		return nil, fmt.Errorf("finding has no automated 1-click fix action")

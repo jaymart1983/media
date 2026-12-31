@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-// Local availability statuses computed by cross-referencing Plex + Sonarr + Radarr + local requests.
+// Local availability statuses computed natively from core.library_items, core.usenet_jobs, and core.watchlist_items.
 const (
 	LocalStatusInLibrary    = "in_library"
 	LocalStatusDownloading  = "downloading"
@@ -38,17 +38,14 @@ const (
 	FlagCorruptFile         = "corrupt_file"
 )
 
-// Audit fix actions.
+// Audit fix actions (100% native).
 const (
-	FixActionNone           = "none"
-	FixActionQueueTranscode = "queue_transcode"
-	FixActionFixSubtitles   = "fix_subtitles"
-	FixActionReplaceRelease = "act_replace"
-	FixActionSonarrSearch   = "sonarr_search"
-	FixActionRadarrSearch   = "radarr_search"
-	FixActionNZBGetResume   = "nzbget_resume"
-	FixActionNZBGetRetry    = "nzbget_retry"
-	FixActionPlexScan       = "plex_scan"
+	FixActionNone                  = "none"
+	FixActionQueueTranscode        = "queue_transcode"
+	FixActionFixSubtitles          = "fix_subtitles"
+	FixActionUsenetRetry           = "usenet_retry"
+	FixActionUsenetBlocklistRegrab = "usenet_blocklist_regrab"
+	FixActionUsenetResume          = "usenet_resume"
 )
 
 // StreamingProvider represents a TMDB Watch Provider filter chip.
@@ -67,12 +64,15 @@ type Genre struct {
 
 // DiscoverQuery configures a browse or search request against CatalogProvider.
 type DiscoverQuery struct {
-	Section       string // trending | new | blockbusters | movies | tv
+	Section       string // trending | popular | recent | upcoming | new | blockbusters | movies | tv
 	MediaType     string // all | movie | tv
 	ReleaseFilter string // current | future | all
 	ProviderID    int    // TMDB watch provider ID (0 = all)
 	GenreID       int
-	Region        string // ISO-3166-1 alpha-2, default US
+	Region        string // ISO-3166-1 alpha-2, default US (or ALL)
+	OrigLanguage  string // ISO-639-1 original language filter (e.g. en, es, ja, all)
+	OriginCountry string // ISO-3166-1 origin country bias/filter (e.g. US, GB, ALL)
+	MajorOnly     bool   // prioritize mainstream/higher-budget releases via vote/popularity thresholds
 	Page          int
 	Query         string
 }
@@ -109,9 +109,23 @@ type DiscoverResult struct {
 
 // CastMember is a top-billed actor in TitleDetails.
 type CastMember struct {
-	Name        string `json:"name"`
-	Character   string `json:"character,omitempty"`
-	ProfileURL  string `json:"profile_url,omitempty"`
+	ID         int    `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Character  string `json:"character,omitempty"`
+	ProfileURL string `json:"profile_url,omitempty"`
+}
+
+// PersonProfile summarizes a TMDB actor/person.
+type PersonProfile struct {
+	ID         int    `json:"id"`
+	Name       string `json:"name"`
+	ProfileURL string `json:"profile_url,omitempty"`
+}
+
+// PersonCreditsResult holds an actor's profile and combined TMDB filmography.
+type PersonCreditsResult struct {
+	Person PersonProfile  `json:"person"`
+	Items  []DiscoverItem `json:"items"`
 }
 
 // WatchProviderBadge represents streaming/rent/buy availability for a title.
@@ -143,13 +157,13 @@ type TitleDetails struct {
 	Genres          []Genre              `json:"genres,omitempty"`
 	Director        string               `json:"director,omitempty"`
 	Cast            []CastMember         `json:"cast,omitempty"`
-	Similar         []DiscoverItem       `json:"similar,omitempty"`
-	WatchProviders  []WatchProviderBadge `json:"watch_providers,omitempty"`
-	LocalStatus    string               `json:"local_status"`
+	Similar           []DiscoverItem       `json:"similar,omitempty"`
+	WatchProviders    []WatchProviderBadge `json:"watch_providers,omitempty"`
+	AvailabilityLabel string               `json:"availability_label,omitempty"`
+	LocalStatus       string               `json:"local_status"`
 	LocalDetail    string               `json:"local_detail,omitempty"`
 	CanRequest      bool                 `json:"can_request"`
-	RequestService  string               `json:"request_service,omitempty"` // newznab | radarr | sonarr
-	ArrOptions      *ArrOptions          `json:"arr_options,omitempty"`
+	RequestService  string               `json:"request_service,omitempty"` // native_usenet
 	TrailerKey      string               `json:"trailer_key,omitempty"`
 	TrailerName     string               `json:"trailer_name,omitempty"`
 	TrailerEmbedURL string               `json:"trailer_embed_url,omitempty"`
@@ -158,45 +172,18 @@ type TitleDetails struct {
 	WatchProgress   *WatchProgress       `json:"watch_progress,omitempty"`
 }
 
-// ArrQualityProfile represents a Radarr or Sonarr quality profile.
-type ArrQualityProfile struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
-
-// ArrRootFolder represents a Radarr or Sonarr root folder.
-type ArrRootFolder struct {
-	ID        int    `json:"id"`
-	Path      string `json:"path"`
-	FreeSpace int64  `json:"free_space"`
-}
-
-// ArrOptions holds available profiles and root folders for 1-tap requests.
-type ArrOptions struct {
-	Service         string              `json:"service"` // radarr | sonarr
-	Configured      bool                `json:"configured"`
-	QualityProfiles []ArrQualityProfile `json:"quality_profiles"`
-	RootFolders     []ArrRootFolder     `json:"root_folders"`
-}
-
-// RequestTitleInput is the payload for requesting a movie or TV series.
+// RequestTitleInput is the payload for requesting a movie or TV series via Native Usenet.
 type RequestTitleInput struct {
 	TMDBID           int    `json:"tmdb_id"`
 	MediaType        string `json:"media_type"` // movie | tv
 	Title            string `json:"title"`
 	Year             int    `json:"year"`
 	PosterURL        string `json:"poster_url"`
+	SeasonNumber     int    `json:"season_number,omitempty"`
+	EpisodeNumber    int    `json:"episode_number,omitempty"`
 	QualityProfileID int    `json:"quality_profile_id"`
 	RootFolderPath   string `json:"root_folder_path"`
 	SearchNow        bool   `json:"search_now"`
-}
-
-// RequestTitleResult is returned by AcquisitionProvider.RequestTitle.
-type RequestTitleResult struct {
-	Service    string `json:"service"`
-	ExternalID int    `json:"external_id"`
-	Status     string `json:"status"`
-	Message    string `json:"message"`
 }
 
 // MediaRequest is a persisted request row in core.media_requests.
@@ -216,113 +203,6 @@ type MediaRequest struct {
 	ErrorMessage     string    `json:"error_message,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
-}
-
-// LibraryHealth summarizes Plex connection and library status.
-type LibraryHealth struct {
-	Configured    bool             `json:"configured"`
-	Reachable     bool             `json:"reachable"`
-	ServerName    string           `json:"server_name,omitempty"`
-	Version       string           `json:"version,omitempty"`
-	TotalItems    int              `json:"total_items"`
-	Sections      []LibrarySection `json:"sections,omitempty"`
-	RecentlyAdded []LibraryItem    `json:"recently_added,omitempty"`
-	Error         string           `json:"error,omitempty"`
-}
-
-// LibrarySection describes one Plex library section.
-type LibrarySection struct {
-	Key   string `json:"key"`
-	Title string `json:"title"`
-	Type  string `json:"type"` // movie | show
-	Count int    `json:"count"`
-}
-
-// LibraryItem represents a movie or show known to Plex.
-type LibraryItem struct {
-	RatingKey       string `json:"rating_key"`
-	Title           string `json:"title"`
-	Year            int    `json:"year"`
-	Type            string `json:"type"` // movie | tv
-	TMDBID          int    `json:"tmdb_id,omitempty"`
-	IMDBID          string `json:"imdb_id,omitempty"`
-	AddedAt         int64  `json:"added_at,omitempty"`
-	DurationMinutes int    `json:"duration_minutes,omitempty"`
-	ThumbPath       string `json:"thumb_path,omitempty"`
-	PosterURL       string `json:"poster_url,omitempty"`
-}
-
-// LibraryInventory is an indexed snapshot of Plex holdings for fast lookup.
-type LibraryInventory struct {
-	MoviesByTMDB map[int]LibraryItem
-	TVByTMDB     map[int]LibraryItem
-	ByTitleYear  map[string]LibraryItem
-	Health       LibraryHealth
-}
-
-// ArrItemStatus holds Radarr/Sonarr status for one TMDB title.
-type ArrItemStatus struct {
-	TMDBID          int
-	ExternalID      int
-	Title           string
-	Monitored       bool
-	HasFile         bool
-	Downloading     bool
-	MissingCount    int
-	Service         string // radarr | sonarr
-	Path            string
-	Status          string // announced | inCinemas | released
-	InCinemas       string
-	DigitalRelease  string
-	PhysicalRelease string
-	RuntimeMinutes  int
-	MovieFileID     int
-	FilePath        string
-	ReleaseGroup    string
-	QualityName     string
-	VideoCodec      string
-}
-
-// QueueProblem represents a stuck, failed, or stalled queue/history item.
-type QueueProblem struct {
-	Service   string `json:"service"` // nzbget | sonarr | radarr
-	ID        int    `json:"id"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason"`
-	FixAction string `json:"fix_action"`
-}
-
-// HealthIssue represents a Radarr/Sonarr health check or root folder warning.
-type HealthIssue struct {
-	Service string `json:"service"`
-	Type    string `json:"type"`
-	Message string `json:"message"`
-}
-
-// AcquisitionSnapshot aggregates Radarr, Sonarr, and NZBGet state for discovery cross-ref and auditing.
-type AcquisitionSnapshot struct {
-	RadarrConfigured  bool                     `json:"radarr_configured"`
-	RadarrReachable   bool                     `json:"radarr_reachable"`
-	RadarrError       string                   `json:"radarr_error,omitempty"`
-	RadarrMovieCount  int                      `json:"radarr_movie_count"`
-	RadarrMissing     int                      `json:"radarr_missing"`
-	SonarrConfigured  bool                     `json:"sonarr_configured"`
-	SonarrReachable   bool                     `json:"sonarr_reachable"`
-	SonarrError       string                   `json:"sonarr_error,omitempty"`
-	SonarrSeriesCount int                      `json:"sonarr_series_count"`
-	SonarrMissing     int                      `json:"sonarr_missing"`
-	NZBGetConfigured  bool                     `json:"nzbget_configured"`
-	NZBGetReachable   bool                     `json:"nzbget_reachable"`
-	NZBGetError       string                   `json:"nzbget_error,omitempty"`
-	NZBGetPaused      bool                     `json:"nzbget_paused"`
-	NZBGetQueueCount  int                      `json:"nzbget_queue_count"`
-	MoviesByTMDB      map[int]ArrItemStatus    `json:"-"`
-	TVByTMDB          map[int]ArrItemStatus    `json:"-"`
-	QueueProblems     []QueueProblem           `json:"queue_problems,omitempty"`
-	HealthIssues      []HealthIssue            `json:"health_issues,omitempty"`
-	MissingMovies     []ArrItemStatus          `json:"missing_movies,omitempty"`
-	MissingSeries     []ArrItemStatus          `json:"missing_series,omitempty"`
 }
 
 // AudioStreamInfo describes one audio stream parsed from ffprobe.
@@ -550,7 +430,7 @@ type AuditRun struct {
 type AuditFinding struct {
 	ID         string         `json:"id"`
 	RunID      string         `json:"run_id"`
-	Category   string         `json:"category"` // transcode | nzbget | sonarr | radarr | plex | system
+	Category   string         `json:"category"` // library | usenet | transcode | subtitles | integrity | system
 	Severity   string         `json:"severity"` // critical | warning | info
 	Title      string         `json:"title"`
 	Detail     string         `json:"detail"`
@@ -602,18 +482,6 @@ type SettingView struct {
 type IntegrationConfig struct {
 	TMDBAPIKey           string
 	TMDBRegion           string
-	PlexURL              string
-	PlexToken            string
-	PlexWebURL           string
-	SonarrURL            string
-	SonarrAPIKey         string
-	SonarrWebURL         string
-	RadarrURL            string
-	RadarrAPIKey         string
-	RadarrWebURL         string
-	NZBGetURL            string
-	NZBGetUsername       string
-	NZBGetPassword       string
 	GeminiAPIKey         string
 	GeminiModel          string
 	MediaRoot            string
@@ -623,6 +491,8 @@ type IntegrationConfig struct {
 	TranscodeConcurrency int
 	TranscodeKeepBackup  bool
 	NewznabIndexersJSON  string
+	UsenetSpeedLimitKBPS int64
+	UsenetServersJSON    string
 }
 
 // NewznabIndexer represents a configured Usenet Newznab indexer.
@@ -898,15 +768,37 @@ type UserUIPrefs struct {
 
 // TrailerInfo is returned by GET /api/media/trailer (cached 30 days in core.discover_cache).
 type TrailerInfo struct {
-	MediaType   string `json:"media_type"`
-	TMDBID      int    `json:"tmdb_id"`
-	TrailerKey  string `json:"trailer_key"`
-	TrailerName string `json:"trailer_name,omitempty"`
-	EmbedURL    string `json:"embed_url,omitempty"`
+	MediaType         string               `json:"media_type"`
+	TMDBID            int                  `json:"tmdb_id"`
+	TrailerKey        string               `json:"trailer_key"`
+	TrailerName       string               `json:"trailer_name,omitempty"`
+	EmbedURL          string               `json:"embed_url,omitempty"`
+	StreamURL         string               `json:"stream_url,omitempty"`
+	Width             int                  `json:"width,omitempty"`
+	Height            int                  `json:"height,omitempty"`
+	WatchProviders    []WatchProviderBadge `json:"watch_providers,omitempty"`
+	AvailabilityLabel string               `json:"availability_label,omitempty"`
 }
 
 // GenreLibraryRow groups local movies/TV shows under a top user library genre on Home.
 type GenreLibraryRow struct {
 	Genre string              `json:"genre"`
 	Items []CinemaLibraryItem `json:"items"`
+}
+
+// HomeOverview is the unified response for GET /api/home and GET /api/tv/home.
+type HomeOverview struct {
+	ContinueWatching  []ContinueWatchingItem `json:"continue_watching"`
+	PopularUnwatched  []CinemaLibraryItem    `json:"popular_unwatched"`
+	PopularDiscover   []DiscoverItem         `json:"popular_discover"`
+	RecentMovies      []CinemaLibraryItem    `json:"recent_movies"`
+	RecentTV          []TVShowGroup          `json:"recent_tv"`
+	TopRated          []CinemaLibraryItem    `json:"top_rated"`
+	GenreRows         []GenreLibraryRow      `json:"genre_rows"`
+	MoviesTotal       int                    `json:"movies_total"`
+	ShowsTotal        int                    `json:"shows_total"`
+	Activities        []DownloadActivity     `json:"activities"`
+	WatchlistReady    []WatchlistItem        `json:"watchlist_ready"`
+	WatchlistUpcoming []WatchlistItem        `json:"watchlist_upcoming"`
+	QuickPicks        []DiscoverItem         `json:"quick_picks"`
 }

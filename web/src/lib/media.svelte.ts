@@ -20,12 +20,34 @@ export interface LibraryGenreStat {
 
 export interface DiscoverMetaResponse {
   tmdb_configured: boolean;
+  usenet_configured?: boolean;
+  newznab_configured?: boolean;
   region: string;
   providers: StreamingProvider[];
   movie_genres: Genre[];
   tv_genres: Genre[];
   library_movie_genres?: LibraryGenreStat[];
   library_tv_genres?: LibraryGenreStat[];
+}
+
+export interface InteractiveRelease {
+  guid: string;
+  title: string;
+  indexer: string;
+  indexer_name?: string;
+  nzb_url: string;
+  size_bytes: number;
+  age_days: number;
+  pub_date?: string;
+  resolution: string;
+  codec: string;
+  audio: string;
+  hdr: boolean;
+  score: number;
+  score_breakdown: string[];
+  rejected: boolean;
+  rejected_reasons?: string[];
+  is_blocklisted: boolean;
 }
 
 export interface LibraryScanStatus {
@@ -70,17 +92,32 @@ export interface DiscoverResult {
   items: DiscoverItem[];
 }
 
-export interface ArrOptions {
-  service: string;
-  configured: boolean;
-  quality_profiles: { id: number; name: string }[];
-  root_folders: { id: number; path: string; free_space: number }[];
-}
-
 export interface CastMember {
+  id?: number;
   name: string;
   character?: string;
   profile_url?: string;
+}
+
+export interface PersonProfile {
+  id: number;
+  name: string;
+  profile_url?: string;
+}
+
+export interface PersonCreditsResponse {
+  person: PersonProfile;
+  library_movies: CinemaLibraryItem[];
+  library_shows: TVShowGroup[];
+  discover_items: DiscoverItem[];
+}
+
+export interface TrailerStreamMeta {
+  key: string;
+  available: boolean;
+  stream_url?: string;
+  width?: number;
+  height?: number;
 }
 
 export interface UserUIPrefs {
@@ -90,12 +127,223 @@ export interface UserUIPrefs {
   grid_columns: number;
 }
 
+export interface WatchProviderBadge {
+  id: number;
+  name: string;
+  logo_url?: string;
+  category: string;
+}
+
 export interface TrailerInfo {
   media_type: 'movie' | 'tv';
   tmdb_id: number;
   trailer_key: string;
   trailer_name?: string;
   embed_url?: string;
+  stream_url?: string;
+  width?: number;
+  height?: number;
+  watch_providers?: WatchProviderBadge[];
+  availability_label?: string;
+}
+
+export interface CinemaTheme {
+  id: string;
+  name: string;
+  swatch: string;
+  bg: string;
+  topbar: string;
+  subbar: string;
+  surface: string;
+  card: string;
+  cardBorder: string;
+  cardFocusBg: string;
+  accent: string;
+  accentSoft: string;
+  focus: string;
+}
+
+export const CINEMA_THEMES: CinemaTheme[] = [
+  {
+    id: 'midnight',
+    name: 'Midnight Violet',
+    swatch: '#7c3aed',
+    bg: '#070b14',
+    topbar: '#050812',
+    subbar: '#0b1120',
+    surface: '#0b1120',
+    card: '#111827',
+    cardBorder: '#1e293b',
+    cardFocusBg: '#1e293b',
+    accent: '#7c3aed',
+    accentSoft: '#2e1065',
+    focus: '#38bdf8'
+  },
+  {
+    id: 'obsidian',
+    name: 'Obsidian Gold',
+    swatch: '#d97706',
+    bg: '#09090b',
+    topbar: '#050506',
+    subbar: '#111114',
+    surface: '#111114',
+    card: '#18181b',
+    cardBorder: '#27272a',
+    cardFocusBg: '#27272a',
+    accent: '#d97706',
+    accentSoft: '#451a03',
+    focus: '#fbbf24'
+  },
+  {
+    id: 'ocean',
+    name: 'Deep Ocean',
+    swatch: '#0891b2',
+    bg: '#040d16',
+    topbar: '#020810',
+    subbar: '#071524',
+    surface: '#081829',
+    card: '#0c2238',
+    cardBorder: '#163554',
+    cardFocusBg: '#14324f',
+    accent: '#0891b2',
+    accentSoft: '#083344',
+    focus: '#38bdf8'
+  },
+  {
+    id: 'crimson',
+    name: 'Crimson Cinema',
+    swatch: '#e11d48',
+    bg: '#0d0609',
+    topbar: '#080305',
+    subbar: '#160a0f',
+    surface: '#160a0f',
+    card: '#210f17',
+    cardBorder: '#3b1827',
+    cardFocusBg: '#361624',
+    accent: '#e11d48',
+    accentSoft: '#4c0519',
+    focus: '#fb7185'
+  },
+  {
+    id: 'emerald',
+    name: 'Emerald Noir',
+    swatch: '#059669',
+    bg: '#050e0b',
+    topbar: '#030806',
+    subbar: '#091813',
+    surface: '#091813',
+    card: '#0f241d',
+    cardBorder: '#1b3a30',
+    cardFocusBg: '#18362c',
+    accent: '#059669',
+    accentSoft: '#022c22',
+    focus: '#34d399'
+  },
+  {
+    id: 'oled',
+    name: 'OLED Pitch Black',
+    swatch: '#3b82f6',
+    bg: '#000000',
+    topbar: '#000000',
+    subbar: '#07090e',
+    surface: '#06080c',
+    card: '#0d1117',
+    cardBorder: '#1f2937',
+    cardFocusBg: '#161f2e',
+    accent: '#2563eb',
+    accentSoft: '#172554',
+    focus: '#60a5fa'
+  }
+];
+
+const TMDB_IMG_RE = /^https:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|original)(\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))$/i;
+
+/**
+ * Rewrites TMDB CDN URLs to our Unraid local LAN image cache proxy at the optimal resolution
+ * (e.g. w185 for TV grid tiles -> 7x smaller decode, ~1-2ms LAN load even when WebView HTTP cache is off).
+ */
+export function tmdbImageUrl(
+  rawUrl: string | undefined | null,
+  size: 'w185' | 'w342' | 'w500' | 'w780' | 'w1280' = 'w185',
+  tvToken = ''
+): string {
+  if (!rawUrl) return '';
+  const m = TMDB_IMG_RE.exec(rawUrl.trim());
+  if (!m) return rawUrl;
+  const qs = `size=${size}&path=${encodeURIComponent(m[1])}${tvToken ? `&tv_token=${encodeURIComponent(tvToken)}` : ''}`;
+  return `/api/media/img?${qs}`;
+}
+
+// In-memory LRU Blob URL image cache (bypasses Android WebView LOAD_NO_CACHE so w185 posters
+// never round-trip over Cloudflare Tunnel twice when switching tabs or scrolling virtualized rows).
+const IMG_BLOB_MAX = 180;
+const imgBlobCache = new Map<string, string>();
+const imgInflight = new Map<string, Promise<string>>();
+
+function fetchCachedBlobUrl(url: string): Promise<string> {
+  const hit = imgBlobCache.get(url);
+  if (hit) {
+    // Refresh LRU position
+    imgBlobCache.delete(url);
+    imgBlobCache.set(url, hit);
+    return Promise.resolve(hit);
+  }
+  const existing = imgInflight.get(url);
+  if (existing) return existing;
+
+  const p = fetch(url)
+    .then((res) => (res.ok ? res.blob() : null))
+    .then((blob) => {
+      imgInflight.delete(url);
+      if (!blob) return url;
+      const objUrl = URL.createObjectURL(blob);
+      imgBlobCache.set(url, objUrl);
+      while (imgBlobCache.size > IMG_BLOB_MAX) {
+        const oldestKey = imgBlobCache.keys().next().value;
+        if (!oldestKey) break;
+        const oldUrl = imgBlobCache.get(oldestKey);
+        imgBlobCache.delete(oldestKey);
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+      }
+      return objUrl;
+    })
+    .catch(() => {
+      imgInflight.delete(url);
+      return url;
+    });
+  imgInflight.set(url, p);
+  return p;
+}
+
+/** Svelte action: loads an image through the in-memory Blob LRU cache so WebView LOAD_NO_CACHE never refetches it. */
+export function cachedImg(node: HTMLImageElement, url: string) {
+  let currentUrl = '';
+  let alive = true;
+
+  function apply(nextUrl: string) {
+    if (!nextUrl || nextUrl === currentUrl) return;
+    currentUrl = nextUrl;
+    const hit = imgBlobCache.get(nextUrl);
+    if (hit) {
+      node.src = hit;
+      return;
+    }
+    void fetchCachedBlobUrl(nextUrl).then((resolved) => {
+      if (alive && currentUrl === nextUrl) {
+        node.src = resolved;
+      }
+    });
+  }
+
+  apply(url);
+  return {
+    update(nextUrl: string) {
+      apply(nextUrl);
+    },
+    destroy() {
+      alive = false;
+    }
+  };
 }
 
 export interface GenreLibraryRow {
@@ -153,12 +401,12 @@ export interface TitleDetails {
   director?: string;
   cast?: CastMember[];
   similar?: DiscoverItem[];
-  watch_providers?: { id: number; name: string; logo_url?: string; category: string }[];
+  watch_providers?: WatchProviderBadge[];
+  availability_label?: string;
   local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
   local_detail?: string;
   can_request: boolean;
   request_service?: string;
-  arr_options?: ArrOptions;
   trailer_key?: string;
   trailer_name?: string;
   trailer_embed_url?: string;
@@ -246,7 +494,7 @@ export interface DownloadActivity {
   title: string;
   year: number;
   poster_url?: string;
-  stage: 'searching' | 'downloading' | 'unpacking' | 'transcoding' | 'moving' | 'ready' | 'failed';
+  stage: 'searching' | 'downloading' | 'unpacking' | 'transcoding' | 'moving' | 'ready' | 'failed' | 'cancelled';
   progress_pct: number;
   speed_bps: number;
   eta_seconds: number;
@@ -575,7 +823,9 @@ class MediaStore {
   me = $state<MeResponse | null>(null);
   transcodeBadge = $state(0);
   auditBadge = $state(0);
+  downloadsBadge = $state(0);
   activities = $state<DownloadActivity[]>([]);
+  activitiesLoaded = $state(false);
   readyToast = $state<ReadyToast | null>(null);
   libraryScan = $state<LibraryScanStatus | null>(null);
   uiPrefs = $state<UserUIPrefs>({
@@ -614,7 +864,9 @@ class MediaStore {
   }
 
   get activeDownloads(): DownloadActivity[] {
-    return this.activities.filter((a) => a.stage !== 'ready' && a.stage !== 'failed');
+    return this.activities.filter(
+      (a) => a.stage !== 'ready' && a.stage !== 'failed' && a.stage !== 'cancelled'
+    );
   }
 
   async refresh(): Promise<void> {
@@ -721,9 +973,24 @@ class MediaStore {
   async refreshActivities(): Promise<void> {
     try {
       const res = await apiFetch<{ activities: DownloadActivity[] }>('/api/activities');
-      this.activities = res.activities || [];
+      this.activities = (res.activities || []).filter((a) => a.stage !== 'cancelled');
+      this.activitiesLoaded = true;
     } catch {
       // ignore
+    }
+  }
+
+  async dismissActivity(id: string): Promise<void> {
+    this.activities = this.activities.filter((a) => a.id !== id);
+    this.activitiesLoaded = true;
+    if (this.readyToast?.activity_id === id) {
+      this.readyToast = null;
+    }
+    try {
+      await apiFetch(`/api/activities/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch {
+      // Refresh if backend rejected for a non-404 reason
+      void this.refreshActivities();
     }
   }
 
@@ -741,6 +1008,12 @@ class MediaStore {
     try {
       const au = await apiFetch<{ run: AuditRun | null }>('/api/audit/latest');
       this.auditBadge = au.run?.critical_count || 0;
+    } catch {
+      // ignore
+    }
+    try {
+      const us = await apiFetch<{ active_jobs?: number; queued_jobs?: number }>('/api/usenet/status');
+      this.downloadsBadge = (us.active_jobs || 0) + (us.queued_jobs || 0);
     } catch {
       // ignore
     }
@@ -766,13 +1039,34 @@ class MediaStore {
       if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
         void this.refreshBadges();
       }
+      if (msg.type === 'usenet_queue_update' && msg.data && typeof msg.data === 'object') {
+        const payload = msg.data as { stats?: { active_jobs?: number; queued_jobs?: number } };
+        if (payload.stats) {
+          this.downloadsBadge = (payload.stats.active_jobs || 0) + (payload.stats.queued_jobs || 0);
+        }
+      }
       if (msg.type === 'activity.updated' && msg.data && typeof msg.data === 'object') {
         const act = msg.data as DownloadActivity;
-        const idx = this.activities.findIndex((a) => a.id === act.id);
-        if (idx >= 0) {
-          this.activities = this.activities.map((a) => (a.id === act.id ? act : a));
+        this.activitiesLoaded = true;
+        if (act.stage === 'cancelled') {
+          this.activities = this.activities.filter((a) => a.id !== act.id);
         } else {
-          this.activities = [act, ...this.activities];
+          const idx = this.activities.findIndex((a) => a.id === act.id);
+          if (idx >= 0) {
+            this.activities = this.activities.map((a) => (a.id === act.id ? act : a));
+          } else {
+            this.activities = [act, ...this.activities];
+          }
+        }
+      }
+      if (msg.type === 'activity.deleted' && msg.data && typeof msg.data === 'object') {
+        const id = (msg.data as { id?: string }).id;
+        if (id) {
+          this.activitiesLoaded = true;
+          this.activities = this.activities.filter((a) => a.id !== id);
+          if (this.readyToast?.activity_id === id) {
+            this.readyToast = null;
+          }
         }
       }
       if (msg.type === 'activity.ready' && msg.data && typeof msg.data === 'object') {
@@ -814,6 +1108,9 @@ class DiscoverClientCache {
   private results = new Map<string, CacheBox<DiscoverResult>>();
   private details = new Map<string, CacheBox<TitleDetails>>();
   private trailers = new Map<string, CacheBox<TrailerInfo>>();
+  private trailerStreams = new Map<string, CacheBox<TrailerStreamMeta>>();
+  private persons = new Map<string, CacheBox<PersonCreditsResponse>>();
+  private nzbReleases = new Map<string, CacheBox<InteractiveRelease[]>>();
   private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
 
   getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
@@ -863,10 +1160,56 @@ class DiscoverClientCache {
     this.trailers.set(key, { data, fetchedAt: Date.now() });
   }
 
+  getTrailerStream(ytKey: string): TrailerStreamMeta | null {
+    const hit = this.trailerStreams.get(ytKey);
+    if (!hit) return null;
+    // Cached stream metadata valid for 2 hours client-side
+    if (Date.now() - hit.fetchedAt > 2 * 60 * 60 * 1000) {
+      this.trailerStreams.delete(ytKey);
+      return null;
+    }
+    return hit.data;
+  }
+
+  setTrailerStream(ytKey: string, data: TrailerStreamMeta): void {
+    this.trailerStreams.set(ytKey, { data, fetchedAt: Date.now() });
+  }
+
+  getPerson(key: string): { data: PersonCreditsResponse; stale: boolean } | null {
+    const hit = this.persons.get(key);
+    if (!hit) return null;
+    return {
+      data: hit.data,
+      stale: Date.now() - hit.fetchedAt > DISCOVER_CLIENT_SWR_MS
+    };
+  }
+
+  setPerson(key: string, data: PersonCreditsResponse): void {
+    this.persons.set(key, { data, fetchedAt: Date.now() });
+  }
+
+  getNZBReleases(key: string): InteractiveRelease[] | null {
+    const hit = this.nzbReleases.get(key);
+    if (!hit) return null;
+    // Short 3-minute frontend cache so hovering/reopening doesn't hammer indexers
+    if (Date.now() - hit.fetchedAt > 3 * 60 * 1000) {
+      this.nzbReleases.delete(key);
+      return null;
+    }
+    return hit.data;
+  }
+
+  setNZBReleases(key: string, data: InteractiveRelease[]): void {
+    this.nzbReleases.set(key, { data, fetchedAt: Date.now() });
+  }
+
   clear(): void {
     this.results.clear();
     this.details.clear();
     this.trailers.clear();
+    this.trailerStreams.clear();
+    this.persons.clear();
+    this.nzbReleases.clear();
     this.metaBox = null;
   }
 }

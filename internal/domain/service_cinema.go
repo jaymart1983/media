@@ -1,12 +1,15 @@
 package domain
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func (s *Service) registerCinemaRoutes(
@@ -25,8 +28,12 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/library/scan/status", reqCinemaAuth(s.handleLibraryScanStatus))
 	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
 
-	// Fast 30-day cached YouTube trailer lookup + persisted UI preferences (/tv & Web/PWA)
+	// Fast 30-day cached YouTube trailer lookup + native on-the-fly trailer streaming + LAN image cache + actor credits
 	mux.Handle("GET /api/media/trailer", reqCinemaAuth(s.handleMediaTrailer))
+	mux.Handle("GET /api/media/trailer/resolve", reqCinemaAuth(s.handleMediaTrailerResolve))
+	mux.Handle("GET /api/media/trailer/stream", reqCinemaAuth(s.handleMediaTrailerStream))
+	mux.Handle("GET /api/media/img", reqCinemaAuth(s.handleTMDBImageProxy))
+	mux.Handle("GET /api/discover/person", reqCinemaAuth(s.handleDiscoverPerson))
 	mux.Handle("GET /api/ui-prefs", reqCinemaAuth(s.handleGetUIPrefs))
 	mux.Handle("PUT /api/ui-prefs", reqCinemaAuth(s.handlePutUIPrefs))
 
@@ -36,16 +43,62 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("DELETE /api/watchlist/{id}", reqCinemaAuth(s.handleDeleteWatchlist))
 	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
 
-	// Direct Download & Live Activity Pipeline (Newznab + NZBGet, fallback to *arr)
+	// Direct Download & Live Activity Pipeline (100% Built-in Native Usenet Engine)
 	mux.Handle("GET /api/activities", reqCinemaAuth(s.handleListActivities))
+	mux.Handle("DELETE /api/activities/{id}", reqAuth(s.handleDeleteActivity))
 	mux.Handle("POST /api/downloads", reqCinemaAuth(s.handleStartDownload))
-	mux.Handle("GET /api/newznab/search", reqAuth(s.handleNewznabSearch))
+	mux.Handle("GET /api/newznab/search", reqAuth(s.handleInteractiveNewznabSearch))
 
 	// Admin Newznab Indexers CRUD (AES-256-GCM encrypted in core.newznab_indexers)
 	mux.Handle("GET /api/settings/newznab", reqAuth(s.handleListNewznabIndexers))
 	mux.Handle("POST /api/settings/newznab", reqAdmin(s.handleUpsertNewznabIndexer))
 	mux.Handle("DELETE /api/settings/newznab/{id}", reqAdmin(s.handleDeleteNewznabIndexer))
 	mux.Handle("POST /api/settings/newznab/test", reqAdmin(s.handleTestNewznabIndexers))
+}
+
+func (s *Service) invalidateLibraryCache() {
+	s.libCacheMu.Lock()
+	s.libCacheAt = time.Time{}
+	s.libMoviesSnap = nil
+	s.libTVEpsSnap = nil
+	s.libCacheMu.Unlock()
+}
+
+// loadCachedLibrarySnapshot returns copies of all movies & TV episodes from a 30s in-memory cache
+// so parallel /api/tv/home + /api/library loads don't query 35,000 Postgres rows twice.
+func (s *Service) loadCachedLibrarySnapshot(ctx context.Context) ([]CinemaLibraryItem, []CinemaLibraryItem, error) {
+	now := time.Now()
+	s.libCacheMu.RLock()
+	if !s.libCacheAt.IsZero() && now.Sub(s.libCacheAt) < 30*time.Second && s.libMoviesSnap != nil {
+		moviesCopy := make([]CinemaLibraryItem, len(s.libMoviesSnap))
+		copy(moviesCopy, s.libMoviesSnap)
+		tvCopy := make([]CinemaLibraryItem, len(s.libTVEpsSnap))
+		copy(tvCopy, s.libTVEpsSnap)
+		s.libCacheMu.RUnlock()
+		return moviesCopy, tvCopy, nil
+	}
+	s.libCacheMu.RUnlock()
+
+	movies, err := s.store.ListLibraryItems(ctx, "movie", "", 10000)
+	if err != nil {
+		return nil, nil, err
+	}
+	tvEps, err := s.store.ListLibraryItems(ctx, "tv", "", 25000)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	s.libCacheMu.Lock()
+	s.libMoviesSnap = append([]CinemaLibraryItem(nil), movies...)
+	s.libTVEpsSnap = append([]CinemaLibraryItem(nil), tvEps...)
+	s.libCacheAt = time.Now()
+	s.libCacheMu.Unlock()
+
+	moviesCopy := make([]CinemaLibraryItem, len(movies))
+	copy(moviesCopy, movies)
+	tvCopy := make([]CinemaLibraryItem, len(tvEps))
+	copy(tvCopy, tvEps)
+	return moviesCopy, tvCopy, nil
 }
 
 func (s *Service) loadWatchProgressMap(r *http.Request) map[string]WatchProgress {
@@ -92,12 +145,64 @@ func attachWatchProgressToShows(shows []TVShowGroup, wpMap map[string]WatchProgr
 	}
 }
 
+func isWatchCompleted(wp *WatchProgress, fallbackDur float64) bool {
+	if wp == nil {
+		return false
+	}
+	if wp.Completed {
+		return true
+	}
+	dur := wp.DurationSec
+	if dur <= 0 {
+		dur = fallbackDur
+	}
+	return dur > 0 && (wp.PositionSec/dur) >= 0.92
+}
+
+func interleaveDiscoverLists(primary, secondary, fallback []DiscoverItem, limit int) []DiscoverItem {
+	out := make([]DiscoverItem, 0, limit)
+	seen := make(map[string]bool, limit*2)
+	add := func(it DiscoverItem) bool {
+		if len(out) >= limit {
+			return false
+		}
+		if it.TMDBID <= 0 {
+			return true
+		}
+		key := strings.ToLower(it.MediaType) + ":" + strconv.Itoa(it.TMDBID)
+		if seen[key] {
+			return true
+		}
+		seen[key] = true
+		out = append(out, it)
+		return len(out) < limit
+	}
+
+	maxLen := len(primary)
+	if len(secondary) > maxLen {
+		maxLen = len(secondary)
+	}
+	for i := 0; i < maxLen && len(out) < limit; i++ {
+		if i < len(primary) && !add(primary[i]) {
+			break
+		}
+		if i < len(secondary) && !add(secondary[i]) {
+			break
+		}
+	}
+	for _, it := range fallback {
+		if !add(it) {
+			break
+		}
+	}
+	return out
+}
+
 func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	wpMap := s.loadWatchProgressMap(r)
-	allMovies, _ := s.store.ListLibraryItems(ctx, "movie", "", 10000)
+	allMovies, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
 	attachWatchProgressToItems(allMovies, wpMap)
-	tvEps, _ := s.store.ListLibraryItems(ctx, "tv", "", 25000)
 	attachWatchProgressToItems(tvEps, wpMap)
 	allShows := GroupTVShows(tvEps)
 	attachWatchProgressToShows(allShows, wpMap)
@@ -111,37 +216,112 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		recentTV = recentTV[:48]
 	}
 
-	// Top Rated in Your Library (combining movies + representative first episode of each TV show)
+	// Top Rated in Your Library + Popular Unwatched (grouped once per movie / once per TV show)
 	ratedPool := make([]CinemaLibraryItem, 0, len(allMovies)+len(allShows))
-	ratedPool = append(ratedPool, allMovies...)
-	for _, sh := range allShows {
-		if len(sh.Seasons) > 0 && len(sh.Seasons[0].Episodes) > 0 {
-			rep := sh.Seasons[0].Episodes[0]
-			rep.VoteAverage = sh.VoteAverage
-			if rep.PosterURL == "" {
-				rep.PosterURL = sh.PosterURL
-			}
-			if rep.BackdropURL == "" {
-				rep.BackdropURL = sh.BackdropURL
-			}
-			if rep.TrailerKey == "" {
-				rep.TrailerKey = sh.TrailerKey
-			}
-			if len(rep.Genres) == 0 {
-				rep.Genres = sh.Genres
-			}
-			ratedPool = append(ratedPool, rep)
+	unwatchedPool := make([]CinemaLibraryItem, 0, len(allMovies)+len(allShows))
+
+	for _, m := range allMovies {
+		ratedPool = append(ratedPool, m)
+		if !isWatchCompleted(m.WatchProgress, m.DurationSec) {
+			unwatchedPool = append(unwatchedPool, m)
 		}
 	}
-	sort.Slice(ratedPool, func(i, j int) bool {
-		if ratedPool[i].VoteAverage != ratedPool[j].VoteAverage {
-			return ratedPool[i].VoteAverage > ratedPool[j].VoteAverage
+
+	for _, sh := range allShows {
+		if len(sh.Seasons) == 0 || len(sh.Seasons[0].Episodes) == 0 {
+			continue
 		}
-		return ratedPool[i].AddedAt.After(ratedPool[j].AddedAt)
-	})
+		rep := sh.Seasons[0].Episodes[0]
+		rep.VoteAverage = sh.VoteAverage
+		if rep.PosterURL == "" {
+			rep.PosterURL = sh.PosterURL
+		}
+		if rep.BackdropURL == "" {
+			rep.BackdropURL = sh.BackdropURL
+		}
+		if rep.TrailerKey == "" {
+			rep.TrailerKey = sh.TrailerKey
+		}
+		if len(rep.Genres) == 0 {
+			rep.Genres = sh.Genres
+		}
+		if sh.LatestAdded.After(rep.AddedAt) {
+			rep.AddedAt = sh.LatestAdded
+		}
+		ratedPool = append(ratedPool, rep)
+
+		// Include the TV series once if at least one episode is unwatched / not completed (< 92%).
+		var bestInProgress *CinemaLibraryItem
+		var firstUnwatched *CinemaLibraryItem
+		for sei := range sh.Seasons {
+			for ei := range sh.Seasons[sei].Episodes {
+				ep := sh.Seasons[sei].Episodes[ei]
+				if isWatchCompleted(ep.WatchProgress, ep.DurationSec) {
+					continue
+				}
+				if firstUnwatched == nil {
+					epCopy := ep
+					firstUnwatched = &epCopy
+				}
+				if ep.WatchProgress != nil && ep.WatchProgress.PositionSec >= 10 {
+					if bestInProgress == nil || ep.WatchProgress.UpdatedAt.After(bestInProgress.WatchProgress.UpdatedAt) {
+						epCopy := ep
+						bestInProgress = &epCopy
+					}
+				}
+			}
+		}
+		chosen := bestInProgress
+		if chosen == nil {
+			chosen = firstUnwatched
+		}
+		if chosen != nil {
+			item := *chosen
+			item.VoteAverage = sh.VoteAverage
+			if sh.PosterURL != "" {
+				item.PosterURL = sh.PosterURL
+			}
+			if sh.BackdropURL != "" {
+				item.BackdropURL = sh.BackdropURL
+			}
+			if item.TrailerKey == "" {
+				item.TrailerKey = sh.TrailerKey
+			}
+			if len(item.Genres) == 0 {
+				item.Genres = sh.Genres
+			}
+			if item.Overview == "" {
+				item.Overview = sh.Overview
+			}
+			if sh.LatestAdded.After(item.AddedAt) {
+				item.AddedAt = sh.LatestAdded
+			}
+			unwatchedPool = append(unwatchedPool, item)
+		}
+	}
+
+	sortByRatingAdded := func(items []CinemaLibraryItem) {
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].VoteAverage != items[j].VoteAverage {
+				return items[i].VoteAverage > items[j].VoteAverage
+			}
+			if !items[i].AddedAt.Equal(items[j].AddedAt) {
+				return items[i].AddedAt.After(items[j].AddedAt)
+			}
+			return items[i].Title < items[j].Title
+		})
+	}
+
+	sortByRatingAdded(ratedPool)
 	topRated := ratedPool
 	if len(topRated) > 24 {
 		topRated = topRated[:24]
+	}
+
+	sortByRatingAdded(unwatchedPool)
+	popularUnwatched := unwatchedPool
+	if len(popularUnwatched) > 24 {
+		popularUnwatched = popularUnwatched[:24]
 	}
 
 	// Dynamic Genre Rows from user's top library genres
@@ -194,24 +374,36 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Quick picks: trending titles from persistent Discover SWR cache (instant, zero live blocking)
-	var quickPicks []DiscoverItem
-	if s.catalog.Configured(ctx) {
-		var (
-			res *DiscoverResult
-			err error
-		)
-		if s.discoverCache != nil {
-			res, err = s.discoverCache.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1})
-		} else {
-			res, err = s.catalog.Discover(ctx, DiscoverQuery{Section: "trending", Page: 1})
+	// Curated Popular on Discover + Quick Picks directly from pre-warmed core.discover_cache
+	// (ZERO live TMDB blocking calls on Home load!).
+	popularDiscover := make([]DiscoverItem, 0)
+	quickPicks := make([]DiscoverItem, 0)
+	if s.catalog != nil && s.catalog.Configured(ctx) && s.discoverCache != nil {
+		region := "US"
+		if s.resolver != nil {
+			if reg := strings.ToUpper(strings.TrimSpace(s.resolver.Resolve(ctx).TMDBRegion)); reg != "" {
+				region = reg
+			}
 		}
-		if err == nil && res != nil {
-			s.enrichDiscoverItems(ctx, res.Items)
-			if len(res.Items) > 10 {
-				quickPicks = res.Items[:10]
-			} else {
-				quickPicks = res.Items
+		var movieItems, tvItems, trendingItems []DiscoverItem
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: region, Page: 1}); ok && res != nil {
+			movieItems = res.Items
+		}
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{MediaType: "tv", ReleaseFilter: "current", Region: region, Page: 1}); ok && res != nil {
+			tvItems = res.Items
+		}
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{Section: "trending", Region: region, Page: 1}); ok && res != nil {
+			trendingItems = res.Items
+		}
+
+		popularDiscover = interleaveDiscoverLists(movieItems, tvItems, trendingItems, 24)
+		s.enrichDiscoverItems(ctx, popularDiscover)
+
+		if len(trendingItems) > 0 {
+			quickPicks = append(quickPicks, trendingItems...)
+			s.enrichDiscoverItems(ctx, quickPicks)
+			if len(quickPicks) > 10 {
+				quickPicks = quickPicks[:10]
 			}
 		}
 	}
@@ -248,18 +440,20 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"continue_watching":  continueWatching,
-		"recent_movies":      recentMovies,
-		"recent_tv":          recentTV,
-		"top_rated":          topRated,
-		"genre_rows":         genreRows,
-		"movies_total":       len(allMovies),
-		"shows_total":        len(allShows),
-		"activities":         activities,
-		"watchlist_ready":    readyWatchlist,
-		"watchlist_upcoming": upcomingWatchlist,
-		"quick_picks":        quickPicks,
+	writeJSON(w, http.StatusOK, HomeOverview{
+		ContinueWatching:  continueWatching,
+		PopularUnwatched:  popularUnwatched,
+		PopularDiscover:   popularDiscover,
+		RecentMovies:      recentMovies,
+		RecentTV:          recentTV,
+		TopRated:          topRated,
+		GenreRows:         genreRows,
+		MoviesTotal:       len(allMovies),
+		ShowsTotal:        len(allShows),
+		Activities:        activities,
+		WatchlistReady:    readyWatchlist,
+		WatchlistUpcoming: upcomingWatchlist,
+		QuickPicks:        quickPicks,
 	})
 }
 
@@ -273,6 +467,7 @@ func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "valid tmdb_id required")
 		return
 	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
 	if s.discoverCache != nil {
 		info, err := s.discoverCache.Trailer(r.Context(), mediaType, tmdbID)
 		if err != nil {
@@ -283,6 +478,176 @@ func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, TrailerInfo{MediaType: mediaType, TMDBID: tmdbID})
+}
+
+func (s *Service) handleMediaTrailerResolve(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if !rxYouTubeKey.MatchString(key) {
+		writeJSONError(w, http.StatusBadRequest, "valid youtube trailer key required")
+		return
+	}
+	if s.trailerStream == nil || !s.trailerStream.Available() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"key":       key,
+			"available": false,
+		})
+		return
+	}
+	res, err := s.trailerStream.Resolve(r.Context(), key)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"key":       key,
+			"available": false,
+		})
+		return
+	}
+	streamURL := "/api/media/trailer/stream?key=" + url.QueryEscape(key)
+	if tok := extractTVToken(r); tok != "" {
+		streamURL += "&tv_token=" + url.QueryEscape(tok)
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"key":        key,
+		"available":  true,
+		"stream_url": streamURL,
+		"width":      res.Width,
+		"height":     res.Height,
+	})
+}
+
+func (s *Service) handleMediaTrailerStream(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimSpace(r.URL.Query().Get("key"))
+	if !rxYouTubeKey.MatchString(key) {
+		writeJSONError(w, http.StatusBadRequest, "valid youtube trailer key required")
+		return
+	}
+	if s.trailerStream == nil || !s.trailerStream.Available() {
+		writeJSONError(w, http.StatusServiceUnavailable, "native trailer streamer unavailable")
+		return
+	}
+	s.trailerStream.Stream(w, r, key)
+}
+
+func (s *Service) handleTMDBImageProxy(w http.ResponseWriter, r *http.Request) {
+	if s.imgCache == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "image cache unavailable")
+		return
+	}
+	size := strings.TrimSpace(r.URL.Query().Get("size"))
+	if size == "" {
+		size = "w185"
+	}
+	imgPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	data, ct, err := s.imgCache.Fetch(r.Context(), size, imgPath)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=2592000, immutable")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Service) handleDiscoverPerson(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	personID, _ := strconv.Atoi(strings.TrimSpace(r.URL.Query().Get("id")))
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if personID <= 0 && name == "" {
+		writeJSONError(w, http.StatusBadRequest, "id or name required")
+		return
+	}
+
+	var credits *PersonCreditsResult
+	if s.discoverCache != nil {
+		credits, _ = s.discoverCache.PersonCredits(ctx, personID, name)
+	}
+	if credits == nil {
+		credits = &PersonCreditsResult{
+			Person: PersonProfile{ID: personID, Name: name},
+			Items:  []DiscoverItem{},
+		}
+	}
+	if credits.Person.Name == "" {
+		credits.Person.Name = name
+	}
+
+	if s.crossRef != nil && len(credits.Items) > 0 {
+		s.crossRef.EnrichItems(credits.Items)
+	}
+
+	// Build sets of TMDB IDs from the actor's filmography to catch ALL library matches
+	// even on movies whose cast_json hasn't been backfilled yet.
+	movieTMDBSet := make(map[int]bool)
+	tvTMDBSet := make(map[int]bool)
+	for _, item := range credits.Items {
+		if item.MediaType == "tv" {
+			tvTMDBSet[item.TMDBID] = true
+		} else {
+			movieTMDBSet[item.TMDBID] = true
+		}
+	}
+
+	normActor := strings.ToLower(strings.TrimSpace(credits.Person.Name))
+	hasCastMatch := func(cast []CastMember) bool {
+		for _, c := range cast {
+			if credits.Person.ID > 0 && c.ID > 0 && c.ID == credits.Person.ID {
+				return true
+			}
+			if normActor != "" && strings.EqualFold(strings.TrimSpace(c.Name), normActor) {
+				return true
+			}
+		}
+		return false
+	}
+
+	wpMap := s.loadWatchProgressMap(r)
+	allMovies, allTVEps, _ := s.loadCachedLibrarySnapshot(ctx)
+	attachWatchProgressToItems(allMovies, wpMap)
+	attachWatchProgressToItems(allTVEps, wpMap)
+	allShows := GroupTVShows(allTVEps)
+	attachWatchProgressToShows(allShows, wpMap)
+
+	libMovies := make([]CinemaLibraryItem, 0)
+	ownedMovieTMDB := make(map[int]bool)
+	for _, m := range allMovies {
+		if (m.TMDBID > 0 && movieTMDBSet[m.TMDBID]) || hasCastMatch(m.Cast) {
+			libMovies = append(libMovies, m)
+			if m.TMDBID > 0 {
+				ownedMovieTMDB[m.TMDBID] = true
+			}
+		}
+	}
+
+	libShows := make([]TVShowGroup, 0)
+	ownedTVTMDB := make(map[int]bool)
+	for _, sh := range allShows {
+		if (sh.TMDBID > 0 && tvTMDBSet[sh.TMDBID]) || hasCastMatch(sh.Cast) {
+			libShows = append(libShows, sh)
+			if sh.TMDBID > 0 {
+				ownedTVTMDB[sh.TMDBID] = true
+			}
+		}
+	}
+
+	discoverOther := make([]DiscoverItem, 0, len(credits.Items))
+	for _, item := range credits.Items {
+		if item.MediaType == "movie" && ownedMovieTMDB[item.TMDBID] {
+			continue
+		}
+		if item.MediaType == "tv" && ownedTVTMDB[item.TMDBID] {
+			continue
+		}
+		discoverOther = append(discoverOther, item)
+	}
+
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"person":         credits.Person,
+		"library_movies": libMovies,
+		"library_shows":  libShows,
+		"discover_items": discoverOther,
+	})
 }
 
 func (s *Service) handleGetUIPrefs(w http.ResponseWriter, r *http.Request) {
@@ -350,19 +715,26 @@ func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	wpMap := s.loadWatchProgressMap(r)
-	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
+	var (
+		movies []CinemaLibraryItem
+		eps    []CinemaLibraryItem
+		err    error
+	)
+	if q == "" {
+		movies, eps, err = s.loadCachedLibrarySnapshot(r.Context())
+	} else {
+		movies, err = s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
+		if err == nil {
+			eps, err = s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
+		}
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	attachWatchProgressToItems(movies, wpMap)
-	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	attachWatchProgressToItems(eps, wpMap)
 	shows := GroupTVShows(eps)
 	attachWatchProgressToShows(shows, wpMap)
@@ -376,9 +748,17 @@ func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	wpMap := s.loadWatchProgressMap(r)
-	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
+	var (
+		movies []CinemaLibraryItem
+		err    error
+	)
+	if q == "" {
+		movies, _, err = s.loadCachedLibrarySnapshot(r.Context())
+	} else {
+		movies, err = s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -391,9 +771,17 @@ func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query().Get("q")
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	wpMap := s.loadWatchProgressMap(r)
-	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
+	var (
+		eps []CinemaLibraryItem
+		err error
+	)
+	if q == "" {
+		_, eps, err = s.loadCachedLibrarySnapshot(r.Context())
+	} else {
+		eps, err = s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
+	}
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -408,6 +796,7 @@ func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleLibraryScanStart(w http.ResponseWriter, r *http.Request) {
+	s.invalidateLibraryCache()
 	force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
 	st, started := s.libScanner.StartScan(force)
 	writeJSON(w, http.StatusAccepted, map[string]any{
@@ -500,6 +889,26 @@ func (s *Service) handleListActivities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"activities": acts})
+}
+
+func (s *Service) handleDeleteActivity(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "activity id required")
+		return
+	}
+	if err := s.pipeline.DismissActivity(r.Context(), id); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "activity not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
 func (s *Service) handleStartDownload(w http.ResponseWriter, r *http.Request) {

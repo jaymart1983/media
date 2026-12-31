@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -22,37 +21,22 @@ type settingSpec struct {
 }
 
 var integrationSettingSpecs = []settingSpec{
-	{Key: "tmdb_api_key", Label: "TMDB API Key or v4 Bearer Token", Group: "Streaming Explorer (TMDB)", EnvVars: []string{"TMDB_API_KEY", "MEDIA_TMDB_API_KEY"}, IsSecret: true, Placeholder: "TMDB v3 API key or v4 JWT Read Access Token"},
-	{Key: "tmdb_region", Label: "Watch Provider Region", Group: "Streaming Explorer (TMDB)", EnvVars: []string{"TMDB_REGION"}, Default: "US", IsSecret: false, Placeholder: "US"},
+	{Key: "tmdb_api_key", Label: "TMDB API Key or v4 Bearer Token", Group: "TMDB API (Discover & Metadata)", EnvVars: []string{"TMDB_API_KEY", "MEDIA_TMDB_API_KEY"}, IsSecret: true, Placeholder: "TMDB v3 API key or v4 JWT Read Access Token"},
+	{Key: "tmdb_region", Label: "Watch Provider Region", Group: "TMDB API (Discover & Metadata)", EnvVars: []string{"TMDB_REGION"}, Default: "US", IsSecret: false, Placeholder: "US"},
 
-	{Key: "plex_url", Label: "Plex Base URL", Group: "Library (Plex)", EnvVars: []string{"PLEX_URL", "MEDIA_PLEX_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:32400"},
-	{Key: "plex_token", Label: "Plex X-Plex-Token", Group: "Library (Plex)", EnvVars: []string{"PLEX_TOKEN", "MEDIA_PLEX_TOKEN"}, IsSecret: true, Placeholder: "Plex token"},
-	{Key: "plex_web_url", Label: "Plex Web UI URL (optional deep links)", Group: "Library (Plex)", EnvVars: []string{"PLEX_WEB_URL"}, IsSecret: false, Placeholder: "https://app.plex.tv"},
+	{Key: "gemini_api_key", Label: "Gemini API Key", Group: "Gemini AI (Audit & Assistant)", EnvVars: []string{"GEMINI_API_KEY", "MEDIA_GEMINI_API_KEY"}, IsSecret: true, Placeholder: "Optional — falls back to deterministic audit"},
+	{Key: "gemini_model", Label: "Gemini Model", Group: "Gemini AI (Audit & Assistant)", EnvVars: []string{"GEMINI_MODEL", "MEDIA_GEMINI_MODEL"}, Default: "gemini-2.5-flash", IsSecret: false, Placeholder: "gemini-2.5-flash"},
 
-	{Key: "radarr_url", Label: "Radarr Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_URL", "MEDIA_RADARR_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:7878"},
-	{Key: "radarr_api_key", Label: "Radarr API Key", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_API_KEY", "MEDIA_RADARR_API_KEY"}, IsSecret: true, Placeholder: "Radarr API key"},
-	{Key: "radarr_web_url", Label: "Radarr Web UI URL (optional deep links)", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"RADARR_WEB_URL"}, IsSecret: false, Placeholder: "http://localhost:7878"},
-
-	{Key: "sonarr_url", Label: "Sonarr Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_URL", "MEDIA_SONARR_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:8989"},
-	{Key: "sonarr_api_key", Label: "Sonarr API Key", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_API_KEY", "MEDIA_SONARR_API_KEY"}, IsSecret: true, Placeholder: "Sonarr API key"},
-	{Key: "sonarr_web_url", Label: "Sonarr Web UI URL (optional deep links)", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"SONARR_WEB_URL"}, IsSecret: false, Placeholder: "http://localhost:8989"},
-
-	{Key: "nzbget_url", Label: "NZBGet Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_URL", "MEDIA_NZBGET_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:6789"},
-	{Key: "nzbget_username", Label: "NZBGet Username", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_USERNAME", "MEDIA_NZBGET_USERNAME"}, IsSecret: false, Placeholder: "nzbget"},
-	{Key: "nzbget_password", Label: "NZBGet Password", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_PASSWORD", "MEDIA_NZBGET_PASSWORD"}, IsSecret: true, Placeholder: "NZBGet password"},
-
-	{Key: "gemini_api_key", Label: "Gemini API Key", Group: "AI Media Audit (Gemini)", EnvVars: []string{"GEMINI_API_KEY", "MEDIA_GEMINI_API_KEY"}, IsSecret: true, Placeholder: "Optional — falls back to deterministic audit"},
-	{Key: "gemini_model", Label: "Gemini Model", Group: "AI Media Audit (Gemini)", EnvVars: []string{"GEMINI_MODEL", "MEDIA_GEMINI_MODEL"}, Default: "gemini-2.5-flash", IsSecret: false, Placeholder: "gemini-2.5-flash"},
-
-	{Key: "media_root", Label: "Media Root Path", Group: "Transcoder Paths & Workers", EnvVars: []string{"MEDIA_ROOT"}, Default: "/media", IsSecret: false, Placeholder: "/media"},
-	{Key: "media_subfolders", Label: "Scan Subfolders (comma-separated)", Group: "Transcoder Paths & Workers", EnvVars: []string{"MEDIA_SUBFOLDERS"}, Default: "", IsSecret: false, Placeholder: "Movies,TV (blank scans all of MEDIA_ROOT)"},
-	{Key: "downloads_root", Label: "NZBGet Downloads Root", Group: "Transcoder Paths & Workers", EnvVars: []string{"DOWNLOADS_ROOT", "MEDIA_DOWNLOADS_ROOT"}, Default: "/downloads", IsSecret: false, Placeholder: "/downloads"},
-	{Key: "transcode_temp_dir", Label: "Transcode Temp Directory", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_TEMP_DIR"}, Default: "/temp", IsSecret: false, Placeholder: "/temp"},
-	{Key: "transcode_concurrency", Label: "Worker Concurrency", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_CONCURRENCY"}, Default: "1", IsSecret: false, Placeholder: "1"},
-	{Key: "transcode_keep_backup", Label: "Keep Original .bak Before Swap", Group: "Transcoder Paths & Workers", EnvVars: []string{"TRANSCODE_KEEP_BACKUP"}, Default: "false", IsSecret: false, Placeholder: "false"},
+	{Key: "media_root", Label: "Media Library Root Path", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"MEDIA_ROOT"}, Default: "/media", IsSecret: false, Placeholder: "/media"},
+	{Key: "media_subfolders", Label: "Scan Subfolders (comma-separated)", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"MEDIA_SUBFOLDERS"}, Default: "", IsSecret: false, Placeholder: "Movies,TV (blank scans all of MEDIA_ROOT)"},
+	{Key: "downloads_root", Label: "Native Usenet Downloads Root", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"DOWNLOADS_ROOT", "MEDIA_DOWNLOADS_ROOT"}, Default: "/downloads", IsSecret: false, Placeholder: "/downloads"},
+	{Key: "transcode_temp_dir", Label: "Transcode Temp Directory", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"TRANSCODE_TEMP_DIR"}, Default: "/temp", IsSecret: false, Placeholder: "/temp"},
+	{Key: "transcode_concurrency", Label: "QSV Worker Concurrency", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"TRANSCODE_CONCURRENCY"}, Default: "1", IsSecret: false, Placeholder: "1"},
+	{Key: "transcode_keep_backup", Label: "Keep Original .bak Before Swap", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"TRANSCODE_KEEP_BACKUP"}, Default: "false", IsSecret: false, Placeholder: "false"},
+	{Key: "usenet_speed_limit_kbps", Label: "Usenet Speed Cap (KB/s, 0=Unlimited)", Group: "Media, Downloads & QSV Paths", EnvVars: []string{"MEDIA_USENET_SPEED_LIMIT_KBPS"}, Default: "0", IsSecret: false, Placeholder: "0"},
 }
 
-// SettingsResolver resolves integration config from env vars and encrypted DB overrides.
+// SettingsResolver resolves native Media config from env vars and encrypted DB overrides.
 type SettingsResolver struct {
 	store Store
 	box   *SecretBox
@@ -144,22 +128,14 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 	}
 
 	keepBackup := strings.EqualFold(get("transcode_keep_backup"), "true") || get("transcode_keep_backup") == "1"
+	speedLimitKBPS, _ := strconv.ParseInt(get("usenet_speed_limit_kbps"), 10, 64)
+	if speedLimitKBPS < 0 {
+		speedLimitKBPS = 0
+	}
 
 	return IntegrationConfig{
 		TMDBAPIKey:           get("tmdb_api_key"),
 		TMDBRegion:           strings.ToUpper(get("tmdb_region")),
-		PlexURL:              strings.TrimRight(get("plex_url"), "/"),
-		PlexToken:            get("plex_token"),
-		PlexWebURL:           strings.TrimRight(get("plex_web_url"), "/"),
-		SonarrURL:            strings.TrimRight(get("sonarr_url"), "/"),
-		SonarrAPIKey:         get("sonarr_api_key"),
-		SonarrWebURL:         strings.TrimRight(get("sonarr_web_url"), "/"),
-		RadarrURL:            strings.TrimRight(get("radarr_url"), "/"),
-		RadarrAPIKey:         get("radarr_api_key"),
-		RadarrWebURL:         strings.TrimRight(get("radarr_web_url"), "/"),
-		NZBGetURL:            strings.TrimRight(get("nzbget_url"), "/"),
-		NZBGetUsername:       get("nzbget_username"),
-		NZBGetPassword:       get("nzbget_password"),
 		GeminiAPIKey:         get("gemini_api_key"),
 		GeminiModel:          get("gemini_model"),
 		MediaRoot:            get("media_root"),
@@ -169,10 +145,12 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 		TranscodeConcurrency: concurrency,
 		TranscodeKeepBackup:  keepBackup,
 		NewznabIndexersJSON:  strings.TrimSpace(os.Getenv("MEDIA_NEWZNAB_INDEXERS_JSON")),
+		UsenetSpeedLimitKBPS: speedLimitKBPS,
+		UsenetServersJSON:    strings.TrimSpace(os.Getenv("MEDIA_USENET_SERVERS_JSON")),
 	}
 }
 
-// MaskedViews returns safe display metadata for every integration setting (never leaking raw secrets).
+// MaskedViews returns safe display metadata for every native setting (never leaking raw secrets).
 func (r *SettingsResolver) MaskedViews(ctx context.Context) []SettingView {
 	dbMap := make(map[string]string)
 	if r != nil && r.store != nil {
@@ -278,7 +256,7 @@ func (r *SettingsResolver) SaveOverrides(ctx context.Context, updates map[string
 	return nil
 }
 
-// IntegrationTestResult reports a live connectivity test for one integration.
+// IntegrationTestResult reports a live connectivity test for one native integration/subsystem.
 type IntegrationTestResult struct {
 	Service    string `json:"service"`
 	Configured bool   `json:"configured"`
@@ -286,7 +264,7 @@ type IntegrationTestResult struct {
 	Message    string `json:"message"`
 }
 
-// TestIntegrations checks connectivity for configured external services.
+// TestIntegrations checks connectivity for TMDB, Gemini AI, and local media/downloads/temp paths.
 func (r *SettingsResolver) TestIntegrations(ctx context.Context, httpClient *http.Client) []IntegrationTestResult {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 8 * time.Second}
@@ -325,83 +303,55 @@ func (r *SettingsResolver) TestIntegrations(ctx context.Context, httpClient *htt
 		}
 	}
 
-	// 2. Plex
-	if cfg.PlexURL == "" || cfg.PlexToken == "" {
-		results = append(results, IntegrationTestResult{Service: "plex", Configured: false, OK: false, Message: "Plex URL or token not set"})
+	// 2. Gemini AI
+	if cfg.GeminiAPIKey == "" {
+		results = append(results, IntegrationTestResult{Service: "gemini", Configured: false, OK: false, Message: "Optional — deterministic audit active"})
 	} else {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, cfg.PlexURL+"/identity", nil)
-		req.Header.Set("X-Plex-Token", cfg.PlexToken)
-		req.Header.Set("Accept", "application/json")
+		model := cfg.GeminiModel
+		if model == "" {
+			model = "gemini-2.5-flash"
+		}
+		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s?key=%s", model, cfg.GeminiAPIKey)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			results = append(results, IntegrationTestResult{Service: "plex", Configured: true, OK: false, Message: err.Error()})
+			results = append(results, IntegrationTestResult{Service: "gemini", Configured: true, OK: false, Message: err.Error()})
 		} else {
 			_ = resp.Body.Close()
 			ok := resp.StatusCode >= 200 && resp.StatusCode < 300
 			msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
 			if ok {
-				msg = "Connected to Plex Media Server"
+				msg = fmt.Sprintf("Connected to Gemini (%s)", model)
 			}
-			results = append(results, IntegrationTestResult{Service: "plex", Configured: true, OK: ok, Message: msg})
+			results = append(results, IntegrationTestResult{Service: "gemini", Configured: true, OK: ok, Message: msg})
 		}
 	}
 
-	// 3. Radarr
-	results = append(results, testArrService(ctx, httpClient, "radarr", cfg.RadarrURL, cfg.RadarrAPIKey))
-	// 4. Sonarr
-	results = append(results, testArrService(ctx, httpClient, "sonarr", cfg.SonarrURL, cfg.SonarrAPIKey))
-
-	// 5. NZBGet
-	if cfg.NZBGetURL == "" {
-		results = append(results, IntegrationTestResult{Service: "nzbget", Configured: false, OK: false, Message: "NZBGet URL not set"})
+	// 3. Storage Paths (/media, /downloads, /temp)
+	missingPaths := make([]string, 0)
+	for _, p := range []string{cfg.MediaRoot, cfg.DownloadsRoot, cfg.TranscodeTempDir} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if st, err := os.Stat(p); err != nil || !st.IsDir() {
+			missingPaths = append(missingPaths, p)
+		}
+	}
+	if len(missingPaths) == 0 {
+		results = append(results, IntegrationTestResult{
+			Service:    "storage",
+			Configured: true,
+			OK:         true,
+			Message:    fmt.Sprintf("Mounted: %s, %s, %s", cfg.MediaRoot, cfg.DownloadsRoot, cfg.TranscodeTempDir),
+		})
 	} else {
-		payload := strings.NewReader(`{"method":"version","params":[],"id":1}`)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, cfg.NZBGetURL+"/jsonrpc", payload)
-		req.Header.Set("Content-Type", "application/json")
-		if cfg.NZBGetUsername != "" || cfg.NZBGetPassword != "" {
-			req.SetBasicAuth(cfg.NZBGetUsername, cfg.NZBGetPassword)
-		}
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			results = append(results, IntegrationTestResult{Service: "nzbget", Configured: true, OK: false, Message: err.Error()})
-		} else {
-			var parsed struct {
-				Result string `json:"result"`
-			}
-			_ = json.NewDecoder(resp.Body).Decode(&parsed)
-			_ = resp.Body.Close()
-			ok := resp.StatusCode >= 200 && resp.StatusCode < 300 && parsed.Result != ""
-			msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-			if ok {
-				msg = "Connected to NZBGet v" + parsed.Result
-			}
-			results = append(results, IntegrationTestResult{Service: "nzbget", Configured: true, OK: ok, Message: msg})
-		}
+		results = append(results, IntegrationTestResult{
+			Service:    "storage",
+			Configured: true,
+			OK:         false,
+			Message:    "Missing or unreadable: " + strings.Join(missingPaths, ", "),
+		})
 	}
 
 	return results
-}
-
-func testArrService(ctx context.Context, httpClient *http.Client, name, baseURL, apiKey string) IntegrationTestResult {
-	if baseURL == "" || apiKey == "" {
-		return IntegrationTestResult{Service: name, Configured: false, OK: false, Message: strings.ToUpper(name[:1]) + name[1:] + " URL or API key not set"}
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v3/system/status", nil)
-	req.Header.Set("X-Api-Key", apiKey)
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return IntegrationTestResult{Service: name, Configured: true, OK: false, Message: err.Error()}
-	}
-	var parsed struct {
-		Version string `json:"version"`
-		AppName string `json:"appName"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&parsed)
-	_ = resp.Body.Close()
-	ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-	msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-	if ok {
-		msg = fmt.Sprintf("Connected to %s %s", parsed.AppName, parsed.Version)
-	}
-	return IntegrationTestResult{Service: name, Configured: true, OK: ok, Message: strings.TrimSpace(msg)}
 }

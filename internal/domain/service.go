@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
@@ -16,52 +18,58 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
-// Options wires all dependencies into the Media domain Service.
+// Options wires all dependencies into the 100% native Media domain Service.
 type Options struct {
-	Config      *config.Config
-	Store       Store
-	AuthSvc     *auth.Service
-	SecretBox   *SecretBox
-	Broker      *sse.Broker
-	NotifySvc   *notify.Service
-	Scheduler   *jobs.Scheduler
-	Logger      *slog.Logger
-	Catalog     CatalogProvider
-	Library     LibraryProvider
-	Acquisition AcquisitionProvider
-	Engine      TranscodeEngine
-	Audit       AuditEngine
+	Config    *config.Config
+	Store     Store
+	AuthSvc   *auth.Service
+	SecretBox *SecretBox
+	Broker    *sse.Broker
+	NotifySvc *notify.Service
+	Scheduler *jobs.Scheduler
+	Logger    *slog.Logger
+	Catalog   CatalogProvider
+	Engine    TranscodeEngine
+	Audit     AuditEngine
 }
 
 // Service owns all Media domain HTTP APIs, background jobs, and MCP tools.
 type Service struct {
-	cfg         *config.Config
-	store       Store
-	authSvc     *auth.Service
-	resolver    *SettingsResolver
-	catalog     CatalogProvider
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	newznab       *NewznabClient
-	engine        TranscodeEngine
-	transcoder    *TranscodeManager
-	pipeline      *CinemaPipeline
-	streamEngine  *StreamEngine
-	crossRef      *LibraryCrossRefIndex
-	discoverCache *DiscoverCacheManager
-	libScanner    *LibraryScanner
-	appLimiter    *appRedeemRateLimiter
-	adbJobs       *adbJobStore
-	audit         AuditEngine
-	broker      *sse.Broker
-	notifySvc   *notify.Service
-	scheduler   *jobs.Scheduler
-	logger      *slog.Logger
+	cfg            *config.Config
+	store          Store
+	authSvc        *auth.Service
+	box            *SecretBox
+	resolver       *SettingsResolver
+	catalog        CatalogProvider
+	newznab        *NewznabClient
+	usenetMgr      *usenet.Manager
+	tvSeasonsCache *tmdbTVSeasonsCache
+	engine         TranscodeEngine
+	transcoder     *TranscodeManager
+	pipeline       *CinemaPipeline
+	streamEngine   *StreamEngine
+	crossRef       *LibraryCrossRefIndex
+	discoverCache  *DiscoverCacheManager
+	libScanner     *LibraryScanner
+	trailerStream  *TrailerStreamResolver
+	imgCache       *TMDBImageCache
+	libCacheMu     sync.RWMutex
+	libCacheAt     time.Time
+	libMoviesSnap  []CinemaLibraryItem
+	libTVEpsSnap   []CinemaLibraryItem
+	appLimiter     *appRedeemRateLimiter
+	adbJobs        *adbJobStore
+	audit          AuditEngine
+	broker         *sse.Broker
+	notifySvc      *notify.Service
+	scheduler      *jobs.Scheduler
+	logger         *slog.Logger
 }
 
-// NewService constructs the Media domain Service with pluggable V1/V2 defaults.
+// NewService constructs the 100% native Media domain Service.
 func NewService(opts Options) *Service {
 	logger := opts.Logger
 	if logger == nil {
@@ -77,61 +85,95 @@ func NewService(opts Options) *Service {
 	if catalog == nil {
 		catalog = NewTMDBProvider(resolver, nil)
 	}
-	library := opts.Library
-	if library == nil {
-		library = NewPlexLibraryProvider(resolver, nil)
-	}
-	acquisition := opts.Acquisition
-	if acquisition == nil {
-		acquisition = NewArrAcquisitionProvider(resolver, nil)
-	}
 	engine := opts.Engine
 	if engine == nil {
 		engine = NewFFmpegTranscodeEngine(resolver)
 	}
 	newznab := NewNewznabClient(store, resolver, opts.SecretBox, nil)
-	transcoder := NewTranscodeManager(store, resolver, engine, library, acquisition, opts.Broker, logger)
-	pipeline := NewCinemaPipeline(store, resolver, catalog, library, acquisition, newznab, engine, opts.Broker, opts.NotifySvc, logger)
+	transcoder := NewTranscodeManager(store, resolver, engine, opts.Broker, logger)
+	pipeline := NewCinemaPipeline(store, resolver, catalog, newznab, engine, opts.Broker, opts.NotifySvc, logger)
+	initCfg := resolver.Resolve(context.Background())
+	initServers := resolveUsenetServersFromStore(context.Background(), store, resolver, opts.SecretBox)
+	usenetPool := usenet.NewPool(toUsenetPoolConfigs(initServers), initCfg.UsenetSpeedLimitKBPS)
+	usenetMgr := usenet.NewManager(usenet.ManagerOptions{
+		Pool:          usenetPool,
+		Store:         &encryptedUsenetJobStore{store: store, box: opts.SecretBox},
+		DownloadsRoot: initCfg.DownloadsRoot,
+		MaxActiveJobs: 1,
+		Logger:        logger,
+		Callbacks: usenet.ManagerCallbacks{
+			OnEvent: func(eventType string, data any) {
+				if opts.Broker != nil {
+					opts.Broker.Broadcast(sse.Event{Type: eventType, Data: data})
+				}
+			},
+			OnJobProgress:  pipeline.HandleUsenetJobProgress,
+			OnJobCompleted: pipeline.HandleUsenetJobCompleted,
+			OnJobFailed:    pipeline.HandleUsenetJobFailed,
+		},
+	})
+	pipeline.SetUsenetManager(usenetMgr)
 	streamEngine := NewStreamEngine(store, resolver, engine, logger)
-	crossRef := NewLibraryCrossRefIndex(store, library, acquisition, logger)
+	crossRef := NewLibraryCrossRefIndex(store, logger)
 	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
 	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
+	tempDir := initCfg.TranscodeTempDir
+	trailerStream := NewTrailerStreamResolver(tempDir, logger)
+	imgCache := NewTMDBImageCache(tempDir)
 
 	audit := opts.Audit
 	if audit == nil {
-		audit = NewMediaAuditEngine(store, resolver, library, acquisition, transcoder, opts.Broker, nil)
+		audit = NewMediaAuditEngine(store, resolver, transcoder, usenetMgr, pipeline, opts.Broker, nil)
 	}
 
-	return &Service{
-		cfg:         opts.Config,
-		store:       store,
-		authSvc:     opts.AuthSvc,
-		resolver:    resolver,
-		catalog:     catalog,
-		library:     library,
-		acquisition: acquisition,
-		newznab:     newznab,
-		engine:      engine,
-		transcoder:    transcoder,
-		pipeline:      pipeline,
-		streamEngine:  streamEngine,
-		crossRef:      crossRef,
-		discoverCache: discoverCache,
-		libScanner:    libScanner,
-		appLimiter:    newAppRedeemRateLimiter(),
-		adbJobs:       newADBJobStore(),
-		audit:         audit,
-		broker:      opts.Broker,
-		notifySvc:   opts.NotifySvc,
-		scheduler:   opts.Scheduler,
-		logger:      logger,
+	svc := &Service{
+		cfg:            opts.Config,
+		store:          store,
+		authSvc:        opts.AuthSvc,
+		box:            opts.SecretBox,
+		resolver:       resolver,
+		catalog:        catalog,
+		newznab:        newznab,
+		usenetMgr:      usenetMgr,
+		tvSeasonsCache: newTMDBTVSeasonsCache(),
+		engine:         engine,
+		transcoder:     transcoder,
+		pipeline:       pipeline,
+		streamEngine:   streamEngine,
+		crossRef:       crossRef,
+		discoverCache:  discoverCache,
+		libScanner:     libScanner,
+		trailerStream:  trailerStream,
+		imgCache:       imgCache,
+		appLimiter:     newAppRedeemRateLimiter(),
+		adbJobs:        newADBJobStore(),
+		audit:          audit,
+		broker:         opts.Broker,
+		notifySvc:      opts.NotifySvc,
+		scheduler:      opts.Scheduler,
+		logger:         logger,
 	}
+	onNativeLibraryChange := func() {
+		svc.invalidateLibraryCache()
+		if svc.crossRef != nil {
+			svc.crossRef.InvalidateLocal()
+		}
+	}
+	pipeline.SetOnLibraryUpdated(onNativeLibraryChange)
+	transcoder.SetOnFileUpdated(func(_ *MediaFile) {
+		onNativeLibraryChange()
+	})
+	return svc
 }
 
 // Start launches background workers and registers scheduled daily media audits & watchlist auto-grab.
 func (s *Service) Start(ctx context.Context) {
 	s.transcoder.Start(ctx)
 	s.pipeline.Start(ctx)
+	if s.usenetMgr != nil {
+		s.RefreshUsenetPool(ctx)
+		s.usenetMgr.Start(ctx)
+	}
 	if s.streamEngine != nil {
 		s.streamEngine.Start(ctx)
 	}
@@ -202,15 +244,14 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 		})
 	}
 
-	// Discover & Requests (Streaming Explorer + Plex Poster Proxy; accessible to paired TVs)
+	// Discover & Native Requests (Streaming Explorer; accessible to paired TVs)
 	mux.Handle("GET /api/discover/meta", s.requireMediaOrTVAuth(s.handleDiscoverMeta))
 	mux.Handle("GET /api/discover", s.requireMediaOrTVAuth(s.handleDiscover))
 	mux.Handle("GET /api/discover/{mediaType}/{tmdbId}", s.requireMediaOrTVAuth(s.handleDiscoverDetails))
-	mux.Handle("GET /api/poster", s.requireMediaOrTVAuth(s.handlePosterProxy))
 	mux.Handle("GET /api/requests", reqAuth(s.handleListRequests))
 	mux.Handle("POST /api/requests", reqAuth(s.handleCreateRequest))
 
-	// Transcoder (Native Tdarr Replacement + Zero-Remux MKV Subtitle Fix)
+	// Transcoder (Native Intel QSV HEVC + 5.1 Audio + Zero-Remux MKV Subtitle Fix)
 	mux.Handle("GET /api/transcode/overview", reqAuth(s.handleTranscodeOverview))
 	mux.Handle("GET /api/transcode/files", reqAuth(s.handleListFiles))
 	mux.Handle("GET /api/transcode/files/{id}", reqAuth(s.handleGetFile))
@@ -242,6 +283,9 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	// Phase 2 Cinema Library, Watchlist, Newznab & Live Download Activities
 	s.registerCinemaRoutes(mux, s.requireMediaOrTVAuth, reqAuth, reqAdmin)
 
+	// Phase 6 Built-in Native Go Usenet Engine, Interactive Search, Quality Profiles, Blocklist, Calendar & TV Monitor
+	s.registerUsenetRoutes(mux, reqAuth, reqAdmin)
+
 	// Phase 3 Built-in Streaming Engine (HTTP 206 Direct Play, QSV HLS, WebVTT, Watch Progress) & 6-Char TV Pairing
 	s.registerStreamingRoutes(mux)
 	s.registerTVPairingRoutes(mux, reqAuth)
@@ -272,8 +316,7 @@ func userIDFromReq(r *http.Request) string {
 	return "anonymous"
 }
 
-// enrichDiscoverItems annotates items strictly from the in-memory cross-reference snapshot
-// (zero live HTTP calls to Plex, Sonarr, or Radarr on the Discover request path).
+// enrichDiscoverItems annotates items strictly from the 100% native in-memory cross-reference snapshot.
 func (s *Service) enrichDiscoverItems(_ context.Context, items []DiscoverItem) {
 	if len(items) == 0 {
 		return
@@ -281,71 +324,6 @@ func (s *Service) enrichDiscoverItems(_ context.Context, items []DiscoverItem) {
 	if s.crossRef != nil {
 		s.crossRef.EnrichItems(items)
 	}
-}
-
-func resolveLocalStatus(
-	mediaType string,
-	tmdbID int,
-	title string,
-	year int,
-	inv *LibraryInventory,
-	acq *AcquisitionSnapshot,
-	reqMap map[string]MediaRequest,
-) (string, string) {
-	// 1. Plex library match
-	if inv != nil {
-		if mediaType == "movie" {
-			if _, ok := inv.MoviesByTMDB[tmdbID]; ok {
-				return LocalStatusInLibrary, "Available on Plex"
-			}
-		} else {
-			if _, ok := inv.TVByTMDB[tmdbID]; ok {
-				return LocalStatusInLibrary, "Available on Plex"
-			}
-		}
-		if _, ok := inv.ByTitleYear[normalizeTitleYearKey(mediaType, title, year)]; ok {
-			return LocalStatusInLibrary, "Available on Plex"
-		}
-	}
-
-	// 2. Radarr / Sonarr live status
-	if acq != nil {
-		var st ArrItemStatus
-		var ok bool
-		if mediaType == "movie" {
-			st, ok = acq.MoviesByTMDB[tmdbID]
-		} else {
-			st, ok = acq.TVByTMDB[tmdbID]
-		}
-		if ok {
-			if st.HasFile && st.MissingCount == 0 {
-				return LocalStatusInLibrary, "On disk via " + st.Service
-			}
-			if st.Downloading {
-				return LocalStatusDownloading, "Downloading in " + st.Service
-			}
-			if st.HasFile {
-				return LocalStatusInLibrary, "Partially available in " + st.Service
-			}
-			if st.Monitored {
-				return LocalStatusMonitored, "Monitored in " + st.Service
-			}
-		}
-	}
-
-	// 3. Local MediaRequest fallback
-	if r, ok := reqMap[mediaType+":"+strconv.Itoa(tmdbID)]; ok {
-		switch r.Status {
-		case "available":
-			return LocalStatusInLibrary, "Fulfilled request"
-		case "downloading":
-			return LocalStatusDownloading, "Downloading"
-		default:
-			return LocalStatusMonitored, "Requested via " + r.TargetService
-		}
-	}
-
-	return LocalStatusNotInLibrary, ""
 }
 
 func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
@@ -363,12 +341,8 @@ func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tmdb_configured":      s.catalog.Configured(ctx),
-		"plex_configured":      s.library.Configured(ctx),
-		"radarr_configured":    cfg.RadarrURL != "" && cfg.RadarrAPIKey != "",
-		"sonarr_configured":    cfg.SonarrURL != "" && cfg.SonarrAPIKey != "",
-		"plex_web_url":         cfg.PlexWebURL,
-		"radarr_web_url":       cfg.RadarrWebURL,
-		"sonarr_web_url":       cfg.SonarrWebURL,
+		"usenet_configured":    s.usenetMgr != nil && s.usenetMgr.Pool().ServerCount() > 0,
+		"newznab_configured":   len(s.newznab.ResolveIndexers(ctx)) > 0,
 		"region":               cfg.TMDBRegion,
 		"providers":            s.catalog.Providers(ctx),
 		"movie_genres":         movieGenres,
@@ -376,23 +350,6 @@ func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
 		"library_movie_genres": libMovieGenres,
 		"library_tv_genres":    libTVGenres,
 	})
-}
-
-func (s *Service) handlePosterProxy(w http.ResponseWriter, r *http.Request) {
-	plexPath := r.URL.Query().Get("path")
-	if strings.TrimSpace(plexPath) == "" {
-		writeJSONError(w, http.StatusBadRequest, "path query parameter required")
-		return
-	}
-	data, contentType, err := s.library.ProxyPoster(r.Context(), plexPath)
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
 }
 
 func (s *Service) handleFixSubtitles(w http.ResponseWriter, r *http.Request) {
@@ -470,32 +427,107 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	providerID, _ := strconv.Atoi(q.Get("provider"))
 	genreID, _ := strconv.Atoi(q.Get("genre"))
 	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	pagesCount, _ := strconv.Atoi(q.Get("pages"))
+	if pagesCount < 1 {
+		pagesCount = 1
+	}
+	if pagesCount > 3 {
+		pagesCount = 3
+	}
+	majorOnly := q.Get("major_only") == "1" || strings.EqualFold(q.Get("major_only"), "true")
+	excludeOwned := q.Get("exclude_owned") == "1" || strings.EqualFold(q.Get("exclude_owned"), "true")
 
-	req := DiscoverQuery{
+	baseReq := DiscoverQuery{
 		Section:       q.Get("section"),
 		MediaType:     q.Get("media_type"),
 		ReleaseFilter: q.Get("release"),
 		ProviderID:    providerID,
 		GenreID:       genreID,
 		Region:        q.Get("region"),
+		OrigLanguage:  q.Get("orig_lang"),
+		OriginCountry: q.Get("origin_country"),
+		MajorOnly:     majorOnly,
 		Page:          page,
 		Query:         q.Get("q"),
 	}
-	var (
-		res *DiscoverResult
-		err error
-	)
-	if s.discoverCache != nil {
-		res, err = s.discoverCache.Discover(r.Context(), req)
+
+	fetchOne := func(p int) (*DiscoverResult, error) {
+		req := baseReq
+		req.Page = p
+		if s.discoverCache != nil {
+			return s.discoverCache.Discover(r.Context(), req)
+		}
+		return s.catalog.Discover(r.Context(), req)
+	}
+
+	var res *DiscoverResult
+	if pagesCount == 1 {
+		var err error
+		res, err = fetchOne(page)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
 	} else {
-		res, err = s.catalog.Discover(r.Context(), req)
+		results := make([]*DiscoverResult, pagesCount)
+		errs := make([]error, pagesCount)
+		var wg sync.WaitGroup
+		for i := 0; i < pagesCount; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = fetchOne(page + idx)
+			}(i)
+		}
+		wg.Wait()
+		if results[0] == nil {
+			errMsg := "discover failed"
+			if errs[0] != nil {
+				errMsg = errs[0].Error()
+			}
+			writeJSONError(w, http.StatusBadGateway, errMsg)
+			return
+		}
+		cp := *results[0]
+		seen := make(map[string]bool)
+		merged := make([]DiscoverItem, 0, pagesCount*20)
+		for _, part := range results {
+			if part == nil {
+				continue
+			}
+			for _, it := range part.Items {
+				k := it.MediaType + ":" + strconv.Itoa(it.TMDBID)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				merged = append(merged, it)
+			}
+		}
+		cp.Items = merged
+		res = &cp
 	}
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
-		return
+
+	// Copy slice before enriching/filtering so cached in-memory slices are never mutated
+	itemsCopy := make([]DiscoverItem, len(res.Items))
+	copy(itemsCopy, res.Items)
+	s.enrichDiscoverItems(r.Context(), itemsCopy)
+	if excludeOwned {
+		filtered := make([]DiscoverItem, 0, len(itemsCopy))
+		for _, it := range itemsCopy {
+			if it.LocalStatus == LocalStatusInLibrary {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		itemsCopy = filtered
 	}
-	s.enrichDiscoverItems(r.Context(), res.Items)
-	writeJSON(w, http.StatusOK, res)
+	out := *res
+	out.Items = itemsCopy
+	writeJSON(w, http.StatusOK, &out)
 }
 
 func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) {
@@ -531,18 +563,8 @@ func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	hasNewznab := len(s.newznab.ResolveIndexers(ctx)) > 0
-	cfg := s.resolver.Resolve(ctx)
-	arrConfigured := (mediaType == "movie" && cfg.RadarrURL != "" && cfg.RadarrAPIKey != "") ||
-		(mediaType == "tv" && cfg.SonarrURL != "" && cfg.SonarrAPIKey != "")
 	if hasNewznab {
-		details.RequestService = "newznab"
-		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
-	} else if arrConfigured {
-		if mediaType == "movie" {
-			details.RequestService = "radarr"
-		} else {
-			details.RequestService = "sonarr"
-		}
+		details.RequestService = "native_usenet"
 		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
 	}
 	writeJSON(w, http.StatusOK, details)
@@ -567,28 +589,26 @@ func (s *Service) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "tmdb_id and valid media_type (movie|tv) required")
 		return
 	}
-	if !in.SearchNow {
-		in.SearchNow = true
-	}
+	in.SearchNow = true
 
-	res, err := s.acquisition.RequestTitle(r.Context(), in)
+	uid := userIDFromReq(r)
+	act, err := s.pipeline.StartDownload(r.Context(), in, uid)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	mr := &MediaRequest{
-		UserID:           userIDFromReq(r),
+		UserID:           uid,
 		TMDBID:           in.TMDBID,
 		MediaType:        in.MediaType,
 		Title:            in.Title,
 		Year:             in.Year,
 		PosterPath:       in.PosterURL,
-		TargetService:    res.Service,
-		ExternalID:       res.ExternalID,
+		TargetService:    "native_usenet",
 		QualityProfileID: in.QualityProfileID,
 		RootFolderPath:   in.RootFolderPath,
-		Status:           res.Status,
+		Status:           act.Stage,
 	}
 	if err := s.store.CreateRequest(r.Context(), mr); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -598,8 +618,8 @@ func (s *Service) handleCreateRequest(w http.ResponseWriter, r *http.Request) {
 		s.crossRef.InvalidateLocal()
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"request": mr,
-		"result":  res,
+		"request":  mr,
+		"activity": act,
 	})
 }
 
@@ -922,6 +942,65 @@ func (s *Service) handlePutIntegrations(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Service) handleTestIntegrations(w http.ResponseWriter, r *http.Request) {
-	results := s.resolver.TestIntegrations(r.Context(), nil)
+	ctx := r.Context()
+	results := s.resolver.TestIntegrations(ctx, nil)
+
+	// Append Native Usenet NNTP summary
+	srvs := s.ResolveUsenetServers(ctx)
+	enabledSrvs := 0
+	for _, srv := range srvs {
+		if srv.Enabled {
+			enabledSrvs++
+		}
+	}
+	if enabledSrvs == 0 {
+		results = append(results, IntegrationTestResult{
+			Service:    "usenet",
+			Configured: false,
+			OK:         false,
+			Message:    "No NNTP servers configured (add in Downloads -> Usenet Servers & Indexers)",
+		})
+	} else {
+		results = append(results, IntegrationTestResult{
+			Service:    "usenet",
+			Configured: true,
+			OK:         true,
+			Message:    fmt.Sprintf("%d enabled NNTP server(s) ready in Native Go Usenet Engine", enabledSrvs),
+		})
+	}
+
+	// Append Newznab Indexers summary
+	idxs := s.newznab.ResolveIndexers(ctx)
+	enabledIdxs := 0
+	for _, ix := range idxs {
+		if ix.Enabled {
+			enabledIdxs++
+		}
+	}
+	if enabledIdxs == 0 {
+		results = append(results, IntegrationTestResult{
+			Service:    "newznab",
+			Configured: false,
+			OK:         false,
+			Message:    "No Newznab indexers configured",
+		})
+	} else {
+		results = append(results, IntegrationTestResult{
+			Service:    "newznab",
+			Configured: true,
+			OK:         true,
+			Message:    fmt.Sprintf("%d enabled Newznab indexer(s) configured", enabledIdxs),
+		})
+	}
+
+	// Append Intel QSV Hardware status
+	caps := s.engine.Capabilities(ctx)
+	results = append(results, IntegrationTestResult{
+		Service:    "qsv",
+		Configured: caps.FFmpegAvailable,
+		OK:         caps.FFmpegAvailable,
+		Message:    fmt.Sprintf("Active encoder: %s (QSV=%v)", caps.ActiveEncoder, caps.QSVAvailable),
+	})
+
 	writeJSON(w, http.StatusOK, map[string]any{"results": results})
 }

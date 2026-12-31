@@ -75,24 +75,6 @@ func (c *countingCatalog) Details(_ context.Context, mediaType string, tmdbID in
 	}, nil
 }
 
-type failOnHTTPCallLibrary struct {
-	calls atomic.Int32
-}
-
-func (f *failOnHTTPCallLibrary) Name() string                  { return "plex-spy" }
-func (f *failOnHTTPCallLibrary) Configured(context.Context) bool { return true }
-func (f *failOnHTTPCallLibrary) Health(context.Context) LibraryHealth {
-	return LibraryHealth{Configured: true, Reachable: true}
-}
-func (f *failOnHTTPCallLibrary) Inventory(context.Context) (*LibraryInventory, error) {
-	f.calls.Add(1)
-	return &LibraryInventory{MoviesByTMDB: map[int]LibraryItem{}, TVByTMDB: map[int]LibraryItem{}, ByTitleYear: map[string]LibraryItem{}}, nil
-}
-func (f *failOnHTTPCallLibrary) RefreshLibrary(context.Context, string) error { return nil }
-func (f *failOnHTTPCallLibrary) ProxyPoster(context.Context, string) ([]byte, string, error) {
-	return nil, "", ErrNotFound
-}
-
 type stubProbeEngine struct {
 	probes atomic.Int32
 }
@@ -136,14 +118,13 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	})
 
 	cat := &countingCatalog{}
-	plexSpy := &failOnHTTPCallLibrary{}
-	svc := NewService(Options{Store: store, Catalog: cat, Library: plexSpy})
+	svc := NewService(Options{Store: store, Catalog: cat})
 	svc.crossRef.RefreshLocal(context.Background())
 
 	mux := http.NewServeMux()
 	svc.Register(mux, nil)
 
-	// 1. First Discover call populates persistent cache; ZERO calls to plexSpy on request path!
+	// 1. First Discover call populates persistent cache & resolves natively in <1ms
 	req1 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&page=1", nil)
 	rec1 := httptest.NewRecorder()
 	mux.ServeHTTP(rec1, req1)
@@ -154,9 +135,6 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	_ = json.Unmarshal(rec1.Body.Bytes(), &res1)
 	if len(res1.Items) != 1 || res1.Items[0].LocalStatus != LocalStatusInLibrary {
 		t.Fatalf("expected item enriched as in_library from in-memory crossRef, got %+v", res1.Items)
-	}
-	if plexSpy.calls.Load() != 0 {
-		t.Fatalf("expected ZERO live Plex HTTP calls on Discover request path, got %d", plexSpy.calls.Load())
 	}
 
 	// 2. Second Discover call hits cache (zero additional TMDB calls)
@@ -171,7 +149,7 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	}
 
 	// 3. Stale-while-revalidate: backdate expires_at (within stale_until) -> serves immediately & refreshes async
-	key := makeCacheKey("discover", "", "movie", "current", "0", "0", "US", "1", "")
+	key, _, _ := svc.discoverCache.discoverCacheKey(context.Background(), DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: "US", Page: 1})
 	svc.discoverCache.mu.Lock()
 	ent := svc.discoverCache.mem[key]
 	ent.ExpiresAt = time.Now().UTC().Add(-1 * time.Minute)

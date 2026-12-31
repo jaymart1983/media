@@ -56,7 +56,7 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 	// 2. media_library_status
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "media_library_status",
-		Description:   "Inspect Plex, Sonarr, Radarr, NZBGet, and local ffprobe library status, or search whether a title exists locally.",
+		Description:   "Inspect native local library counts, Built-in Go Usenet Engine status, Intel QSV transcode stats, or search whether a title exists locally.",
 		RequiredScope: mcp.ScopeRead,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -69,12 +69,27 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 				Query string `json:"query"`
 			}
 			_ = json.Unmarshal(raw, &args)
-			plexHealth := s.library.Health(ctx)
-			acqSnap, _ := s.acquisition.StatusSnapshot(ctx)
+			movies, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
+			shows := GroupTVShows(tvEps)
 			stats, _ := s.store.GetTranscodeStats(ctx)
+			uStats, uQueue, _ := s.usenetMgr.StatusSnapshot(ctx)
 			resp := map[string]any{
-				"plex":            plexHealth,
-				"acquisition":     acqSnap,
+				"library": map[string]any{
+					"movies":   len(movies),
+					"shows":    len(shows),
+					"episodes": len(tvEps),
+				},
+				"usenet": map[string]any{
+					"engine":             "native_usenet",
+					"paused":             uStats.Paused,
+					"speed_bps":          uStats.SpeedBPS,
+					"active_connections": uStats.ActiveConnections,
+					"max_connections":    uStats.MaxConnections,
+					"active_jobs":        uStats.ActiveJobs,
+					"queued_jobs":        uStats.QueuedJobs,
+					"servers_count":      uStats.ServersCount,
+					"queue":              uQueue,
+				},
 				"transcode_stats": stats,
 			}
 			if q := strings.TrimSpace(args.Query); q != "" {
@@ -89,18 +104,18 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 	// 3. media_request_title
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "media_request_title",
-		Description:   "Request a movie (Radarr) or TV series (Sonarr) by TMDB ID and record the request.",
+		Description:   "Download a movie or TV series by TMDB ID using our Built-in Native Go Usenet Engine + Newznab indexers.",
 		RequiredScope: mcp.ScopeWrite,
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"tmdb_id", "media_type"},
 			"properties": map[string]any{
-				"tmdb_id":            map[string]any{"type": "integer"},
-				"media_type":         map[string]any{"type": "string", "enum": []string{"movie", "tv"}},
-				"title":              map[string]any{"type": "string"},
-				"year":               map[string]any{"type": "integer"},
-				"quality_profile_id": map[string]any{"type": "integer"},
-				"root_folder_path":   map[string]any{"type": "string"},
+				"tmdb_id":        map[string]any{"type": "integer"},
+				"media_type":     map[string]any{"type": "string", "enum": []string{"movie", "tv"}},
+				"title":          map[string]any{"type": "string"},
+				"year":           map[string]any{"type": "integer"},
+				"season_number":  map[string]any{"type": "integer"},
+				"episode_number": map[string]any{"type": "integer"},
 			},
 		},
 		Handler: func(ctx context.Context, p *mcp.Principal, raw json.RawMessage) (any, error) {
@@ -112,35 +127,35 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 				return nil, fmt.Errorf("tmdb_id and media_type (movie|tv) are required")
 			}
 			in.SearchNow = true
-			res, err := s.acquisition.RequestTitle(ctx, in)
-			if err != nil {
-				return nil, err
-			}
 			uid := "mcp"
 			if p != nil && p.UserID != "" {
 				uid = p.UserID
 			}
+			act, err := s.pipeline.StartDownload(ctx, in, uid)
+			if err != nil {
+				return nil, err
+			}
 			mr := &MediaRequest{
-				UserID:           uid,
-				TMDBID:           in.TMDBID,
-				MediaType:        in.MediaType,
-				Title:            in.Title,
-				Year:             in.Year,
-				TargetService:    res.Service,
-				ExternalID:       res.ExternalID,
-				QualityProfileID: in.QualityProfileID,
-				RootFolderPath:   in.RootFolderPath,
-				Status:           res.Status,
+				UserID:        uid,
+				TMDBID:        in.TMDBID,
+				MediaType:     in.MediaType,
+				Title:         in.Title,
+				Year:          in.Year,
+				TargetService: "native_usenet",
+				Status:        act.Stage,
 			}
 			_ = s.store.CreateRequest(ctx, mr)
-			return map[string]any{"request": mr, "result": res}, nil
+			if s.crossRef != nil {
+				s.crossRef.InvalidateLocal()
+			}
+			return map[string]any{"request": mr, "activity": act}, nil
 		},
 	})
 
 	// 4. media_transcode_queue
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "media_transcode_queue",
-		Description:   "Inspect the transcode queue, worker state, and hardware capabilities, or enqueue/control transcode jobs (status, enqueue, dry_run, pause, resume, scan).",
+		Description:   "Inspect the transcode queue, worker state, and Intel QSV hardware capabilities, or enqueue/control transcode jobs (status, enqueue, dry_run, pause, resume, scan).",
 		RequiredScope: mcp.ScopeRead,
 		InputSchema: map[string]any{
 			"type": "object",
@@ -214,7 +229,7 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 	// 5. media_audit_summary
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "media_audit_summary",
-		Description:   "Return the latest AI Media Audit executive summary, recommendations, and open findings across Plex, Sonarr, Radarr, NZBGet, and local files.",
+		Description:   "Return the latest native AI Media Audit executive summary, recommendations, and open findings across Local Library, Native Usenet Engine, Intel QSV Transcoder, subtitles, and file integrity.",
 		RequiredScope: mcp.ScopeRead,
 		InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
 		Handler: func(ctx context.Context, _ *mcp.Principal, _ json.RawMessage) (any, error) {
@@ -232,7 +247,7 @@ func (s *Service) registerMCPTools(srv *mcp.Server) {
 	// 6. media_run_audit
 	srv.RegisterTool(mcp.ToolDefinition{
 		Name:          "media_run_audit",
-		Description:   "Run an immediate health audit across local media files, Plex, Sonarr, Radarr, and NZBGet with Gemini AI triage and 1-click fix recommendations.",
+		Description:   "Run an immediate 100% native health audit across Local Library, Built-in Usenet Engine, Intel QSV Transcoder, MKV subtitles, and file integrity with Gemini AI triage.",
 		RequiredScope: mcp.ScopeWrite,
 		InputSchema:   map[string]any{"type": "object", "properties": map[string]any{}},
 		Handler: func(ctx context.Context, p *mcp.Principal, _ json.RawMessage) (any, error) {

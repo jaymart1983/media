@@ -1,5 +1,6 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
+  import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
   import {
     discoverCache,
     formatBytes,
@@ -7,24 +8,32 @@
     getPlaybackButtonState,
     localStatusMeta,
     mediaStore,
+    tmdbImageUrl,
+    type CastMember,
     type DiscoverItem,
+    type InteractiveRelease,
     type PreviewCandidate,
     type TitleDetails,
+    type TrailerStreamMeta,
     type TVShowGroup
   } from '$lib/media.svelte';
 
   let {
     candidate,
     tvToken = '',
+    initialOpenNzbPicker = false,
     onClose,
     onPlayItem,
-    onSelectSimilar
+    onSelectSimilar,
+    onSelectActor
   }: {
     candidate: PreviewCandidate;
     tvToken?: string;
+    initialOpenNzbPicker?: boolean;
     onClose: () => void;
     onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
+    onSelectActor?: (actor: CastMember) => void;
   } = $props();
 
   let details = $state<TitleDetails | null>(null);
@@ -32,6 +41,99 @@
   let actionBusy = $state(false);
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let activeSeasonIdx = $state(0);
+
+  // Web/PWA-only async NZB availability check + inline release picker (never runs on /tv)
+  let nzbChecking = $state(false);
+  let nzbChecked = $state(false);
+  let nzbError = $state('');
+  let nzbReleases = $state<InteractiveRelease[]>([]);
+  let nzbPickerOpen = $state(false);
+
+  // Web UI click-only trailer state (NEVER autoplays)
+  let trailerPlaying = $state(false);
+  let trailerLoading = $state(false);
+  let trailerStream = $state<TrailerStreamMeta | null>(null);
+  let trailerNativeFailed = $state(false);
+
+  const modalTrailerKey = $derived(details?.trailer_key || candidate.trailer_key || '');
+  const modalTrailerEmbedUrl = $derived(
+    modalTrailerKey
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(modalTrailerKey)}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1`
+      : ''
+  );
+
+  async function startModalTrailer() {
+    const key = modalTrailerKey;
+    if (!key) return;
+    trailerPlaying = true;
+    trailerNativeFailed = false;
+    const cached = discoverCache.getTrailerStream(key);
+    if (cached) {
+      trailerStream = cached;
+      return;
+    }
+    trailerLoading = true;
+    try {
+      const meta = await reqJSON<TrailerStreamMeta>(
+        `/api/media/trailer/resolve?key=${encodeURIComponent(key)}`
+      );
+      if (meta && meta.available && meta.stream_url) {
+        discoverCache.setTrailerStream(key, meta);
+        trailerStream = meta;
+      } else {
+        trailerStream = { key, available: false };
+      }
+    } catch {
+      trailerStream = { key, available: false };
+    } finally {
+      trailerLoading = false;
+    }
+  }
+
+  function stopModalTrailer() {
+    trailerPlaying = false;
+    trailerLoading = false;
+    trailerStream = null;
+    trailerNativeFailed = false;
+  }
+
+  const nzbQualifiedCount = $derived(
+    nzbReleases.filter((r) => !r.rejected && !r.is_blocklisted).length
+  );
+
+  async function checkNzbAvailability(target: PreviewCandidate, forceRefresh = false) {
+    if (tvToken || !target.tmdb_id || target.tmdb_id <= 0) return;
+    const cacheKey = `${target.media_type}:${target.tmdb_id}`;
+    if (!forceRefresh) {
+      const cached = discoverCache.getNZBReleases(cacheKey);
+      if (cached !== null) {
+        nzbReleases = cached;
+        nzbChecked = true;
+        nzbError = '';
+        return;
+      }
+    }
+    nzbChecking = true;
+    nzbError = '';
+    try {
+      const qs = new URLSearchParams({
+        media_type: target.media_type,
+        tmdb_id: String(target.tmdb_id),
+        q: target.title
+      });
+      if (target.year && target.year > 0) qs.set('year', String(target.year));
+      const res = await apiFetch<{ releases: InteractiveRelease[] }>(`/api/newznab/search?${qs.toString()}`);
+      const list = res.releases || [];
+      discoverCache.setNZBReleases(cacheKey, list);
+      nzbReleases = list;
+      nzbChecked = true;
+    } catch (e) {
+      nzbError = e instanceof Error ? e.message : 'Unable to check Newznab indexers';
+      nzbChecked = true;
+    } finally {
+      nzbChecking = false;
+    }
+  }
 
   const showGroup = $derived<TVShowGroup | undefined>(candidate.show_group);
 
@@ -185,7 +287,16 @@
   }
 
   $effect(() => {
-    void loadRichDetails(candidate);
+    const target = candidate;
+    stopModalTrailer();
+    nzbPickerOpen = Boolean(initialOpenNzbPicker && !tvToken);
+    nzbReleases = [];
+    nzbChecked = false;
+    nzbError = '';
+    void loadRichDetails(target);
+    if (!tvToken && target.tmdb_id > 0) {
+      void checkNzbAvailability(target);
+    }
   });
 </script>
 
@@ -211,7 +322,48 @@
           style="width:100%;height:100%;object-fit:cover;display:block;"
         />
       {/if}
-      <div class="detail-hero-fade"></div>
+      {#if !tvToken && trailerPlaying}
+        {#if !trailerNativeFailed && trailerStream?.available && trailerStream?.stream_url}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            src={trailerStream.stream_url}
+            class="detail-trailer-media"
+            autoplay
+            controls
+            playsinline
+            onended={stopModalTrailer}
+            onerror={() => (trailerNativeFailed = true)}
+          ></video>
+        {:else if !trailerLoading && modalTrailerEmbedUrl}
+          <iframe
+            src={modalTrailerEmbedUrl}
+            title="{details?.title || candidate.title} Trailer"
+            class="detail-trailer-media"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowfullscreen
+            referrerpolicy="strict-origin-when-cross-origin"
+          ></iframe>
+        {/if}
+        <button
+          type="button"
+          class="detail-trailer-close"
+          onclick={stopModalTrailer}
+          aria-label="Close trailer"
+        >
+          {trailerLoading ? 'Loading…' : '✕ Close Trailer'}
+        </button>
+      {:else}
+        <div class="detail-hero-fade"></div>
+        {#if !tvToken && modalTrailerKey}
+          <button
+            type="button"
+            class="detail-trailer-btn"
+            onclick={() => void startModalTrailer()}
+          >
+            ▶ Watch Trailer
+          </button>
+        {/if}
+      {/if}
     </div>
 
     <div class="detail-content">
@@ -241,6 +393,47 @@
               onclick={() => void startDownload()}
             >
               {actionBusy ? 'Starting…' : '⬇ Download'}
+            </button>
+          {/if}
+          {#if !tvToken && candidate.tmdb_id > 0}
+            <button
+              type="button"
+              class="nzb-avail-btn"
+              class:available={nzbChecked && nzbQualifiedCount > 0}
+              class:active={nzbPickerOpen}
+              onclick={() => {
+                nzbPickerOpen = !nzbPickerOpen;
+                if (nzbPickerOpen && !nzbChecked && !nzbChecking) {
+                  void checkNzbAvailability(candidate);
+                }
+              }}
+              title="Inspect & pick available Usenet NZB releases"
+            >
+              {#if nzbChecking}
+                <span class="nzb-spinner" aria-hidden="true"></span>
+                <span>Checking NZBs…</span>
+              {:else if nzbQualifiedCount > 0}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>NZB · {nzbQualifiedCount} available</span>
+              {:else if nzbReleases.length > 0}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>NZB · {nzbReleases.length} filtered</span>
+              {:else}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>No NZBs yet</span>
+              {/if}
             </button>
           {/if}
           {#if !details?.in_watchlist && !playableId && candidate.tmdb_id > 0}
@@ -273,6 +466,9 @@
         {#if directorName}
           <span class="status-pill muted">{candidate.media_type === 'tv' ? 'Creator' : 'Director'}: {directorName}</span>
         {/if}
+        {#if details?.availability_label}
+          <span class="status-pill info">{details.availability_label}</span>
+        {/if}
         {#if details?.genres}
           {#each details.genres as g (g.id)}
             <span class="status-pill info">{g.name}</span>
@@ -287,6 +483,23 @@
         >
           {feedback.text}
         </div>
+      {/if}
+
+      {#if !tvToken && nzbPickerOpen && candidate.tmdb_id > 0}
+        <NZBReleasePicker
+          title={details?.title || candidate.title}
+          mediaType={details?.media_type || candidate.media_type}
+          tmdbId={details?.tmdb_id || candidate.tmdb_id}
+          year={details?.year || candidate.year || 0}
+          posterUrl={details?.poster_url || candidate.poster_url || ''}
+          releases={nzbReleases}
+          loading={nzbChecking}
+          error={nzbError}
+          onRefresh={() => void checkNzbAvailability(candidate, true)}
+          onGrabbed={(relTitle) => {
+            feedback = { tone: 'ok', text: `Grabbed "${relTitle}" via Native Usenet Engine!` };
+          }}
+        />
       {/if}
 
       {#if details?.overview || candidate.overview}
@@ -350,15 +563,20 @@
         </section>
       {/if}
 
-      <!-- Actors / Cast Row -->
+      <!-- Actors / Cast Row (Clickable to filter by actor) -->
       {#if castList.length > 0}
         <section style="display:flex;flex-direction:column;gap:0.5rem;">
           <h3 style="margin:0;font-size:0.98rem;">Cast &amp; Actors</h3>
           <div class="horiz-strip">
-            {#each castList.slice(0, 10) as actor (actor.name)}
-              <div class="cast-card">
+            {#each castList.slice(0, 10) as actor (`${actor.id || 0}-${actor.name}`)}
+              <button
+                type="button"
+                class="cast-card"
+                data-tv-focusable
+                onclick={() => onSelectActor?.(actor)}
+              >
                 {#if actor.profile_url}
-                  <img src={actor.profile_url} alt={actor.name} loading="lazy" />
+                  <img src={tmdbImageUrl(actor.profile_url, 'w185', tvToken)} alt={actor.name} loading="lazy" decoding="async" />
                 {:else}
                   <div class="cast-avatar-fallback">{actor.name.slice(0, 2).toUpperCase()}</div>
                 {/if}
@@ -366,7 +584,7 @@
                 {#if actor.character}
                   <span style="font-size:0.7rem;color:#94a3b8;line-height:1.15;">{actor.character}</span>
                 {/if}
-              </div>
+              </button>
             {/each}
           </div>
         </section>
@@ -444,6 +662,73 @@
     pointer-events: none;
   }
 
+  .detail-trailer-media {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: #000;
+    object-fit: contain;
+    z-index: 2;
+  }
+
+  .detail-trailer-btn {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.44rem 0.85rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+
+  .detail-trailer-btn:hover,
+  .detail-trailer-btn:focus-visible {
+    background: rgba(124, 58, 237, 0.92);
+    border-color: rgba(196, 181, 253, 0.7);
+    transform: translateY(-1px);
+    outline: none;
+  }
+
+  .detail-trailer-close {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.32rem 0.7rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+
+  .detail-trailer-close:hover,
+  .detail-trailer-close:focus-visible {
+    background: rgba(220, 38, 38, 0.88);
+    border-color: rgba(252, 165, 165, 0.7);
+    outline: none;
+  }
+
   .ep-row-btn:focus-visible,
   .similar-card:focus-visible {
     outline: 2px solid #38bdf8;
@@ -466,11 +751,26 @@
 
   .cast-card {
     flex: 0 0 92px;
+    padding: 0.25rem;
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
     gap: 0.28rem;
+    transition: border-color 120ms ease, transform 120ms ease;
+  }
+
+  .cast-card:hover,
+  .cast-card:focus-visible {
+    border-color: #7c3aed;
+    transform: translateY(-2px);
+    outline: none;
   }
 
   .cast-card img,
@@ -541,5 +841,46 @@
     text-align: left;
     font: inherit;
     cursor: pointer;
+  }
+
+  .nzb-avail-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.42rem 0.78rem;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(30, 41, 59, 0.72);
+    color: #cbd5e1;
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .nzb-avail-btn:hover {
+    border-color: #38bdf8;
+    color: #f8fafc;
+  }
+  .nzb-avail-btn.available {
+    border-color: rgba(16, 185, 129, 0.65);
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+  }
+  .nzb-avail-btn.active {
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.38);
+  }
+  .nzb-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    border: 2px solid rgba(148, 163, 184, 0.35);
+    border-top-color: #38bdf8;
+    animation: nzbSpin 0.8s linear infinite;
+  }
+  @keyframes nzbSpin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

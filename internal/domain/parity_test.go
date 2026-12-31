@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
 func TestTMDBv4BearerAndv3KeyAutoDetection(t *testing.T) {
@@ -132,73 +134,52 @@ func TestSparseZeroFileAndRuntimeTruncationIntegrity(t *testing.T) {
 	}
 }
 
-func TestPosterProxyAndBlocklistReplace(t *testing.T) {
-	deletedFile := false
-	blocklistedHist := false
-	searched := false
-	sawPlexToken := ""
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.URL.Path == "/plex/library/metadata/42/thumb/1":
-			sawPlexToken = r.Header.Get("X-Plex-Token")
-			w.Header().Set("Content-Type", "image/jpeg")
-			_, _ = w.Write([]byte("\xff\xd8\xff\xe0fakejpeg"))
-		case r.Method == http.MethodDelete && r.URL.Path == "/radarr/api/v3/moviefile/77":
-			deletedFile = true
-			w.WriteHeader(http.StatusOK)
-		case r.URL.Path == "/radarr/api/v3/history/movie":
-			_ = json.NewEncoder(w).Encode([]map[string]any{{"id": 888, "eventType": "grabbed"}})
-		case r.Method == http.MethodPost && r.URL.Path == "/radarr/api/v3/history/failed/888":
-			blocklistedHist = true
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodPost && r.URL.Path == "/radarr/api/v3/command":
-			searched = true
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 1})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
+func TestNativeAuditUsenetResumeAndBlocklistRegrab(t *testing.T) {
 	store := NewMemoryStore()
-	resolver := NewSettingsResolver(store, nil)
-	_ = resolver.SaveOverrides(context.Background(), map[string]string{
-		"plex_url":       srv.URL + "/plex",
-		"plex_token":     "secret-plex-token",
-		"radarr_url":     srv.URL + "/radarr",
-		"radarr_api_key": "secret-radarr-key",
-	}, nil, "admin")
-
-	plex := NewPlexLibraryProvider(resolver, srv.Client())
-	arr := NewArrAcquisitionProvider(resolver, srv.Client())
-	svc := NewService(Options{
-		Store:       store,
-		Library:     plex,
-		Acquisition: arr,
-	})
+	svc := NewService(Options{Store: store})
 	mux := http.NewServeMux()
 	svc.Register(mux, nil)
 
-	// Valid poster proxy attaches X-Plex-Token server-side
+	// Pause Usenet engine and seed a failed Usenet job + CAM media file
+	svc.usenetMgr.PauseAll(context.Background())
+	_ = store.UpsertUsenetJob(context.Background(), &usenet.Job{
+		ID:             "11111111-1111-1111-1111-111111111111",
+		Title:          "Cliff Booth",
+		ReleaseTitle:   "Cliff.Booth.2026.1080p.WEB-DL-BAD",
+		MediaType:      "movie",
+		TMDBID:         777,
+		Status:         usenet.StatusFailed,
+		TotalArticles:  100,
+		FailedArticles: 42,
+		ErrorMessage:   "missing articles",
+	})
+
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/poster?path=/library/metadata/42/thumb/1", nil))
-	if rec.Code != http.StatusOK || sawPlexToken != "secret-plex-token" || rec.Header().Get("Content-Type") != "image/jpeg" {
-		t.Fatalf("poster proxy failed: code=%d tok=%q ct=%q", rec.Code, sawPlexToken, rec.Header().Get("Content-Type"))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/audit/run", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("audit run failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var detail AuditRunDetail
+	if err := json.Unmarshal(rec.Body.Bytes(), &detail); err != nil {
+		t.Fatal(err)
 	}
 
-	// Path traversal rejected
-	recBad := httptest.NewRecorder()
-	mux.ServeHTTP(recBad, httptest.NewRequest(http.MethodGet, "/api/poster?path=/../etc/passwd", nil))
-	if recBad.Code == http.StatusOK {
-		t.Fatalf("expected traversal path to be rejected")
+	foundRegrab := false
+	for _, f := range detail.Findings {
+		if f.FixAction == FixActionUsenetBlocklistRegrab {
+			foundRegrab = true
+			fRec := httptest.NewRecorder()
+			mux.ServeHTTP(fRec, httptest.NewRequest(http.MethodPost, "/api/audit/findings/"+f.ID+"/fix", nil))
+			if fRec.Code != http.StatusOK {
+				t.Fatalf("blocklist regrab fix failed: %d %s", fRec.Code, fRec.Body.String())
+			}
+		}
 	}
-
-	// Blocklist & Replace
-	if _, err := arr.BlocklistAndReplace(context.Background(), "radarr", 10, 77); err != nil {
-		t.Fatalf("BlocklistAndReplace: %v", err)
+	if !foundRegrab {
+		t.Fatalf("expected usenet_blocklist_regrab finding in audit: %+v", detail.Findings)
 	}
-	if !deletedFile || !blocklistedHist || !searched {
-		t.Fatalf("expected delete=%v blocklist=%v search=%v all true", deletedFile, blocklistedHist, searched)
+	bl, _ := store.ListReleaseBlocklist(context.Background(), 50)
+	if len(bl) != 1 || bl[0].ReleaseTitle != "Cliff.Booth.2026.1080p.WEB-DL-BAD" {
+		t.Fatalf("expected release added to native blocklist, got %+v", bl)
 	}
 }

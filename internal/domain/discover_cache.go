@@ -26,41 +26,35 @@ const (
 )
 
 // crossRefSnapshot is an immutable in-memory index used by Discover so enrichment
-// NEVER performs live HTTP requests to Plex, Sonarr, or Radarr on the request path.
+// resolves 100% natively from local PostgreSQL state (<1ms, zero external HTTP calls).
 type crossRefSnapshot struct {
 	libByTMDB      map[string]string // "movie:123" -> library_item_id
 	libByTitleYear map[string]string // normalized title|year -> library_item_id
 	watchlistKeys  map[string]bool   // "movie:123" -> true
-	activeDLKeys   map[string]string // "movie:123" -> stage
+	activeDLKeys   map[string]string // "movie:123" -> detail
 	reqMap         map[string]MediaRequest
-	plexInv        *LibraryInventory
-	arrSnap        *AcquisitionSnapshot
 	updatedAt      time.Time
 }
 
-// LibraryCrossRefIndex maintains a background-refreshed in-memory cross-reference snapshot.
+// LibraryCrossRefIndex maintains a background-refreshed in-memory cross-reference snapshot
+// backed 100% natively by core.library_items, core.usenet_jobs, core.download_activities, and core.watchlist_items.
 type LibraryCrossRefIndex struct {
-	store       Store
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	logger      *slog.Logger
+	store  Store
+	logger *slog.Logger
 
 	mu      sync.RWMutex
 	snap    *crossRefSnapshot
 	localMu sync.Mutex
-	remMu   sync.Mutex
 }
 
-// NewLibraryCrossRefIndex constructs an empty in-memory cross-reference index.
-func NewLibraryCrossRefIndex(store Store, library LibraryProvider, acquisition AcquisitionProvider, logger *slog.Logger) *LibraryCrossRefIndex {
+// NewLibraryCrossRefIndex constructs an empty in-memory native cross-reference index.
+func NewLibraryCrossRefIndex(store Store, logger *slog.Logger) *LibraryCrossRefIndex {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &LibraryCrossRefIndex{
-		store:       store,
-		library:     library,
-		acquisition: acquisition,
-		logger:      logger,
+		store:  store,
+		logger: logger,
 		snap: &crossRefSnapshot{
 			libByTMDB:      make(map[string]string),
 			libByTitleYear: make(map[string]string),
@@ -71,11 +65,10 @@ func NewLibraryCrossRefIndex(store Store, library LibraryProvider, acquisition A
 	}
 }
 
-// Start launches periodic 2-minute background refresh of local DB + Plex/Sonarr/Radarr snapshots.
+// Start launches periodic 2-minute background refresh of the native local DB snapshot.
 func (idx *LibraryCrossRefIndex) Start(ctx context.Context) {
 	go func() {
 		idx.RefreshLocal(ctx)
-		idx.RefreshRemote(ctx)
 
 		ticker := time.NewTicker(2 * time.Minute)
 		defer ticker.Stop()
@@ -85,18 +78,17 @@ func (idx *LibraryCrossRefIndex) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				idx.RefreshLocal(ctx)
-				idx.RefreshRemote(ctx)
 			}
 		}
 	}()
 }
 
-// InvalidateLocal immediately refreshes the fast DB-backed index in the background (or inline if quick).
+// InvalidateLocal immediately refreshes the fast DB-backed index in the background.
 func (idx *LibraryCrossRefIndex) InvalidateLocal() {
 	go idx.RefreshLocal(context.Background())
 }
 
-// RefreshLocal rebuilds the local DB portion (library_items, watchlist, activities, requests) in milliseconds.
+// RefreshLocal rebuilds the native index (library_items, usenet_jobs, download_activities, watchlist, requests) in milliseconds.
 func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 	idx.localMu.Lock()
 	defer idx.localMu.Unlock()
@@ -104,6 +96,7 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 	items, _ := idx.store.ListLibraryItems(ctx, "all", "", 20000)
 	wl, _ := idx.store.ListWatchlistItems(ctx, "all")
 	acts, _ := idx.store.ListDownloadActivities(ctx, 100)
+	usenetJobs, _ := idx.store.ListUsenetJobs(ctx, 100)
 	reqs, _ := idx.store.ListRequests(ctx, 200)
 
 	libByTMDB := make(map[string]string, len(items))
@@ -122,9 +115,14 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 		wlKeys[w.MediaType+":"+strconv.Itoa(w.TMDBID)] = true
 	}
 	activeDL := make(map[string]string)
+	for _, j := range usenetJobs {
+		if j.TMDBID > 0 && j.Status != "completed" && j.Status != "failed" && j.Status != "cancelled" {
+			activeDL[j.MediaType+":"+strconv.Itoa(j.TMDBID)] = "Native Usenet: " + j.Status
+		}
+	}
 	for _, a := range acts {
-		if a.Stage != "ready" && a.Stage != "failed" {
-			activeDL[a.MediaType+":"+strconv.Itoa(a.TMDBID)] = a.Stage
+		if a.TMDBID > 0 && a.Stage != "ready" && a.Stage != "failed" && a.Stage != "cancelled" {
+			activeDL[a.MediaType+":"+strconv.Itoa(a.TMDBID)] = "Pipeline: " + a.Stage
 		}
 	}
 	reqMap := make(map[string]MediaRequest, len(reqs))
@@ -139,52 +137,20 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 		watchlistKeys:  wlKeys,
 		activeDLKeys:   activeDL,
 		reqMap:         reqMap,
-		plexInv:        idx.snap.plexInv,
-		arrSnap:        idx.snap.arrSnap,
 		updatedAt:      time.Now().UTC(),
 	}
 	idx.snap = next
 	idx.mu.Unlock()
 }
 
-// RefreshRemote refreshes cached Plex + Sonarr/Radarr status off the HTTP request path.
-func (idx *LibraryCrossRefIndex) RefreshRemote(ctx context.Context) {
-	idx.remMu.Lock()
-	defer idx.remMu.Unlock()
-
-	rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	var inv *LibraryInventory
-	var acq *AcquisitionSnapshot
-	var wg sync.WaitGroup
-	if idx.library != nil && idx.library.Configured(rCtx) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			inv, _ = idx.library.Inventory(rCtx)
-		}()
+func normalizeTitleYearKey(mediaType, title string, year int) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
 	}
-	if idx.acquisition != nil && idx.acquisition.Configured(rCtx) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			acq, _ = idx.acquisition.StatusSnapshot(rCtx)
-		}()
-	}
-	wg.Wait()
-
-	idx.mu.Lock()
-	cp := *idx.snap
-	if inv != nil {
-		cp.plexInv = inv
-	}
-	if acq != nil {
-		cp.arrSnap = acq
-	}
-	cp.updatedAt = time.Now().UTC()
-	idx.snap = &cp
-	idx.mu.Unlock()
+	return fmt.Sprintf("%s|%s|%d", strings.ToLower(strings.TrimSpace(mediaType)), b.String(), year)
 }
 
 func (idx *LibraryCrossRefIndex) snapshot() *crossRefSnapshot {
@@ -237,20 +203,24 @@ func (s *crossRefSnapshot) resolve(mediaType string, tmdbID int, title string, y
 		}
 	}
 
-	// 2. Active download pipeline
-	if stage, ok := s.activeDLKeys[key]; ok {
-		return LocalStatusDownloading, "Pipeline: " + stage, ""
+	// 2. Active Native Usenet / download pipeline
+	if detail, ok := s.activeDLKeys[key]; ok {
+		return LocalStatusDownloading, detail, ""
 	}
 
-	// 3. Cached Plex / Radarr / Sonarr / Requests
-	st, det := resolveLocalStatus(mediaType, tmdbID, title, year, s.plexInv, s.arrSnap, s.reqMap)
-	if st != LocalStatusNotInLibrary {
-		return st, det, ""
-	}
-
-	// 4. Auto-download watchlist
+	// 3. Auto-download watchlist
 	if s.watchlistKeys[key] {
 		return LocalStatusMonitored, "On Auto-Download Watchlist", ""
+	}
+
+	// 4. Local MediaRequest record fallback
+	if r, ok := s.reqMap[key]; ok {
+		switch r.Status {
+		case "available", "ready":
+			return LocalStatusInLibrary, "Available in local library", ""
+		case "downloading", "searching", "unpacking", "transcoding", "moving":
+			return LocalStatusDownloading, "Downloading via Native Usenet", ""
+		}
 	}
 
 	return LocalStatusNotInLibrary, "", ""
@@ -383,11 +353,7 @@ func (cm *DiscoverCacheManager) triggerAsyncRefresh(
 	}()
 }
 
-// Discover returns a cached (4h fresh / 24h SWR) DiscoverResult.
-func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
-	if !cm.catalog.Configured(ctx) {
-		return cm.catalog.Discover(ctx, req)
-	}
+func (cm *DiscoverCacheManager) discoverCacheKey(ctx context.Context, req DiscoverQuery) (string, string, int) {
 	region := strings.ToUpper(strings.TrimSpace(req.Region))
 	if region == "" && cm.resolver != nil {
 		region = strings.ToUpper(strings.TrimSpace(cm.resolver.Resolve(ctx).TMDBRegion))
@@ -400,16 +366,70 @@ func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery)
 		page = 1
 	}
 	key := makeCacheKey(
-		"discover",
+		"discover_v2",
 		strings.ToLower(strings.TrimSpace(req.Section)),
 		strings.ToLower(strings.TrimSpace(req.MediaType)),
 		strings.ToLower(strings.TrimSpace(req.ReleaseFilter)),
 		strconv.Itoa(req.ProviderID),
 		strconv.Itoa(req.GenreID),
 		region,
+		strings.ToLower(strings.TrimSpace(req.OrigLanguage)),
+		strings.ToUpper(strings.TrimSpace(req.OriginCountry)),
+		strconv.FormatBool(req.MajorOnly),
 		strconv.Itoa(page),
 		strings.ToLower(strings.TrimSpace(req.Query)),
 	)
+	return key, region, page
+}
+
+// DiscoverCachedOnly returns an instant cached DiscoverResult from memory or core.discover_cache
+// without EVER blocking on a live TMDB HTTP request. On cache miss or stale hit, it triggers a
+// non-blocking background refresh so subsequent loads are warm.
+func (cm *DiscoverCacheManager) DiscoverCachedOnly(ctx context.Context, req DiscoverQuery) (*DiscoverResult, bool) {
+	if cm == nil || cm.catalog == nil || !cm.catalog.Configured(ctx) {
+		return nil, false
+	}
+	key, region, page := cm.discoverCacheKey(ctx, req)
+	reqCopy := req
+	reqCopy.Region = region
+	reqCopy.Page = page
+
+	freshTTL := discoverFreshTTL
+	staleTTL := discoverStaleTTL
+	if strings.TrimSpace(req.Query) != "" {
+		freshTTL = 30 * time.Minute
+		staleTTL = 4 * time.Hour
+	}
+
+	fetchFn := func(fCtx context.Context) ([]byte, error) {
+		res, err := cm.catalog.Discover(fCtx, reqCopy)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	}
+
+	now := time.Now().UTC()
+	if ent, ok := cm.getEntry(ctx, key); ok {
+		var out DiscoverResult
+		if err := json.Unmarshal(ent.PayloadJSON, &out); err == nil {
+			if now.After(ent.ExpiresAt) {
+				cm.triggerAsyncRefresh(key, "discover", freshTTL, staleTTL, fetchFn)
+			}
+			return &out, true
+		}
+	}
+
+	cm.triggerAsyncRefresh(key, "discover", freshTTL, staleTTL, fetchFn)
+	return nil, false
+}
+
+// Discover returns a cached (4h fresh / 24h SWR) DiscoverResult.
+func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
+	if !cm.catalog.Configured(ctx) {
+		return cm.catalog.Discover(ctx, req)
+	}
+	key, _, _ := cm.discoverCacheKey(ctx, req)
 
 	freshTTL := discoverFreshTTL
 	staleTTL := discoverStaleTTL
@@ -456,6 +476,9 @@ func (cm *DiscoverCacheManager) Details(ctx context.Context, mediaType string, t
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	if out.AvailabilityLabel == "" {
+		out.AvailabilityLabel = computeAvailabilityLabel(&out)
+	}
 	return &out, nil
 }
 
@@ -491,17 +514,23 @@ func (cm *DiscoverCacheManager) Trailer(ctx context.Context, mediaType string, t
 	if tmdbID <= 0 || !cm.catalog.Configured(ctx) {
 		return &TrailerInfo{MediaType: mediaType, TMDBID: tmdbID}, nil
 	}
-	key := makeCacheKey("trailer", mediaType, strconv.Itoa(tmdbID))
+	key := makeCacheKey("trailer_v2", mediaType, strconv.Itoa(tmdbID))
 	raw, err := cm.getOrFetchSWR(ctx, key, "trailer", trailerFreshTTL, trailerStaleTTL, func(fCtx context.Context) ([]byte, error) {
 		det, err := cm.Details(fCtx, mediaType, tmdbID)
 		if err != nil {
 			return nil, err
 		}
+		avail := det.AvailabilityLabel
+		if avail == "" {
+			avail = computeAvailabilityLabel(det)
+		}
 		info := TrailerInfo{
-			MediaType:   mediaType,
-			TMDBID:      tmdbID,
-			TrailerKey:  det.TrailerKey,
-			TrailerName: det.TrailerName,
+			MediaType:         mediaType,
+			TMDBID:            tmdbID,
+			TrailerKey:        det.TrailerKey,
+			TrailerName:       det.TrailerName,
+			WatchProviders:    det.WatchProviders,
+			AvailabilityLabel: avail,
 		}
 		if det.TrailerKey != "" {
 			info.EmbedURL = "https://www.youtube-nocookie.com/embed/" + det.TrailerKey + "?autoplay=1&controls=0&rel=0&modestbranding=1&playsinline=1"
@@ -512,6 +541,34 @@ func (cm *DiscoverCacheManager) Trailer(ctx context.Context, mediaType string, t
 		return nil, err
 	}
 	var out TrailerInfo
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PersonCredits returns cached (12h fresh / 48h SWR) actor credits from TMDB.
+func (cm *DiscoverCacheManager) PersonCredits(ctx context.Context, personID int, name string) (*PersonCreditsResult, error) {
+	prov, ok := cm.catalog.(PersonCreditsProvider)
+	if !ok || !cm.catalog.Configured(ctx) {
+		return &PersonCreditsResult{
+			Person: PersonProfile{ID: personID, Name: strings.TrimSpace(name)},
+			Items:  []DiscoverItem{},
+		}, nil
+	}
+	normName := strings.ToLower(strings.TrimSpace(name))
+	key := makeCacheKey("person_credits", strconv.Itoa(personID), normName)
+	raw, err := cm.getOrFetchSWR(ctx, key, "person_credits", genresFreshTTL, genresStaleTTL, func(fCtx context.Context) ([]byte, error) {
+		res, err := prov.PersonCredits(fCtx, personID, name)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out PersonCreditsResult
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}

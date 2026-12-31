@@ -3,9 +3,16 @@ package dev.jaymart.media.tv
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
+import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -20,6 +27,9 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 class MainActivity : AppCompatActivity() {
 
@@ -35,6 +45,10 @@ class MainActivity : AppCompatActivity() {
 
     private var lastBackHandledMs: Long = 0L
     private var lastUnloadedBackMs: Long = 0L
+
+    private val appsCacheLock = Any()
+    @Volatile private var cachedAppsJson: String? = null
+    @Volatile private var cachedAppsAtMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -66,6 +80,17 @@ class MainActivity : AppCompatActivity() {
             showSetupScreen("")
         } else {
             launchTVMode(savedUrl)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.hasCategory(Intent.CATEGORY_HOME) && ::webView.isInitialized && webView.visibility == View.VISIBLE) {
+            webView.evaluateJavascript(
+                "(function(){ if (typeof window.MediaTVOnHomePressed === 'function') window.MediaTVOnHomePressed(); })();",
+                null
+            )
         }
     }
 
@@ -131,6 +156,127 @@ class MainActivity : AppCompatActivity() {
         return if (withScheme.length > 10 && withScheme.contains(".")) withScheme else null
     }
 
+    private fun isDefaultHomeLauncher(): Boolean {
+        return try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                addCategory(Intent.CATEGORY_HOME)
+            }
+            val resolved = packageManager.resolveActivity(homeIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            resolved?.activityInfo?.packageName == packageName
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun preferredRank(pkg: String): Int {
+        val exactIdx = PREFERRED_PACKAGES.indexOf(pkg)
+        if (exactIdx >= 0) return exactIdx
+        if (pkg.startsWith("com.liskovsoft.smarttubetv")) return 2
+        return -1
+    }
+
+    private fun drawableToDataUrl(drawable: Drawable, width: Int, height: Int): String {
+        return try {
+            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, width, height)
+            drawable.draw(canvas)
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 85, out)
+            bitmap.recycle()
+            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            "data:image/png;base64,$encoded"
+        } catch (_: Throwable) {
+            ""
+        }
+    }
+
+    private fun buildInstalledAppsJson(): String {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
+        }
+        val resolvedList = try {
+            pm.queryIntentActivities(intent, 0)
+        } catch (_: Throwable) {
+            emptyList<ResolveInfo>()
+        }
+
+        val unique = LinkedHashMap<String, ResolveInfo>()
+        for (ri in resolvedList) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == packageName) continue
+            if (!unique.containsKey(pkg)) {
+                unique[pkg] = ri
+            }
+        }
+
+        data class AppEntry(
+            val packageName: String,
+            val label: String,
+            val iconDataUrl: String,
+            val preferred: Boolean,
+            val rank: Int,
+            val isBanner: Boolean
+        )
+
+        val entries = ArrayList<AppEntry>(unique.size)
+        for ((pkg, ri) in unique) {
+            val label = try {
+                ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifEmpty { pkg }
+            } catch (_: Throwable) {
+                pkg
+            }
+            val banner = try {
+                ri.activityInfo?.loadBanner(pm) ?: ri.activityInfo?.applicationInfo?.loadBanner(pm)
+            } catch (_: Throwable) {
+                null
+            }
+            val isBanner = banner != null
+            val iconDataUrl = if (banner != null) {
+                drawableToDataUrl(banner, 160, 90)
+            } else {
+                val icon = try {
+                    ri.loadIcon(pm)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (icon != null) drawableToDataUrl(icon, 96, 96) else ""
+            }
+            val rank = preferredRank(pkg)
+            entries.add(
+                AppEntry(
+                    packageName = pkg,
+                    label = label,
+                    iconDataUrl = iconDataUrl,
+                    preferred = rank >= 0,
+                    rank = rank,
+                    isBanner = isBanner
+                )
+            )
+        }
+
+        entries.sortWith(
+            compareBy<AppEntry>(
+                { if (it.preferred) 0 else 1 },
+                { if (it.preferred) it.rank else Int.MAX_VALUE },
+                { it.label.lowercase() }
+            )
+        )
+
+        val arr = JSONArray()
+        for (entry in entries) {
+            val obj = JSONObject()
+            obj.put("packageName", entry.packageName)
+            obj.put("label", entry.label)
+            obj.put("iconDataUrl", entry.iconDataUrl)
+            obj.put("preferred", entry.preferred)
+            obj.put("isBanner", entry.isBanner)
+            arr.put(obj)
+        }
+        return arr.toString()
+    }
+
     private fun handleTVBackPress() {
         val now = SystemClock.elapsedRealtime()
         if (now - lastBackHandledMs < 250L) {
@@ -139,7 +285,9 @@ class MainActivity : AppCompatActivity() {
         lastBackHandledMs = now
 
         if (webView.visibility != View.VISIBLE) {
-            finishAffinity()
+            if (!isDefaultHomeLauncher()) {
+                finishAffinity()
+            }
             return
         }
         webView.evaluateJavascript(
@@ -147,13 +295,19 @@ class MainActivity : AppCompatActivity() {
         ) { rawResult ->
             val cleaned = rawResult?.trim()?.trim('"')?.lowercase().orEmpty()
             when (cleaned) {
-                "exit" -> finishAffinity()
-                "unloaded" -> {
-                    val t = SystemClock.elapsedRealtime()
-                    if (t - lastUnloadedBackMs < 2500L) {
+                "exit" -> {
+                    if (!isDefaultHomeLauncher()) {
                         finishAffinity()
-                    } else {
-                        lastUnloadedBackMs = t
+                    }
+                }
+                "unloaded" -> {
+                    if (!isDefaultHomeLauncher()) {
+                        val t = SystemClock.elapsedRealtime()
+                        if (t - lastUnloadedBackMs < 2500L) {
+                            finishAffinity()
+                        } else {
+                            lastUnloadedBackMs = t
+                        }
                     }
                 }
             }
@@ -190,6 +344,66 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class MediaTVJsBridge {
+
+        @JavascriptInterface
+        fun listInstalledApps(): String {
+            val now = SystemClock.elapsedRealtime()
+            val cached = cachedAppsJson
+            if (cached != null && now - cachedAppsAtMs < APPS_CACHE_TTL_MS) {
+                return cached
+            }
+            synchronized(appsCacheLock) {
+                val now2 = SystemClock.elapsedRealtime()
+                val cached2 = cachedAppsJson
+                if (cached2 != null && now2 - cachedAppsAtMs < APPS_CACHE_TTL_MS) {
+                    return cached2
+                }
+                val fresh = buildInstalledAppsJson()
+                cachedAppsJson = fresh
+                cachedAppsAtMs = SystemClock.elapsedRealtime()
+                return fresh
+            }
+        }
+
+        @JavascriptInterface
+        fun launchApp(packageName: String): Boolean {
+            val cleanPkg = packageName.trim()
+            if (cleanPkg.isEmpty()) return false
+            return try {
+                val launchIntent =
+                    packageManager.getLeanbackLaunchIntentForPackage(cleanPkg)
+                        ?: packageManager.getLaunchIntentForPackage(cleanPkg)
+                        ?: return false
+                launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                runOnUiThread {
+                    try {
+                        startActivity(launchIntent)
+                    } catch (_: Throwable) {
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun openAndroidSettings() {
+            runOnUiThread {
+                try {
+                    val intent = Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(intent)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun isDefaultLauncher(): Boolean {
+            return isDefaultHomeLauncher()
+        }
 
         @JavascriptInterface
         fun onPaired(tvToken: String) {
@@ -248,7 +462,9 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun quitApp() {
             runOnUiThread {
-                finishAffinity()
+                if (!isDefaultHomeLauncher()) {
+                    finishAffinity()
+                }
             }
         }
     }
@@ -257,5 +473,24 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "media_tv_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_TV_TOKEN = "tv_device_token"
+        private const val APPS_CACHE_TTL_MS = 60_000L
+
+        private val PREFERRED_PACKAGES = listOf(
+            "com.google.android.youtube.tv",
+            "com.teamsmart.videomanager.tv",
+            "com.liskovsoft.smarttubetv.beta",
+            "com.netflix.ninja",
+            "com.amazon.amazonvideo.livingroom",
+            "com.disney.disneyplus",
+            "com.hulu.livingroomplus",
+            "com.wbd.stream",
+            "com.hbo.hbonow",
+            "com.apple.atve.androidtv.appletv",
+            "com.peacocktv.peacockandroid",
+            "com.cbs.ott",
+            "com.spotify.tv.android",
+            "tv.twitch.android.app",
+            "com.android.vending"
+        )
     }
 }

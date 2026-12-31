@@ -120,7 +120,7 @@ func main() {
 		Name:         cfg.AppSlug,
 		Title:        cfg.AppName,
 		Version:      "1.0.0",
-		Description:  "Unified Media platform: Streaming Explorer (TMDB v3/v4 + Plex/Sonarr/Radarr), Intel QSV HEVC/EAC3 Transcoder + mkvpropedit, and Gemini AI Media Audit.",
+		Description:  "100% Native Media platform: Streaming Explorer (TMDB), Built-in Go Usenet NNTP Engine + Newznab, Intel QSV HEVC/EAC3 Transcoder + mkvpropedit, Native Streaming, and Gemini AI Media Audit.",
 		WebsiteURL:   cfg.PublicOrigin,
 		Instructions: "Use media_* tools to discover streaming titles, inspect library status, request movies/TV, manage transcode jobs, and run or inspect AI media health audits.",
 	})
