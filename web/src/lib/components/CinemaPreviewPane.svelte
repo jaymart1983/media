@@ -1486,7 +1486,7 @@
 
   .exp-similar-poster {
     width: 104px;
-    aspect-ratio: 8 / 9;
+    aspect-ratio: 2 / 3;
     border-radius: 6px;
     overflow: hidden;
     background: #17192f;
@@ -1496,7 +1496,7 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    object-position: center 20%;
+    object-position: center;
     display: block;
   }
 

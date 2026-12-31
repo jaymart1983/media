@@ -212,7 +212,7 @@
   let lastFocusedTileEl: HTMLElement | null = null;
   let leftScrollEl = $state<HTMLElement | null>(null);
 
-  const MOVIE_EST_ROW_PX = 148;
+  const MOVIE_EST_ROW_PX = 152;
   const hidePreviewPane = $derived(navBarFocused && !expandedItem);
   const movieCols = $derived(
     hidePreviewPane
@@ -3372,10 +3372,10 @@
     border-color: var(--tv-accent, #a78bfa);
   }
 
-  /* ~25% shorter poster tiles (8:9 instead of 2:3) — opaque solid fallback for Mali-G31 speed */
+  /* True 2:3 theatrical poster aspect ratio — zero top/bottom title cropping on artwork-only tiles */
   .tv-poster {
     position: relative;
-    aspect-ratio: 8 / 9;
+    aspect-ratio: 2 / 3;
     background: var(--tv-surface, #17192f);
     overflow: hidden;
   }
@@ -3384,7 +3384,7 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
-    object-position: center 20%;
+    object-position: center;
     display: block;
   }
 
