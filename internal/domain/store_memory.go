@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
 var ErrNotFound = errors.New("not found")
@@ -31,8 +32,13 @@ type MemoryStore struct {
 	pairCodes    map[string]TVPairingCode
 	tvDevices     map[string]TVDevice
 	appCodes      map[string]TVAppDownloadCode
-	discoverCache map[string]DiscoverCacheEntry
-	uiPrefs       map[string]UserUIPrefs
+	discoverCache   map[string]DiscoverCacheEntry
+	uiPrefs         map[string]UserUIPrefs
+	usenetServers   map[string]UsenetServerRecord
+	qualityProfiles map[string]QualityProfile
+	blocklist       map[string]ReleaseBlocklistEntry
+	usenetJobs      map[string]usenet.Job
+	monitoredSeries map[int]MonitoredSeries
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.
@@ -54,8 +60,32 @@ func NewMemoryStore() *MemoryStore {
 		pairCodes:    make(map[string]TVPairingCode),
 		tvDevices:     make(map[string]TVDevice),
 		appCodes:      make(map[string]TVAppDownloadCode),
-		discoverCache: make(map[string]DiscoverCacheEntry),
-		uiPrefs:       make(map[string]UserUIPrefs),
+		discoverCache:   make(map[string]DiscoverCacheEntry),
+		uiPrefs:         make(map[string]UserUIPrefs),
+		usenetServers:   make(map[string]UsenetServerRecord),
+		qualityProfiles: make(map[string]QualityProfile),
+		blocklist:       make(map[string]ReleaseBlocklistEntry),
+		usenetJobs:      make(map[string]usenet.Job),
+		monitoredSeries: make(map[int]MonitoredSeries),
+	}
+	qpID := uuid.NewString()
+	m.qualityProfiles[qpID] = QualityProfile{
+		ID:                   qpID,
+		Name:                 "4K/1080p HEVC + 5.1 Surround",
+		IsDefault:            true,
+		AllowedResolutions:   []string{"2160p", "1080p", "720p"},
+		PreferredResolutions: []string{"2160p", "1080p"},
+		PreferHEVC:           true,
+		PreferEAC351:         true,
+		PenalizeHEAAC:        true,
+		RejectCAMTS:          true,
+		MinSizeMB:            250,
+		MaxSizeMB:            45000,
+		MustContain:          []string{},
+		MustNotContain:       []string{"cam", "hdcam", "telesync", "ts", "hdts", "korsub", "sample", "3d", "sbs"},
+		CutoffScore:          175,
+		CreatedAt:            now,
+		UpdatedAt:            now,
 	}
 	m.profiles[defaultID] = TranscodeProfile{
 		ID:                         defaultID,

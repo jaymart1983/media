@@ -200,6 +200,8 @@ type RequestTitleInput struct {
 	Title            string `json:"title"`
 	Year             int    `json:"year"`
 	PosterURL        string `json:"poster_url"`
+	SeasonNumber     int    `json:"season_number,omitempty"`
+	EpisodeNumber    int    `json:"episode_number,omitempty"`
 	QualityProfileID int    `json:"quality_profile_id"`
 	RootFolderPath   string `json:"root_folder_path"`
 	SearchNow        bool   `json:"search_now"`
@@ -637,6 +639,9 @@ type IntegrationConfig struct {
 	TranscodeConcurrency int
 	TranscodeKeepBackup  bool
 	NewznabIndexersJSON  string
+	DownloadEngine       string // native_usenet | nzbget | arr | "" (auto)
+	UsenetSpeedLimitKBPS int64
+	UsenetServersJSON    string
 }
 
 // NewznabIndexer represents a configured Usenet Newznab indexer.

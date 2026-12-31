@@ -18,6 +18,149 @@
   let playStartFromZero = $state(false);
   let queryHandled = $state(false);
 
+  // Episodes & Missing Drawer state (Web UI only)
+  interface TVEpisodeMonitorView {
+    season_number: number;
+    episode_number: number;
+    name: string;
+    air_date?: string;
+    owned: boolean;
+    aired: boolean;
+    library_item_id?: string;
+    video_codec?: string;
+    height?: number;
+    audio_codec?: string;
+    audio_channels?: number;
+  }
+  interface TVSeasonMonitorView {
+    season_number: number;
+    name: string;
+    monitored: boolean;
+    owned_count: number;
+    missing_count: number;
+    total_count: number;
+    episodes: TVEpisodeMonitorView[];
+  }
+  let monitorShow = $state<TVShowGroup | null>(null);
+  let monitorMode = $state<'all' | 'future' | 'missing' | 'none'>('none');
+  let monitorSeasons = $state<TVSeasonMonitorView[]>([]);
+  let activeSeasonNum = $state(1);
+  let monitorLoading = $state(false);
+  let monitorSaving = $state(false);
+  let monitorNotice = $state('');
+  let grabbingEpKey = $state<string | null>(null);
+
+  async function openEpisodesDrawer(show: TVShowGroup) {
+    monitorShow = show;
+    monitorNotice = '';
+    monitorSeasons = [];
+    monitorLoading = true;
+    try {
+      if (show.tmdb_id > 0) {
+        const res = await apiFetch<{
+          monitor: { monitor_mode: 'all' | 'future' | 'missing' | 'none' };
+          seasons: TVSeasonMonitorView[];
+        }>(`/api/library/tv/${show.tmdb_id}/monitor`);
+        monitorMode = res.monitor?.monitor_mode || 'none';
+        monitorSeasons = res.seasons || [];
+      } else {
+        monitorMode = 'none';
+        monitorSeasons = show.seasons.map((s) => ({
+          season_number: s.season_number,
+          name: `Season ${s.season_number}`,
+          monitored: false,
+          owned_count: s.episodes.length,
+          missing_count: 0,
+          total_count: s.episodes.length,
+          episodes: s.episodes.map((e) => ({
+            season_number: s.season_number,
+            episode_number: e.episode_number || 0,
+            name: e.episode_title || `Episode ${e.episode_number}`,
+            owned: true,
+            aired: true,
+            library_item_id: e.id,
+            video_codec: e.video_codec,
+            height: e.height,
+            audio_codec: e.audio_codec,
+            audio_channels: e.audio_channels
+          }))
+        }));
+      }
+      if (monitorSeasons.length > 0) {
+        activeSeasonNum = monitorSeasons[0].season_number;
+      }
+    } catch {
+      monitorNotice = 'Unable to fetch season details from TMDB.';
+    } finally {
+      monitorLoading = false;
+    }
+  }
+
+  async function saveSeriesMonitor(nextMode: 'all' | 'future' | 'missing' | 'none') {
+    if (!monitorShow || monitorShow.tmdb_id <= 0) return;
+    monitorMode = nextMode;
+    monitorSaving = true;
+    try {
+      await apiFetch(`/api/library/tv/${monitorShow.tmdb_id}/monitor`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          title: monitorShow.title,
+          monitor_mode: nextMode,
+          seasons: monitorSeasons.map((s) => ({
+            season_number: s.season_number,
+            monitored: nextMode !== 'none'
+          }))
+        })
+      });
+      monitorNotice = `Monitoring updated to "${nextMode}"`;
+    } catch {
+      monitorNotice = 'Failed to save monitoring state.';
+    } finally {
+      monitorSaving = false;
+    }
+  }
+
+  async function autoGrabEpisode(show: TVShowGroup, season: number, episode = 0) {
+    const key = `${season}:${episode}`;
+    grabbingEpKey = key;
+    monitorNotice = '';
+    try {
+      await apiFetch('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: show.tmdb_id,
+          media_type: 'tv',
+          title: show.title,
+          year: show.year,
+          poster_url: show.poster_url,
+          season_number: season,
+          episode_number: episode
+        })
+      });
+      monitorNotice = episode > 0 ? `Auto-grab queued for S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}` : `Auto-grab queued for Season ${season}`;
+    } catch (err) {
+      monitorNotice = err instanceof Error ? err.message : 'Grab failed';
+    } finally {
+      grabbingEpKey = null;
+    }
+  }
+
+  function interactiveSearchEpisode(show: TVShowGroup, season: number, episode = 0) {
+    const qs = new URLSearchParams({
+      tab: 'search',
+      media_type: 'tv',
+      q: show.title
+    });
+    if (show.tmdb_id > 0) qs.set('tmdb_id', String(show.tmdb_id));
+    if (season > 0) qs.set('season', String(season));
+    if (episode > 0) qs.set('episode', String(episode));
+    void goto(`/downloads?${qs.toString()}`);
+  }
+
+  const activeSeasonView = $derived(
+    monitorSeasons.find((s) => s.season_number === activeSeasonNum) || monitorSeasons[0] || null
+  );
+
   function toCandidate(sh: TVShowGroup): PreviewCandidate {
     return {
       key: `show:${sh.key}`,
@@ -181,6 +324,16 @@
           }}
           onMoreInfo={(it) => (detailItem = it)}
         />
+        {#if focusedItem?.show_group}
+          <button
+            type="button"
+            class="mwap-btn mwap-btn-primary"
+            style="width:100%;margin-top:0.65rem;"
+            onclick={() => focusedItem?.show_group && void openEpisodesDrawer(focusedItem.show_group)}
+          >
+            Episodes &amp; Missing Manager
+          </button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -205,6 +358,154 @@
   />
 {/if}
 
+{#if monitorShow}
+  <div
+    class="ep-drawer-backdrop"
+    role="presentation"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) monitorShow = null;
+    }}
+  >
+    <aside class="ep-drawer mwap-card" aria-label="Episodes & Missing Manager">
+      <div class="ep-drawer-head">
+        <div>
+          <h2 style="margin:0;font-size:1.15rem;">{monitorShow.title}</h2>
+          <p style="margin:0.15rem 0 0;font-size:0.82rem;color:var(--text-muted);">
+            Episodes, missing tracker &amp; per-episode Usenet grab
+          </p>
+        </div>
+        <button type="button" class="mwap-btn" onclick={() => (monitorShow = null)}>Close</button>
+      </div>
+
+      {#if monitorShow.tmdb_id > 0}
+        <div class="ep-monitor-bar">
+          <span style="font-size:0.82rem;font-weight:600;">Series Monitor:</span>
+          <div class="seg-group">
+            {#each [['all', 'All'], ['future', 'Future'], ['missing', 'Missing'], ['none', 'Off']] as [val, label]}
+              <button
+                type="button"
+                class:active={monitorMode === val}
+                disabled={monitorSaving}
+                onclick={() => void saveSeriesMonitor(val as 'all' | 'future' | 'missing' | 'none')}
+              >
+                {label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      {#if monitorNotice}
+        <div style="font-size:0.82rem;padding:0.45rem 0.7rem;border-radius:8px;background:var(--accent-soft);">
+          {monitorNotice}
+        </div>
+      {/if}
+
+      {#if monitorLoading}
+        <p style="color:var(--text-muted);">Loading season &amp; episode catalog…</p>
+      {:else if monitorSeasons.length === 0}
+        <p style="color:var(--text-muted);">No season information available.</p>
+      {:else}
+        <div class="chip-row">
+          {#each monitorSeasons as s (s.season_number)}
+            <button
+              type="button"
+              class="mwap-btn {activeSeasonView?.season_number === s.season_number ? 'mwap-btn-primary' : ''}"
+              style="padding:0.3rem 0.65rem;font-size:0.8rem;"
+              onclick={() => (activeSeasonNum = s.season_number)}
+            >
+              S{s.season_number} ({s.owned_count}/{s.total_count}{#if s.missing_count > 0} · {s.missing_count} missing{/if})
+            </button>
+          {/each}
+        </div>
+
+        {#if activeSeasonView}
+          <div class="ep-season-actions">
+            <strong>{activeSeasonView.name}</strong>
+            <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+              <button
+                type="button"
+                class="mwap-btn mwap-btn-primary"
+                style="padding:0.3rem 0.65rem;font-size:0.8rem;"
+                disabled={grabbingEpKey === `${activeSeasonView.season_number}:0`}
+                onclick={() => monitorShow && void autoGrabEpisode(monitorShow, activeSeasonView.season_number, 0)}
+              >
+                Auto-Grab Season {activeSeasonView.season_number}
+              </button>
+              <button
+                type="button"
+                class="mwap-btn"
+                style="padding:0.3rem 0.65rem;font-size:0.8rem;"
+                onclick={() => monitorShow && interactiveSearchEpisode(monitorShow, activeSeasonView.season_number, 0)}
+              >
+                Interactive Search Season
+              </button>
+            </div>
+          </div>
+
+          <div class="ep-list">
+            {#each activeSeasonView.episodes as ep (`${ep.season_number}-${ep.episode_number}`)}
+              <div class="ep-row">
+                <div style="flex:1;min-width:0;">
+                  <div style="font-weight:600;font-size:0.86rem;">
+                    S{String(ep.season_number).padStart(2, '0')}E{String(ep.episode_number).padStart(2, '0')} — {ep.name || `Episode ${ep.episode_number}`}
+                  </div>
+                  <div style="font-size:0.75rem;color:var(--text-muted);">
+                    {ep.air_date || 'TBA'}
+                    {#if ep.owned}
+                      · Owned {#if ep.height}{ep.height}p{/if} {#if ep.video_codec}{ep.video_codec.toUpperCase()}{/if} {#if ep.audio_codec}{ep.audio_codec.toUpperCase()}{/if}
+                    {:else if ep.aired}
+                      · Missing from Library
+                    {:else}
+                      · Upcoming
+                    {/if}
+                  </div>
+                </div>
+                <div style="display:flex;gap:0.35rem;align-items:center;flex-wrap:wrap;">
+                  {#if ep.owned && ep.library_item_id}
+                    <button
+                      type="button"
+                      class="mwap-btn"
+                      style="padding:0.25rem 0.55rem;font-size:0.78rem;"
+                      onclick={() => {
+                        monitorShow = null;
+                        playStartFromZero = false;
+                        playingItemId = ep.library_item_id || null;
+                      }}
+                    >
+                      ▶ Play
+                    </button>
+                  {:else if ep.aired && monitorShow}
+                    <button
+                      type="button"
+                      class="mwap-btn mwap-btn-primary"
+                      style="padding:0.25rem 0.55rem;font-size:0.78rem;"
+                      disabled={grabbingEpKey === `${ep.season_number}:${ep.episode_number}`}
+                      onclick={() => monitorShow && void autoGrabEpisode(monitorShow, ep.season_number, ep.episode_number)}
+                    >
+                      {grabbingEpKey === `${ep.season_number}:${ep.episode_number}` ? 'Grabbing…' : '⬇ Auto-Grab'}
+                    </button>
+                    <button
+                      type="button"
+                      class="mwap-btn"
+                      style="padding:0.25rem 0.55rem;font-size:0.78rem;"
+                      onclick={() => monitorShow && interactiveSearchEpisode(monitorShow, ep.season_number, ep.episode_number)}
+                    >
+                      Search
+                    </button>
+                  {:else}
+                    <span style="font-size:0.75rem;color:var(--text-muted);">Unaired</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {/if}
+    </aside>
+  </div>
+{/if}
+
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
@@ -220,3 +521,48 @@
     }}
   />
 {/if}
+
+<style>
+  .ep-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.58);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .ep-drawer {
+    width: min(640px, 95vw);
+    height: 100%;
+    overflow-y: auto;
+    border-radius: 0;
+    padding: 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+  .ep-drawer-head,
+  .ep-monitor-bar,
+  .ep-season-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.55rem;
+  }
+  .ep-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .ep-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.55rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+</style>

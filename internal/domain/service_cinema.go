@@ -43,10 +43,10 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("DELETE /api/watchlist/{id}", reqCinemaAuth(s.handleDeleteWatchlist))
 	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
 
-	// Direct Download & Live Activity Pipeline (Newznab + NZBGet, fallback to *arr)
+	// Direct Download & Live Activity Pipeline (Native Usenet / NZBGet / *arr)
 	mux.Handle("GET /api/activities", reqCinemaAuth(s.handleListActivities))
 	mux.Handle("POST /api/downloads", reqCinemaAuth(s.handleStartDownload))
-	mux.Handle("GET /api/newznab/search", reqAuth(s.handleNewznabSearch))
+	mux.Handle("GET /api/newznab/search", reqAuth(s.handleInteractiveNewznabSearch))
 
 	// Admin Newznab Indexers CRUD (AES-256-GCM encrypted in core.newznab_indexers)
 	mux.Handle("GET /api/settings/newznab", reqAuth(s.handleListNewznabIndexers))

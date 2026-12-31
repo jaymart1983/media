@@ -40,6 +40,8 @@ var integrationSettingSpecs = []settingSpec{
 	{Key: "nzbget_url", Label: "NZBGet Base URL", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_URL", "MEDIA_NZBGET_URL"}, IsSecret: false, Placeholder: "http://host.docker.internal:6789"},
 	{Key: "nzbget_username", Label: "NZBGet Username", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_USERNAME", "MEDIA_NZBGET_USERNAME"}, IsSecret: false, Placeholder: "nzbget"},
 	{Key: "nzbget_password", Label: "NZBGet Password", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"NZBGET_PASSWORD", "MEDIA_NZBGET_PASSWORD"}, IsSecret: true, Placeholder: "NZBGet password"},
+	{Key: "download_engine", Label: "Download Engine Mode", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"MEDIA_DOWNLOAD_ENGINE"}, Default: "", IsSecret: false, Placeholder: "native_usenet | nzbget | arr"},
+	{Key: "usenet_speed_limit_kbps", Label: "Usenet Speed Limit (KB/s, 0=Unlimited)", Group: "Acquisition (Radarr / Sonarr / NZBGet)", EnvVars: []string{"MEDIA_USENET_SPEED_LIMIT_KBPS"}, Default: "0", IsSecret: false, Placeholder: "0"},
 
 	{Key: "gemini_api_key", Label: "Gemini API Key", Group: "AI Media Audit (Gemini)", EnvVars: []string{"GEMINI_API_KEY", "MEDIA_GEMINI_API_KEY"}, IsSecret: true, Placeholder: "Optional — falls back to deterministic audit"},
 	{Key: "gemini_model", Label: "Gemini Model", Group: "AI Media Audit (Gemini)", EnvVars: []string{"GEMINI_MODEL", "MEDIA_GEMINI_MODEL"}, Default: "gemini-2.5-flash", IsSecret: false, Placeholder: "gemini-2.5-flash"},
@@ -144,6 +146,10 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 	}
 
 	keepBackup := strings.EqualFold(get("transcode_keep_backup"), "true") || get("transcode_keep_backup") == "1"
+	speedLimitKBPS, _ := strconv.ParseInt(get("usenet_speed_limit_kbps"), 10, 64)
+	if speedLimitKBPS < 0 {
+		speedLimitKBPS = 0
+	}
 
 	return IntegrationConfig{
 		TMDBAPIKey:           get("tmdb_api_key"),
@@ -169,6 +175,9 @@ func (r *SettingsResolver) Resolve(ctx context.Context) IntegrationConfig {
 		TranscodeConcurrency: concurrency,
 		TranscodeKeepBackup:  keepBackup,
 		NewznabIndexersJSON:  strings.TrimSpace(os.Getenv("MEDIA_NEWZNAB_INDEXERS_JSON")),
+		DownloadEngine:       strings.ToLower(strings.TrimSpace(get("download_engine"))),
+		UsenetSpeedLimitKBPS: speedLimitKBPS,
+		UsenetServersJSON:    strings.TrimSpace(os.Getenv("MEDIA_USENET_SERVERS_JSON")),
 	}
 }
 

@@ -22,6 +22,11 @@
     // Admin / Ops tools shown ONLY in Web UI & PWA (never in /tv 10-foot mode)
     const ops: NavItem[] = [
       {
+        href: '/downloads',
+        label: 'Downloads',
+        badge: mediaStore.downloadsBadge || undefined
+      },
+      {
         href: '/transcode',
         label: 'Transcode',
         badge: mediaStore.transcodeBadge || undefined

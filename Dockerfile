@@ -29,6 +29,9 @@ RUN set -eux; \
       curl \
       tzdata \
       unzip \
+      par2 \
+      unar \
+      p7zip-full \
       ffmpeg \
       mkvtoolnix \
       vainfo; \
@@ -42,10 +45,10 @@ RUN set -eux; \
     chmod 0755 /usr/local/bin/yt-dlp; \
     /usr/local/bin/yt-dlp --version; \
     rm -rf /var/lib/apt/lists/*; \
-    mkdir -p /media /temp /data/adb; \
+    mkdir -p /media /temp /downloads /data/adb; \
     groupadd -g 10001 media || true; \
     useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin media || true; \
-    chown -R 10001:10001 /media /temp /data/adb
+    chown -R 10001:10001 /media /temp /downloads /data/adb
 
 ARG APP_COMMIT=""
 ENV APP_COMMIT=${APP_COMMIT}

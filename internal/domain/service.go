@@ -17,6 +17,7 @@ import (
 	"github.com/jaymart1983/homelab-ops/platform/pkg/mcp"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/notify"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
+	"github.com/jaymart1983/media/internal/usenet"
 )
 
 // Options wires all dependencies into the Media domain Service.
@@ -41,12 +42,15 @@ type Service struct {
 	cfg         *config.Config
 	store       Store
 	authSvc     *auth.Service
+	box         *SecretBox
 	resolver    *SettingsResolver
 	catalog     CatalogProvider
 	library     LibraryProvider
 	acquisition AcquisitionProvider
-	newznab       *NewznabClient
-	engine        TranscodeEngine
+	newznab        *NewznabClient
+	usenetMgr      *usenet.Manager
+	tvSeasonsCache *tmdbTVSeasonsCache
+	engine         TranscodeEngine
 	transcoder    *TranscodeManager
 	pipeline      *CinemaPipeline
 	streamEngine  *StreamEngine
@@ -99,11 +103,32 @@ func NewService(opts Options) *Service {
 	newznab := NewNewznabClient(store, resolver, opts.SecretBox, nil)
 	transcoder := NewTranscodeManager(store, resolver, engine, library, acquisition, opts.Broker, logger)
 	pipeline := NewCinemaPipeline(store, resolver, catalog, library, acquisition, newznab, engine, opts.Broker, opts.NotifySvc, logger)
+	initCfg := resolver.Resolve(context.Background())
+	initServers := resolveUsenetServersFromStore(context.Background(), store, resolver, opts.SecretBox)
+	usenetPool := usenet.NewPool(toUsenetPoolConfigs(initServers), initCfg.UsenetSpeedLimitKBPS)
+	usenetMgr := usenet.NewManager(usenet.ManagerOptions{
+		Pool:          usenetPool,
+		Store:         &encryptedUsenetJobStore{store: store, box: opts.SecretBox},
+		DownloadsRoot: initCfg.DownloadsRoot,
+		MaxActiveJobs: 1,
+		Logger:        logger,
+		Callbacks: usenet.ManagerCallbacks{
+			OnEvent: func(eventType string, data any) {
+				if opts.Broker != nil {
+					opts.Broker.Broadcast(sse.Event{Type: eventType, Data: data})
+				}
+			},
+			OnJobProgress:  pipeline.HandleUsenetJobProgress,
+			OnJobCompleted: pipeline.HandleUsenetJobCompleted,
+			OnJobFailed:    pipeline.HandleUsenetJobFailed,
+		},
+	})
+	pipeline.SetUsenetManager(usenetMgr)
 	streamEngine := NewStreamEngine(store, resolver, engine, logger)
 	crossRef := NewLibraryCrossRefIndex(store, library, acquisition, logger)
 	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
 	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
-	tempDir := resolver.Resolve(context.Background()).TranscodeTempDir
+	tempDir := initCfg.TranscodeTempDir
 	trailerStream := NewTrailerStreamResolver(tempDir, logger)
 	imgCache := NewTMDBImageCache(tempDir)
 
@@ -114,14 +139,17 @@ func NewService(opts Options) *Service {
 
 	return &Service{
 		cfg:         opts.Config,
-		store:       store,
-		authSvc:     opts.AuthSvc,
-		resolver:    resolver,
-		catalog:     catalog,
-		library:     library,
-		acquisition: acquisition,
-		newznab:     newznab,
-		engine:      engine,
+		store:          store,
+		authSvc:        opts.AuthSvc,
+		box:            opts.SecretBox,
+		resolver:       resolver,
+		catalog:        catalog,
+		library:        library,
+		acquisition:    acquisition,
+		newznab:        newznab,
+		usenetMgr:      usenetMgr,
+		tvSeasonsCache: newTMDBTVSeasonsCache(),
+		engine:         engine,
 		transcoder:    transcoder,
 		pipeline:      pipeline,
 		streamEngine:  streamEngine,
@@ -144,6 +172,10 @@ func NewService(opts Options) *Service {
 func (s *Service) Start(ctx context.Context) {
 	s.transcoder.Start(ctx)
 	s.pipeline.Start(ctx)
+	if s.usenetMgr != nil {
+		s.RefreshUsenetPool(ctx)
+		s.usenetMgr.Start(ctx)
+	}
 	if s.streamEngine != nil {
 		s.streamEngine.Start(ctx)
 	}
@@ -253,6 +285,9 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 
 	// Phase 2 Cinema Library, Watchlist, Newznab & Live Download Activities
 	s.registerCinemaRoutes(mux, s.requireMediaOrTVAuth, reqAuth, reqAdmin)
+
+	// Phase 6 Built-in Native Go Usenet Engine, Interactive Search, Quality Profiles, Blocklist, Calendar & TV Monitor
+	s.registerUsenetRoutes(mux, reqAuth, reqAdmin)
 
 	// Phase 3 Built-in Streaming Engine (HTTP 206 Direct Play, QSV HLS, WebVTT, Watch Progress) & 6-Char TV Pairing
 	s.registerStreamingRoutes(mux)

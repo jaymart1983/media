@@ -1,6 +1,10 @@
 package domain
 
-import "context"
+import (
+	"context"
+
+	"github.com/jaymart1983/media/internal/usenet"
+)
 
 // CatalogProvider abstracts external movie/TV discovery & metadata catalogs.
 // V1 implements TMDB Watch Providers; Phase 2 can add alternative catalogs without UI/DB changes.
@@ -148,4 +152,28 @@ type Store interface {
 	// Phase 5 (PR #7): Persisted Cinema UI Preferences
 	GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error)
 	UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error
+
+	// Phase 6: Native Go Usenet Engine, Quality Profiles, Blocklist & TV Monitoring
+	ListUsenetServers(ctx context.Context) ([]UsenetServerRecord, error)
+	UpsertUsenetServer(ctx context.Context, srv *UsenetServerRecord) error
+	DeleteUsenetServer(ctx context.Context, id string) error
+
+	ListQualityProfiles(ctx context.Context) ([]QualityProfile, error)
+	GetQualityProfile(ctx context.Context, id string) (*QualityProfile, error)
+	GetDefaultQualityProfile(ctx context.Context) (*QualityProfile, error)
+	UpsertQualityProfile(ctx context.Context, p *QualityProfile) error
+	DeleteQualityProfile(ctx context.Context, id string) error
+
+	ListReleaseBlocklist(ctx context.Context, limit int) ([]ReleaseBlocklistEntry, error)
+	AddReleaseBlocklist(ctx context.Context, entry *ReleaseBlocklistEntry) error
+	DeleteReleaseBlocklist(ctx context.Context, id string) error
+
+	UpsertUsenetJob(ctx context.Context, job *usenet.Job) error
+	GetUsenetJob(ctx context.Context, id string) (*usenet.Job, error)
+	ListUsenetJobs(ctx context.Context, limit int) ([]usenet.Job, error)
+	DeleteUsenetJob(ctx context.Context, id string) error
+
+	ListMonitoredSeries(ctx context.Context) ([]MonitoredSeries, error)
+	GetMonitoredSeries(ctx context.Context, tmdbID int) (*MonitoredSeries, error)
+	UpsertMonitoredSeries(ctx context.Context, ms *MonitoredSeries) error
 }

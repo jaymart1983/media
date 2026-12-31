@@ -690,6 +690,7 @@ class MediaStore {
   me = $state<MeResponse | null>(null);
   transcodeBadge = $state(0);
   auditBadge = $state(0);
+  downloadsBadge = $state(0);
   activities = $state<DownloadActivity[]>([]);
   readyToast = $state<ReadyToast | null>(null);
   libraryScan = $state<LibraryScanStatus | null>(null);
@@ -859,6 +860,12 @@ class MediaStore {
     } catch {
       // ignore
     }
+    try {
+      const us = await apiFetch<{ active_jobs?: number; queued_jobs?: number }>('/api/usenet/status');
+      this.downloadsBadge = (us.active_jobs || 0) + (us.queued_jobs || 0);
+    } catch {
+      // ignore
+    }
   }
 
   subscribe(fn: (type: string, data: unknown) => void): () => void {
@@ -880,6 +887,12 @@ class MediaStore {
       }
       if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
         void this.refreshBadges();
+      }
+      if (msg.type === 'usenet_queue_update' && msg.data && typeof msg.data === 'object') {
+        const payload = msg.data as { stats?: { active_jobs?: number; queued_jobs?: number } };
+        if (payload.stats) {
+          this.downloadsBadge = (payload.stats.active_jobs || 0) + (payload.stats.queued_jobs || 0);
+        }
       }
       if (msg.type === 'activity.updated' && msg.data && typeof msg.data === 'object') {
         const act = msg.data as DownloadActivity;
