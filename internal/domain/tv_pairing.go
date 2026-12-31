@@ -42,6 +42,17 @@ func generateRandomToken(prefix string, nBytes int) (string, error) {
 	return prefix + hex.EncodeToString(b), nil
 }
 
+func normalizeTVPairCode(raw string) string {
+	var b strings.Builder
+	b.Grow(6)
+	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
+		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func hashTVToken(raw string) string {
 	sum := sha256.Sum256([]byte("media-tv-token-v1:" + strings.TrimSpace(raw)))
 	return hex.EncodeToString(sum[:])
@@ -139,7 +150,7 @@ func (s *Service) handleTVPairStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleTVPairPoll(w http.ResponseWriter, r *http.Request) {
-	code := strings.ToUpper(strings.TrimSpace(strings.ReplaceAll(r.URL.Query().Get("code"), "-", "")))
+	code := normalizeTVPairCode(r.URL.Query().Get("code"))
 	secret := strings.TrimSpace(r.URL.Query().Get("secret"))
 	if code == "" || secret == "" {
 		writeJSONError(w, http.StatusBadRequest, "code and secret required")
@@ -190,7 +201,7 @@ func (s *Service) handleTVPairApprove(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid approval payload")
 		return
 	}
-	code := strings.ToUpper(strings.TrimSpace(strings.ReplaceAll(in.Code, "-", "")))
+	code := normalizeTVPairCode(in.Code)
 	if len(code) != 6 {
 		writeJSONError(w, http.StatusBadRequest, "enter the 6-character pairing code shown on your TV")
 		return

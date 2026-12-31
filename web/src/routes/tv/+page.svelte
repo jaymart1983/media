@@ -1,5 +1,4 @@
 <script lang="ts">
-  import CinemaDetailModal from '$lib/components/CinemaDetailModal.svelte';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import {
@@ -54,9 +53,9 @@
   let discoverItems = $state<DiscoverItem[]>([]);
   let loadingContent = $state(false);
 
-  // Preview, Details, Settings Drawer, More Genres Popover & Smart Back Navigation state
+  // Preview, Expand-In-Place Details, Settings Drawer, More Genres & Smart Back Navigation state
   let focusedItem = $state<PreviewCandidate | null>(null);
-  let detailItem = $state<PreviewCandidate | null>(null);
+  let expandedItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
   let settingsOpen = $state(false);
   let moreGenresOpen = $state(false);
@@ -65,8 +64,9 @@
   let exitPromptVisible = $state(false);
   let lastBackOnTopbarMs = 0;
   let lastFocusedTileEl: HTMLElement | null = null;
+  let leftScrollEl = $state<HTMLElement | null>(null);
   let hasNativeBridge = $state(false);
-  let canQuitChromecastApp = $state(false);
+  let scrollAnimId: number | null = null;
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
@@ -177,21 +177,69 @@
     };
   }
 
+  function smoothScrollContainerToCenter(container: HTMLElement, target: HTMLElement) {
+    if (scrollAnimId !== null) {
+      window.cancelAnimationFrame(scrollAnimId);
+      scrollAnimId = null;
+    }
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const startTop = container.scrollTop;
+    const targetCenter = startTop + (tRect.top - cRect.top) + tRect.height / 2;
+    const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
+    const desiredTop = Math.max(0, Math.min(maxScroll, targetCenter - container.clientHeight * 0.46));
+    const delta = desiredTop - startTop;
+    if (Math.abs(delta) < 2) return;
+
+    const duration = 175;
+    const startTime = performance.now();
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const t = Math.min(1, elapsed / duration);
+      const eased = 1 - Math.pow(1 - t, 3);
+      container.scrollTop = startTop + delta * eased;
+      if (t < 1) {
+        scrollAnimId = window.requestAnimationFrame(step);
+      } else {
+        scrollAnimId = null;
+      }
+    };
+    scrollAnimId = window.requestAnimationFrame(step);
+  }
+
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
     lastFocusedTileEl = (ev?.currentTarget as HTMLElement | null) || (document.activeElement as HTMLElement | null);
     focusedItem = cand;
-    detailItem = cand;
+    expandedItem = cand;
+    queueMicrotask(() => {
+      const primary =
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+      primary?.focus({ preventScroll: true });
+    });
   }
 
   function closeModalAndRestoreFocus() {
     if (playingItemId) {
       playingItemId = null;
-    } else if (detailItem) {
-      detailItem = null;
+      if (expandedItem) {
+        queueMicrotask(() => {
+          const primary =
+            document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+            document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+          primary?.focus({ preventScroll: true });
+        });
+        return;
+      }
+    } else if (expandedItem) {
+      expandedItem = null;
     }
     queueMicrotask(() => {
       if (lastFocusedTileEl && document.contains(lastFocusedTileEl)) {
-        lastFocusedTileEl.focus();
+        lastFocusedTileEl.focus({ preventScroll: true });
+        if (leftScrollEl && leftScrollEl.contains(lastFocusedTileEl)) {
+          smoothScrollContainerToCenter(leftScrollEl, lastFocusedTileEl);
+        }
       }
     });
   }
@@ -248,15 +296,6 @@
       window as unknown as { MediaTVBridge?: { openServerSettings?: () => void } }
     ).MediaTVBridge;
     bridge?.openServerSettings?.();
-  }
-
-  function triggerNativeQuitApp() {
-    const bridge = (
-      window as unknown as { MediaTVBridge?: { quitApp?: () => void } }
-    ).MediaTVBridge;
-    if (typeof bridge?.quitApp === 'function') {
-      bridge.quitApp();
-    }
   }
 
   function formattedPairCode(): string {
@@ -465,7 +504,7 @@
       closeSettingsDrawer();
       return 'handled';
     }
-    if (playingItemId || detailItem) {
+    if (playingItemId || expandedItem) {
       closeModalAndRestoreFocus();
       return 'handled';
     }
@@ -507,19 +546,23 @@
     const scope: Element | Document =
       document.querySelector('.tv-more-genres-modal') ||
       document.querySelector('.tv-settings-drawer') ||
-      document.querySelector('.detail-backdrop') ||
+      (expandedItem ? document.querySelector('.tv-right-pane') : null) ||
       document.querySelector('.tv-shell') ||
       document;
-    const candidates = Array.from(scope.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
-      (el) => el.offsetParent !== null && !el.hasAttribute('disabled')
-    );
+    const candidates = Array.from(scope.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter((el) => {
+      if (el.offsetParent === null || el.hasAttribute('disabled')) return false;
+      if (expandedItem && leftScrollEl?.contains(el)) return false;
+      return true;
+    });
     if (candidates.length === 0) return;
 
     const active = document.activeElement as HTMLElement | null;
     if (!active || !candidates.includes(active)) {
       e.preventDefault();
-      candidates[0].focus();
-      candidates[0].scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      candidates[0].focus({ preventScroll: true });
+      if (leftScrollEl && leftScrollEl.contains(candidates[0])) {
+        smoothScrollContainerToCenter(leftScrollEl, candidates[0]);
+      }
       return;
     }
 
@@ -565,8 +608,15 @@
     }
 
     if (best) {
-      best.focus();
-      best.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+      best.focus({ preventScroll: true });
+      if (leftScrollEl && leftScrollEl.contains(best)) {
+        smoothScrollContainerToCenter(leftScrollEl, best);
+      } else {
+        const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
+        if (expScroll && expScroll.contains(best)) {
+          smoothScrollContainerToCenter(expScroll, best);
+        }
+      }
     }
   }
 
@@ -575,9 +625,6 @@
     hasNativeBridge = Boolean(
       (window as unknown as { MediaTVBridge?: unknown }).MediaTVBridge
     );
-    canQuitChromecastApp =
-      typeof window !== 'undefined' &&
-      typeof (window as unknown as { MediaTVBridge?: { quitApp?: unknown } }).MediaTVBridge?.quitApp === 'function';
     const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
     tvToken = saved;
 
@@ -609,6 +656,10 @@
     void bootstrapTV();
     return () => {
       delete (window as unknown as { MediaTVHandleBack?: () => 'handled' | 'exit' }).MediaTVHandleBack;
+      if (scrollAnimId !== null) {
+        window.cancelAnimationFrame(scrollAnimId);
+        scrollAnimId = null;
+      }
       stopPolling();
       if (sseSource) sseSource.close();
     };
@@ -656,7 +707,13 @@
           class:active={activeTab === 'home'}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => (activeTab = 'home')}
+          onclick={() => {
+            expandedItem = null;
+            activeTab = 'home';
+            leftScrollEl?.scrollTo({ top: 0 });
+            if (continueWatching.length > 0) focusedItem = fromMovie(continueWatching[0].item);
+            else if (movies.length > 0) focusedItem = fromMovie(movies[0]);
+          }}
         >
           Home
         </button>
@@ -666,7 +723,12 @@
           class:active={activeTab === 'tv'}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => (activeTab = 'tv')}
+          onclick={() => {
+            expandedItem = null;
+            activeTab = 'tv';
+            leftScrollEl?.scrollTo({ top: 0 });
+            if (shows.length > 0) focusedItem = fromShow(shows[0]);
+          }}
         >
           TV
         </button>
@@ -676,7 +738,12 @@
           class:active={activeTab === 'movies'}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => (activeTab = 'movies')}
+          onclick={() => {
+            expandedItem = null;
+            activeTab = 'movies';
+            leftScrollEl?.scrollTo({ top: 0 });
+            if (movies.length > 0) focusedItem = fromMovie(movies[0]);
+          }}
         >
           Movies
         </button>
@@ -687,8 +754,11 @@
           data-tv-focusable
           data-tv-topbar
           onclick={() => {
+            expandedItem = null;
             activeTab = 'discover';
+            leftScrollEl?.scrollTo({ top: 0 });
             if (discoverItems.length === 0) void loadDiscover();
+            else focusedItem = fromDiscover(discoverItems[0]);
           }}
         >
           Discover
@@ -708,21 +778,6 @@
         >
           ⚙
         </button>
-
-        {#if canQuitChromecastApp}
-          <button
-            type="button"
-            class="tv-nav-tab tv-quit-btn"
-            aria-label="Quit app"
-            title="Quit app"
-            data-tv-focusable
-            data-tv-topbar
-            data-tv-quit
-            onclick={triggerNativeQuitApp}
-          >
-            ⏻ Quit
-          </button>
-        {/if}
       </div>
     </header>
 
@@ -750,10 +805,20 @@
       </div>
     {/if}
 
-    <!-- 2/3 Left Poster Grid + 1/3 Right Sticky Preview Pane w/ 5s Auto-Play Trailer -->
+    <!-- Locked 16:9 2/3-Left Independent Scroll + Permanent 1/3-Right Preview Pane (Expands Smoothly In-Place) -->
     <main class="tv-main">
-      <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
-        <div style="display:flex;flex-direction:column;gap:1.5rem;min-width:0;">
+      <div class="tv-split-body" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+        <div
+          class="tv-left-scroll"
+          class:tv-left-dimmed={Boolean(expandedItem)}
+          bind:this={leftScrollEl}
+          onfocusin={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (leftScrollEl && target && target.hasAttribute('data-tv-focusable')) {
+              smoothScrollContainerToCenter(leftScrollEl, target);
+            }
+          }}
+        >
           {#if activeTab === 'home'}
             {#if continueWatching.length > 0}
               <section class="tv-section">
@@ -1129,18 +1194,27 @@
           {/if}
         </div>
 
-        <!-- Sticky 1/3 Right Preview Pane with 5s Auto-Play Trailer -->
-        <div class="cinema-preview-sticky">
+        <!-- Permanent Right 1/3 Preview Pane that Smoothly Expands to Full Content Area on Click/Enter -->
+        <div class="tv-right-pane" class:expanded={Boolean(expandedItem)}>
           <CinemaPreviewPane
-            item={focusedItem}
+            item={expandedItem || focusedItem}
             {tvToken}
             dark={true}
+            fillHeight={true}
+            expanded={Boolean(expandedItem)}
+            onPlayItem={(id) => {
+              playingItemId = id;
+            }}
             onWatch={(it) => {
               const id = it.library_item_id || it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
               if (id) playingItemId = id;
-              else detailItem = it;
+              else openTileDetails(it);
             }}
-            onMoreInfo={(it) => (detailItem = it)}
+            onMoreInfo={(it) => openTileDetails(it)}
+            onSelectSimilar={(next) => {
+              focusedItem = next;
+              expandedItem = next;
+            }}
           />
         </div>
       </div>
@@ -1148,17 +1222,22 @@
   {/if}
 </div>
 
-<!-- D-Pad-Friendly More Genres Selector Modal -->
+<!-- D-Pad-Friendly More Genres Selector Modal (NO Close button — Back/Escape or backdrop closes cleanly) -->
 {#if moreGenresOpen}
-  <div class="tv-overlay-backdrop" role="dialog" aria-modal="true" aria-label="More genres">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="More genres"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeMoreGenresModal();
+    }}
+  >
     <div class="tv-more-genres-modal">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
-        <h2 style="margin:0;font-size:1.3rem;">More Genres</h2>
-        <button type="button" class="tv-btn" data-tv-focusable onclick={closeMoreGenresModal}>
-          Close
-        </button>
-      </div>
-      <div style="display:flex;flex-wrap:wrap;gap:0.55rem;">
+      <h2 style="margin:0;font-size:1.25rem;">More Genres</h2>
+      <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
         <button
           type="button"
           class="tv-chip"
@@ -1192,16 +1271,21 @@
   </div>
 {/if}
 
-<!-- Far-Right Gear TV Settings Drawer -->
+<!-- Far-Right Gear TV Settings Drawer (NO Close button — Back/Escape or backdrop closes cleanly) -->
 {#if settingsOpen}
-  <div class="tv-overlay-backdrop" role="dialog" aria-modal="true" aria-label="TV Settings">
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="TV Settings"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeSettingsDrawer();
+    }}
+  >
     <aside class="tv-settings-drawer">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;">
-        <h2 style="margin:0;font-size:1.35rem;">TV Settings</h2>
-        <button type="button" class="tv-btn" data-tv-focusable onclick={closeSettingsDrawer}>
-          Close
-        </button>
-      </div>
+      <h2 style="margin:0;font-size:1.3rem;">TV Settings</h2>
 
       <section class="tv-settings-group">
         <h3>Auto-Play Trailers on Focus</h3>
@@ -1306,19 +1390,6 @@
   <div class="tv-exit-toast" role="status">Press Back again to exit</div>
 {/if}
 
-{#if detailItem}
-  <CinemaDetailModal
-    candidate={detailItem}
-    {tvToken}
-    onClose={closeModalAndRestoreFocus}
-    onPlayItem={(id) => {
-      detailItem = null;
-      playingItemId = id;
-    }}
-    onSelectSimilar={(next) => (detailItem = next)}
-  />
-{/if}
-
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
@@ -1333,7 +1404,9 @@
 
 <style>
   .tv-shell {
-    min-height: 100dvh;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
     background: radial-gradient(circle at top right, #1e1b4b 0%, #090d16 55%, #04060b 100%);
     color: #f8fafc;
     display: flex;
@@ -1365,10 +1438,11 @@
 
   /* Flush, flat, sharp top navigation bar — zero top margin/padding/border, zero rounded corners */
   .tv-topbar {
+    flex-shrink: 0;
     margin: 0;
     padding: 0;
     border: none;
-    background: rgba(5, 8, 18, 0.92);
+    background: rgba(5, 8, 18, 0.94);
     display: flex;
     align-items: stretch;
     justify-content: space-between;
@@ -1384,13 +1458,13 @@
 
   .tv-nav-tab {
     margin: 0;
-    padding: 0.85rem 1.45rem;
+    padding: 0.68rem 1.3rem;
     border: none;
     border-radius: 0;
     background: transparent;
     color: #cbd5e1;
     font: inherit;
-    font-size: 1.05rem;
+    font-size: 1rem;
     font-weight: 600;
     cursor: pointer;
     position: relative;
@@ -1422,27 +1496,9 @@
   }
 
   .tv-gear-btn {
-    padding: 0.85rem 1.35rem;
-    font-size: 1.25rem;
+    padding: 0.68rem 1.25rem;
+    font-size: 1.2rem;
     line-height: 1;
-  }
-
-  .tv-quit-btn {
-    padding: 0.85rem 1.25rem;
-    font-size: 0.98rem;
-    color: #fca5a5;
-  }
-
-  .tv-quit-btn:hover {
-    background: rgba(220, 38, 38, 0.22);
-    color: #ffffff;
-  }
-
-  .tv-quit-btn:focus-visible {
-    outline: none;
-    background: rgba(220, 38, 38, 0.35);
-    color: #ffffff;
-    box-shadow: inset 0 -3px 0 #ef4444;
   }
 
   .tv-btn {
@@ -1488,41 +1544,98 @@
 
   .tv-main {
     flex: 1;
-    padding: 1.1rem 1.6rem 2.2rem;
+    min-height: 0;
+    overflow: hidden;
+    padding: 0.65rem 0.95rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Locked 2/3 Left + 1/3 Right Cinema Split — NEVER collapses even at 960x540 Chromecast HD */
+  .tv-split-body {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+    gap: 0.9rem;
+    overflow: hidden;
+  }
+
+  .tv-left-scroll {
+    grid-column: 1;
+    height: 100%;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 0.15rem 0.35rem 1.5rem 0.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    transition: opacity 220ms ease;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  }
+
+  .tv-left-dimmed {
+    opacity: 0.12;
+    pointer-events: none;
+  }
+
+  /* Permanent full-height 1/3 right pane that smoothly expands in-place to 100% width */
+  .tv-right-pane {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: calc(66.6667% + 0.3rem);
+    z-index: 10;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+    transition: left 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .tv-right-pane.expanded {
+    left: 0;
+    z-index: 25;
   }
 
   .tv-section h2 {
-    margin: 0 0 0.65rem;
-    font-size: 1.18rem;
+    margin: 0 0 0.48rem;
+    font-size: 1.05rem;
     letter-spacing: -0.01em;
   }
 
   .tv-card {
     background: rgba(15, 23, 42, 0.85);
     border: 2px solid rgba(148, 163, 184, 0.16);
-    border-radius: 12px;
+    border-radius: 10px;
     overflow: hidden;
     padding: 0;
     text-align: left;
     color: inherit;
     cursor: pointer;
-    transition: transform 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+    transition: transform 130ms ease, border-color 130ms ease, box-shadow 130ms ease;
   }
 
   .tv-card.selected {
     border-color: #a78bfa;
   }
 
+  /* ~25% shorter poster tiles (8:9 instead of 2:3) so ~2.5-3 clean rows fit on 960x540 TV */
   .tv-poster {
     position: relative;
-    aspect-ratio: 2 / 3;
+    aspect-ratio: 8 / 9;
     background: linear-gradient(135deg, #1e1b4b, #0f172a);
+    overflow: hidden;
   }
 
   .tv-poster img {
     width: 100%;
     height: 100%;
     object-fit: cover;
+    object-position: center 20%;
     display: block;
   }
 
@@ -1531,23 +1644,23 @@
     height: 100%;
     display: grid;
     place-items: center;
-    padding: 0.75rem;
+    padding: 0.55rem;
     text-align: center;
     font-weight: 700;
-    font-size: 0.85rem;
+    font-size: 0.78rem;
     color: #cbd5e1;
   }
 
   .tv-badge {
     position: absolute;
-    top: 0.4rem;
-    right: 0.4rem;
+    top: 0.32rem;
+    right: 0.32rem;
     background: rgba(2, 6, 23, 0.86);
     color: #fbbf24;
-    font-size: 0.68rem;
+    font-size: 0.64rem;
     font-weight: 700;
-    padding: 0.16rem 0.4rem;
-    border-radius: 6px;
+    padding: 0.12rem 0.34rem;
+    border-radius: 5px;
   }
 
   .tv-progress-bar {
@@ -1555,7 +1668,7 @@
     left: 0;
     right: 0;
     bottom: 0;
-    height: 5px;
+    height: 4px;
     background: rgba(0, 0, 0, 0.7);
   }
 
@@ -1565,18 +1678,22 @@
   }
 
   .tv-card-title {
-    padding: 0.45rem 0.55rem 0.25rem;
+    padding: 0.28rem 0.4rem 0.22rem;
     font-weight: 600;
-    font-size: 0.84rem;
+    font-size: 0.76rem;
+    line-height: 1.15;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .tv-card-sub {
-    padding: 0 0.55rem 0.45rem;
-    font-size: 0.72rem;
+    padding: 0 0.4rem 0.28rem;
+    font-size: 0.66rem;
     color: #94a3b8;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .tv-empty {
