@@ -607,13 +607,15 @@
   }
 
   function openDelayDropdown() {
-    delayDropdownOpen = true;
-    queueMicrotask(() => {
-      const active =
-        document.querySelector<HTMLElement>('.tv-delay-modal [data-tv-focusable].active') ||
-        document.querySelector<HTMLElement>('.tv-delay-modal [data-tv-focusable]');
-      active?.focus();
-    });
+    delayDropdownOpen = !delayDropdownOpen;
+    if (delayDropdownOpen) {
+      queueMicrotask(() => {
+        const active =
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable].active') ||
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable]');
+        active?.focus();
+      });
+    }
   }
 
   function closeDelayDropdown() {
@@ -1236,13 +1238,25 @@
 
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
+      document.querySelector('.tv-inline-dropdown') ||
       document.querySelector('.tv-lib-genre-modal') ||
       document.querySelector('.tv-lib-sort-modal') ||
-      document.querySelector('.tv-delay-modal') ||
       document.querySelector('.tv-more-genres-modal') ||
       document.querySelector('.tv-platform-modal') ||
       document.querySelector('.tv-settings-drawer');
     if (modalScope) {
+      if (modalScope.classList.contains('tv-inline-dropdown')) {
+        const opts = getFocusableIn(modalScope);
+        const idx = active ? opts.indexOf(active) : -1;
+        if (key === 'ArrowDown' && idx + 1 < opts.length) {
+          focusTVElement(opts[idx + 1]);
+        } else if (key === 'ArrowUp' && idx > 0) {
+          focusTVElement(opts[idx - 1]);
+        } else if (key === 'ArrowUp' && idx <= 0) {
+          closeDelayDropdown();
+        }
+        return;
+      }
       spatialFallbackWithin(modalScope, active, key);
       return;
     }
@@ -2114,7 +2128,6 @@
                             <div class="tv-poster-fallback">{m.title}</div>
                           {/if}
                         </div>
-                        <div class="tv-card-title">{m.title}</div>
                       </button>
                     {/each}
                   </div>
@@ -2143,7 +2156,6 @@
                             <div class="tv-poster-fallback">{sh.title}</div>
                           {/if}
                         </div>
-                        <div class="tv-card-title">{sh.title}</div>
                       </button>
                     {/each}
                   </div>
@@ -2155,7 +2167,6 @@
                   <h2>More Featuring {actorFilter.actor.name} ({actorFilter.discoverItems.length})</h2>
                   <div class="cinema-grid">
                     {#each actorFilter.discoverItems as item (`actor-${item.media_type}-${item.tmdb_id}`)}
-                      {@const st = localStatusMeta(item.local_status)}
                       {@const cand = fromDiscover(item)}
                       <button
                         type="button"
@@ -2173,8 +2184,6 @@
                             <div class="tv-poster-fallback">{item.title}</div>
                           {/if}
                         </div>
-                        <div class="tv-card-title">{item.title}</div>
-                        <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
                       </button>
                     {/each}
                   </div>
@@ -2239,7 +2248,6 @@
                               <div class="tv-poster-fallback">{m.title}</div>
                             {/if}
                           </div>
-                          <div class="tv-card-title">{m.title}</div>
                         </button>
                       {/each}
                     </div>
@@ -2268,7 +2276,6 @@
                               <div class="tv-poster-fallback">{sh.title}</div>
                             {/if}
                           </div>
-                          <div class="tv-card-title">{sh.title}</div>
                         </button>
                       {/each}
                     </div>
@@ -2282,7 +2289,6 @@
                     <h2>Discover Catalog ({searchRemoteItems.length})</h2>
                     <div class="cinema-grid">
                       {#each searchRemoteItems as item (`srch-${item.media_type}-${item.tmdb_id}`)}
-                        {@const st = localStatusMeta(item.local_status)}
                         {@const cand = fromDiscover(item)}
                         <button
                           type="button"
@@ -2300,8 +2306,6 @@
                               <div class="tv-poster-fallback">{item.title}</div>
                             {/if}
                           </div>
-                          <div class="tv-card-title">{item.title}</div>
-                          <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
                         </button>
                       {/each}
                     </div>
@@ -2337,7 +2341,6 @@
                           <div style="width:{Math.min(100, Math.max(5, cw.progress_pct))}%;"></div>
                         </div>
                       </div>
-                      <div class="tv-card-title">{cw.item.title}</div>
                     </button>
                   {/each}
                 </div>
@@ -2368,7 +2371,6 @@
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
                       </div>
-                      <div class="tv-card-title">{m.title}</div>
                     </button>
                   {/each}
                 </div>
@@ -2399,7 +2401,6 @@
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
                       </div>
-                      <div class="tv-card-title">{sh.title}</div>
                     </button>
                   {/each}
                 </div>
@@ -2428,7 +2429,6 @@
                           <div class="tv-poster-fallback">{tr.title}</div>
                         {/if}
                       </div>
-                      <div class="tv-card-title">{tr.title}</div>
                     </button>
                   {/each}
                 </div>
@@ -2457,7 +2457,6 @@
                           <div class="tv-poster-fallback">{gi.title}</div>
                         {/if}
                       </div>
-                      <div class="tv-card-title">{gi.title}</div>
                     </button>
                   {/each}
                 </div>
@@ -2484,7 +2483,6 @@
                         <div class="tv-poster-fallback">{sh.title}</div>
                       {/if}
                     </div>
-                    <div class="tv-card-title">{sh.title}</div>
                   </button>
                 {/each}
               </div>
@@ -2519,7 +2517,6 @@
                         <div class="tv-poster-fallback">{m.title}</div>
                       {/if}
                     </div>
-                    <div class="tv-card-title">{m.title}</div>
                   </button>
                 {/each}
               </div>
@@ -2531,7 +2528,6 @@
             <section class="tv-section">
               <div class="cinema-grid">
                 {#each discoverItems as item (`${item.media_type}-${item.tmdb_id}`)}
-                  {@const st = localStatusMeta(item.local_status)}
                   {@const cand = fromDiscover(item)}
                   <button
                     type="button"
@@ -2549,8 +2545,6 @@
                         <div class="tv-poster-fallback">{item.title}</div>
                       {/if}
                     </div>
-                    <div class="tv-card-title">{item.title}</div>
-                    <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
                   </button>
                 {/each}
               </div>
@@ -2616,8 +2610,8 @@
       </div>
     </main>
   {/if}
-</div>
 
+<!-- All modals & settings drawer stay INSIDE .tv-shell so live theme CSS variables apply immediately! -->
 <!-- D-Pad-Friendly Genre Dropdown List Modal (NO Close button — Back/Escape or backdrop closes cleanly) -->
 {#if moreGenresOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -2816,42 +2810,7 @@
   </div>
 {/if}
 
-<!-- Trailer Countdown Delay Dropdown Modal (1–10s) -->
-{#if delayDropdownOpen}
-  <!-- svelte-ignore a11y_click_events_have_key_events -->
-  <div
-    class="tv-overlay-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label="Trailer countdown delay"
-    tabindex={-1}
-    onclick={(e) => {
-      if (e.target === e.currentTarget) closeDelayDropdown();
-    }}
-  >
-    <div class="tv-more-genres-modal tv-delay-modal">
-      <h2 style="margin:0;font-size:1.15rem;">Trailer Countdown Delay</h2>
-      <div class="tv-dropdown-grid">
-        {#each [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as sec (sec)}
-          <button
-            type="button"
-            class="tv-chip"
-            class:active={mediaStore.uiPrefs.trailer_delay_sec === sec}
-            data-tv-focusable
-            onclick={() => {
-              void mediaStore.saveUIPrefs({ trailer_delay_sec: sec }, tvToken);
-              closeDelayDropdown();
-            }}
-          >
-            {sec} {sec === 1 ? 'second' : 'seconds'}
-          </button>
-        {/each}
-      </div>
-    </div>
-  </div>
-{/if}
-
-<!-- Far-Right Gear TV Settings Drawer (NO Close button — Back/Escape or backdrop closes cleanly) -->
+<!-- Far-Right Gear TV Settings Drawer (inherits live theme CSS variables from .tv-shell!) -->
 {#if settingsOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
@@ -2869,30 +2828,53 @@
 
       <section class="tv-settings-group">
         <h3>Auto-Play Trailers on Focus</h3>
-        <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:center;">
+        <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:flex-start;">
           <button
             type="button"
             class="tv-btn"
             class:tv-btn-primary={mediaStore.uiPrefs.autoplay_trailers}
             data-tv-focusable
-            onclick={() =>
+            onclick={() => {
+              delayDropdownOpen = false;
               void mediaStore.saveUIPrefs(
                 { autoplay_trailers: !mediaStore.uiPrefs.autoplay_trailers },
                 tvToken
-              )}
+              );
+            }}
           >
             {mediaStore.uiPrefs.autoplay_trailers ? 'Auto-Play: ON' : 'Auto-Play: OFF'}
           </button>
           {#if mediaStore.uiPrefs.autoplay_trailers}
-            <button
-              type="button"
-              class="tv-btn"
-              data-tv-focusable
-              data-tv-delay-dropdown
-              onclick={openDelayDropdown}
-            >
-              Countdown Delay: {Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5))}s ▾
-            </button>
+            <div class="tv-dropdown-anchor">
+              <button
+                type="button"
+                class="tv-btn"
+                aria-expanded={delayDropdownOpen}
+                data-tv-focusable
+                data-tv-delay-dropdown
+                onclick={openDelayDropdown}
+              >
+                Delay: {Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5))}s {delayDropdownOpen ? '▴' : '▾'}
+              </button>
+              {#if delayDropdownOpen}
+                <div class="tv-inline-dropdown" role="listbox" aria-label="Trailer countdown delay">
+                  {#each [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as sec (sec)}
+                    <button
+                      type="button"
+                      class="tv-inline-opt"
+                      class:active={mediaStore.uiPrefs.trailer_delay_sec === sec}
+                      data-tv-focusable
+                      onclick={() => {
+                        void mediaStore.saveUIPrefs({ trailer_delay_sec: sec }, tvToken);
+                        closeDelayDropdown();
+                      }}
+                    >
+                      {sec} {sec === 1 ? 'second' : 'seconds'}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           {/if}
         </div>
       </section>
@@ -2970,6 +2952,8 @@
     itemId={playingItemId}
     {tvToken}
     startFromZero={playStartFromZero}
+    coverUrl={expandedItem?.backdrop_url || expandedItem?.poster_url || focusedItem?.backdrop_url || focusedItem?.poster_url || ''}
+    titleHint={expandedItem?.title || focusedItem?.title || ''}
     onClose={() => {
       playStartFromZero = false;
       closeModalAndRestoreFocus();
@@ -2981,6 +2965,7 @@
     }}
   />
 {/if}
+</div>
 
 <style>
   .tv-shell {
@@ -3415,49 +3400,67 @@
     color: #cbd5e1;
   }
 
-  .tv-badge {
-    position: absolute;
-    top: 0.32rem;
-    right: 0.32rem;
-    background: #020617;
-    color: #fbbf24;
-    font-size: 0.64rem;
-    font-weight: 700;
-    padding: 0.12rem 0.34rem;
-    border-radius: 4px;
-  }
-
   .tv-progress-bar {
     position: absolute;
     left: 0;
     right: 0;
     bottom: 0;
     height: 4px;
-    background: rgba(0, 0, 0, 0.7);
+    background: #000000;
   }
 
   .tv-progress-bar > div {
     height: 100%;
-    background: linear-gradient(90deg, #7c3aed, #06b6d4);
+    background: var(--tv-accent, #7c3aed);
   }
 
-  .tv-card-title {
-    padding: 0.28rem 0.4rem 0.22rem;
+  .tv-dropdown-anchor {
+    position: relative;
+    display: inline-flex;
+    flex-direction: column;
+  }
+
+  .tv-inline-dropdown {
+    position: absolute;
+    top: calc(100% + 0.3rem);
+    left: 0;
+    min-width: 170px;
+    max-height: 220px;
+    overflow-y: auto;
+    z-index: 95;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-accent, #7c3aed);
+    border-radius: 10px;
+    padding: 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .tv-inline-opt {
+    width: 100%;
+    text-align: left;
+    border: 2px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: #e2e8f0;
+    padding: 0.38rem 0.65rem;
+    font: inherit;
+    font-size: 0.86rem;
     font-weight: 600;
-    font-size: 0.76rem;
-    line-height: 1.15;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    cursor: pointer;
   }
 
-  .tv-card-sub {
-    padding: 0 0.4rem 0.28rem;
-    font-size: 0.66rem;
-    color: #94a3b8;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .tv-inline-opt.active {
+    background: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+  }
+
+  .tv-inline-opt:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
+    color: #ffffff;
   }
 
   .tv-empty {
@@ -3469,7 +3472,7 @@
     margin: 0.75rem 1.6rem 0;
     padding: 0.8rem 1.15rem;
     border-radius: 14px;
-    background: rgba(15, 23, 42, 0.95);
+    background: var(--tv-surface, #0b1120);
     border: 2px solid #22c55e;
     display: flex;
     justify-content: space-between;
@@ -3481,7 +3484,7 @@
     position: fixed;
     inset: 0;
     z-index: 85;
-    background: rgba(2, 6, 23, 0.88);
+    background: rgba(2, 6, 23, 0.82);
     display: flex;
     justify-content: flex-end;
     align-items: stretch;
@@ -3489,12 +3492,12 @@
 
   .tv-settings-drawer {
     width: min(460px, 92vw);
-    background: #0b1120;
-    border-left: 2px solid rgba(124, 58, 237, 0.45);
-    padding: 1.6rem;
+    background: var(--tv-surface, #0b1120);
+    border-left: 2px solid var(--tv-accent, #7c3aed);
+    padding: 1.5rem;
     display: flex;
     flex-direction: column;
-    gap: 1.25rem;
+    gap: 1.2rem;
     overflow-y: auto;
     color: #f8fafc;
   }
@@ -3504,7 +3507,7 @@
     flex-direction: column;
     gap: 0.65rem;
     padding-top: 0.85rem;
-    border-top: 1px solid rgba(148, 163, 184, 0.16);
+    border-top: 1px solid var(--tv-card-border, #1e293b);
   }
 
   .tv-settings-group h3 {
@@ -3516,10 +3519,10 @@
   .tv-more-genres-modal {
     margin: auto;
     width: min(640px, 92vw);
-    background: #0b1120;
-    border: 2px solid rgba(124, 58, 237, 0.55);
-    border-radius: 18px;
-    padding: 1.5rem;
+    background: var(--tv-surface, #0b1120);
+    border: 2px solid var(--tv-accent, #7c3aed);
+    border-radius: 16px;
+    padding: 1.4rem;
     display: flex;
     flex-direction: column;
     gap: 1rem;
@@ -3532,13 +3535,12 @@
     bottom: 2rem;
     transform: translateX(-50%);
     z-index: 95;
-    background: rgba(15, 23, 42, 0.96);
-    border: 2px solid #7c3aed;
+    background: var(--tv-surface, #0b1120);
+    border: 2px solid var(--tv-accent, #7c3aed);
     color: #f8fafc;
     padding: 0.7rem 1.4rem;
     border-radius: 999px;
     font-weight: 700;
     font-size: 1rem;
-    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.65);
   }
 </style>
