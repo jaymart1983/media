@@ -132,6 +132,26 @@ export interface WatchProviderBadge {
   name: string;
   logo_url?: string;
   category: string;
+  android_tv_package?: string;
+  android_tv_url?: string;
+  web_url?: string;
+}
+
+export interface InstalledStreamingApp {
+  packageName: string;
+  label: string;
+  iconDataUrl?: string;
+  preferred?: boolean;
+  isBanner?: boolean;
+}
+
+export interface StreamingLaunchTarget {
+  packageName: string;
+  appLabel: string;
+  providerName: string;
+  androidTVUrl: string;
+  webUrl: string;
+  title: string;
 }
 
 export interface TrailerInfo {
@@ -481,6 +501,7 @@ export interface WatchlistItem {
   year: number;
   release_date?: string;
   poster_url?: string;
+  backdrop_url?: string;
   status: string;
   auto_download: boolean;
   library_item_id?: string;

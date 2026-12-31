@@ -130,10 +130,13 @@ type PersonCreditsResult struct {
 
 // WatchProviderBadge represents streaming/rent/buy availability for a title.
 type WatchProviderBadge struct {
-	ID       int    `json:"id"`
-	Name     string `json:"name"`
-	LogoURL  string `json:"logo_url,omitempty"`
-	Category string `json:"category"` // flatrate | free | ads | rent | buy
+	ID               int    `json:"id"`
+	Name             string `json:"name"`
+	LogoURL          string `json:"logo_url,omitempty"`
+	Category         string `json:"category"` // flatrate | free | ads | rent | buy
+	AndroidTVPackage string `json:"android_tv_package,omitempty"`
+	AndroidTVURL     string `json:"android_tv_url,omitempty"`
+	WebURL           string `json:"web_url,omitempty"`
 }
 
 // TitleDetails is the full modal/drawer payload for a movie or TV show.

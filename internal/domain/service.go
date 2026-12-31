@@ -56,6 +56,9 @@ type Service struct {
 	libScanner     *LibraryScanner
 	trailerStream  *TrailerStreamResolver
 	imgCache       *TMDBImageCache
+	deepLinks      *DeepLinkResolver
+	nzbCheckMu     sync.RWMutex
+	nzbCheckCache  map[string]nzbCheckCacheEntry
 	libCacheMu     sync.RWMutex
 	libCacheAt     time.Time
 	libMoviesSnap  []CinemaLibraryItem
@@ -120,6 +123,7 @@ func NewService(opts Options) *Service {
 	tempDir := initCfg.TranscodeTempDir
 	trailerStream := NewTrailerStreamResolver(tempDir, logger)
 	imgCache := NewTMDBImageCache(tempDir)
+	deepLinks := NewDeepLinkResolver()
 
 	audit := opts.Audit
 	if audit == nil {
@@ -145,6 +149,8 @@ func NewService(opts Options) *Service {
 		libScanner:     libScanner,
 		trailerStream:  trailerStream,
 		imgCache:       imgCache,
+		deepLinks:      deepLinks,
+		nzbCheckCache:  make(map[string]nzbCheckCacheEntry),
 		appLimiter:     newAppRedeemRateLimiter(),
 		adbJobs:        newADBJobStore(),
 		audit:          audit,
@@ -567,7 +573,19 @@ func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) 
 		details.RequestService = "native_usenet"
 		details.CanRequest = details.LocalStatus == LocalStatusNotInLibrary
 	}
-	writeJSON(w, http.StatusOK, details)
+
+	// Enrich WatchProviders with Android TV package names & JustWatch deep links (cached 6h)
+	outDetails := *details
+	if len(outDetails.WatchProviders) > 0 && s.deepLinks != nil {
+		region := strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("region")))
+		if region == "" || region == "ALL" {
+			region = "US"
+		}
+		outDetails.WatchProviders = s.deepLinks.EnrichWatchProviders(
+			ctx, outDetails.MediaType, outDetails.TMDBID, outDetails.Title, outDetails.Year, region, outDetails.WatchProviders,
+		)
+	}
+	writeJSON(w, http.StatusOK, &outDetails)
 }
 
 func (s *Service) handleListRequests(w http.ResponseWriter, r *http.Request) {

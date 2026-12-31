@@ -1,6 +1,7 @@
 package dev.jaymart.media.tv
 
 import android.annotation.SuppressLint
+import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -9,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.Drawable
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -385,6 +387,92 @@ class MainActivity : AppCompatActivity() {
             } catch (_: Throwable) {
                 false
             }
+        }
+
+        private fun tryStartResolvedIntent(intent: Intent): Boolean {
+            return try {
+                if (packageManager.resolveActivity(intent, 0) == null) {
+                    return false
+                }
+                runOnUiThread {
+                    try {
+                        startActivity(intent)
+                    } catch (_: Throwable) {
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun launchDeepLink(
+            packageName: String,
+            deepLinkUrl: String,
+            webUrl: String,
+            title: String
+        ): Boolean {
+            val cleanPkg = packageName.trim()
+            val cleanDeep = deepLinkUrl.trim()
+            val cleanWeb = webUrl.trim()
+            val cleanTitle = title.trim()
+
+            // 1. Try Android TV intent:// or direct deep link URI
+            if (cleanDeep.isNotEmpty()) {
+                try {
+                    val intent = if (cleanDeep.startsWith("intent:", ignoreCase = true)) {
+                        Intent.parseUri(cleanDeep, Intent.URI_INTENT_SCHEME)
+                    } else {
+                        Intent(Intent.ACTION_VIEW, Uri.parse(cleanDeep))
+                    }
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (cleanPkg.isNotEmpty() && intent.`package`.isNullOrBlank()) {
+                        intent.setPackage(cleanPkg)
+                    }
+                    if (cleanPkg == "com.netflix.ninja" && intent.getStringExtra("source") == null) {
+                        intent.putExtra("source", "30")
+                    }
+                    if (tryStartResolvedIntent(intent)) return true
+
+                    // If an explicit component didn't match (e.g. Fire TV component on Chromecast), clear it and target cleanPkg
+                    if (intent.component != null && cleanPkg.isNotEmpty()) {
+                        intent.component = null
+                        intent.setPackage(cleanPkg)
+                        if (tryStartResolvedIntent(intent)) return true
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+
+            // 2. Try standard web URL routed straight to the target streaming app package
+            if (cleanWeb.isNotEmpty()) {
+                try {
+                    val webIntent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanWeb)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        if (cleanPkg.isNotEmpty()) setPackage(cleanPkg)
+                        if (cleanPkg == "com.netflix.ninja") putExtra("source", "30")
+                    }
+                    if (tryStartResolvedIntent(webIntent)) return true
+                } catch (_: Throwable) {
+                }
+            }
+
+            // 3. Try in-app search intent for the title if no exact deep link matched
+            if (cleanTitle.isNotEmpty() && cleanPkg.isNotEmpty()) {
+                try {
+                    val searchIntent = Intent(Intent.ACTION_SEARCH).apply {
+                        setPackage(cleanPkg)
+                        putExtra(SearchManager.QUERY, cleanTitle)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    if (tryStartResolvedIntent(searchIntent)) return true
+                } catch (_: Throwable) {
+                }
+            }
+
+            // 4. Always fall back to opening the streaming app cleanly
+            return if (cleanPkg.isNotEmpty()) launchApp(cleanPkg) else false
         }
 
         @JavascriptInterface

@@ -11,7 +11,9 @@
     tmdbImageUrl,
     type CastMember,
     type DiscoverItem,
+    type InstalledStreamingApp,
     type PreviewCandidate,
+    type StreamingLaunchTarget,
     type TitleDetails,
     type TrailerInfo,
     type TrailerStreamMeta,
@@ -27,12 +29,15 @@
     fillHeight = false,
     expanded = false,
     paused = false,
+    installedApps = [],
     onWatch,
     onMoreInfo,
     onDownload,
     onWatchlist,
     onPickNZB,
     onPlayItem,
+    onLaunchStreamingApp,
+    onListChanged,
     onSelectSimilar,
     onSelectActor,
     onDismiss
@@ -44,12 +49,15 @@
     fillHeight?: boolean;
     expanded?: boolean;
     paused?: boolean;
+    installedApps?: InstalledStreamingApp[];
     onWatch?: (it: PreviewCandidate, startFromZero?: boolean) => void;
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
     onWatchlist?: (it: PreviewCandidate) => void;
     onPickNZB?: (it: PreviewCandidate) => void;
     onPlayItem?: (libraryItemId: string, startFromZero?: boolean) => void;
+    onLaunchStreamingApp?: (target: StreamingLaunchTarget) => void;
+    onListChanged?: () => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
     onSelectActor?: (actor: CastMember) => void;
     onDismiss?: () => void;
@@ -73,12 +81,18 @@
   let details = $state<TitleDetails | null>(null);
   let loadingDetails = $state(false);
   let actionBusy = $state(false);
+  let downloadBusy = $state(false);
+  let addedToList = $state(false);
+  let nzbAvailableForDownload = $state(false);
+  let startedDownload = $state(false);
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let activeSeasonIdx = $state(0);
 
-  // Auto-play trailers ONLY when explicitly allowed (defaults to dark / TV mode; Web UI is click-to-play)
+  // Auto-play trailers: follows explicit override (e.g. TV session quick-toggle) or global dark/TV pref
   const trailerAutoPlayAllowed = $derived(allowTrailerAutoPlay ?? dark);
-  const autoplayEnabled = $derived(trailerAutoPlayAllowed && mediaStore.uiPrefs.autoplay_trailers);
+  const autoplayEnabled = $derived(
+    allowTrailerAutoPlay !== undefined ? allowTrailerAutoPlay : (dark && mediaStore.uiPrefs.autoplay_trailers)
+  );
   const delaySec = $derived(Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5)));
   const showGroup = $derived<TVShowGroup | undefined>(item?.show_group);
 
@@ -144,6 +158,133 @@
     }
     return out;
   });
+
+  function resolveProviderAndroidPackage(wp: WatchProviderBadge): string {
+    if (wp.android_tv_package) return wp.android_tv_package;
+    switch (wp.id) {
+      case 8:
+      case 1796:
+        return 'com.netflix.ninja';
+      case 337:
+        return 'com.disney.disneyplus';
+      case 15:
+        return 'com.hulu.livingroomplus';
+      case 9:
+      case 10:
+      case 119:
+      case 2100:
+        return 'com.amazon.amazonvideo.livingroom';
+      case 386:
+      case 387:
+        return 'com.peacocktv.peacockandroid';
+      case 1899:
+      case 384:
+      case 1825:
+        return 'com.wbd.stream';
+      case 531:
+      case 1853:
+      case 582:
+      case 2303:
+        return 'com.cbs.ott';
+      case 350:
+      case 2:
+        return 'com.apple.atve.androidtv.appletv';
+      case 520:
+      case 510:
+        return 'com.discovery.discoveryplus.mobile';
+      case 300:
+        return 'tv.pluto.android';
+      case 73:
+        return 'com.tubitv';
+      case 283:
+        return 'com.crunchyroll.crunchyroid';
+      case 192:
+      case 188:
+        return 'com.google.android.youtube.tv';
+      case 538:
+        return 'com.plexapp.android';
+      case 257:
+        return 'com.fubo.firetv.screen';
+      case 299:
+        return 'com.sling';
+    }
+    const n = (wp.name || '').toLowerCase().trim();
+    if (n.includes('netflix')) return 'com.netflix.ninja';
+    if (n.includes('disney')) return 'com.disney.disneyplus';
+    if (n.includes('hulu')) return 'com.hulu.livingroomplus';
+    if (n.includes('amazon') || n.includes('prime video')) return 'com.amazon.amazonvideo.livingroom';
+    if (n.includes('peacock')) return 'com.peacocktv.peacockandroid';
+    if (n === 'max' || n.includes('hbo max') || n.startsWith('max ')) return 'com.wbd.stream';
+    if (n.includes('paramount')) return 'com.cbs.ott';
+    if (n.includes('apple tv')) return 'com.apple.atve.androidtv.appletv';
+    if (n.includes('discovery')) return 'com.discovery.discoveryplus.mobile';
+    if (n.includes('pluto')) return 'tv.pluto.android';
+    if (n.includes('tubi')) return 'com.tubitv';
+    if (n.includes('crunchyroll')) return 'com.crunchyroll.crunchyroid';
+    if (n.includes('youtube')) return 'com.google.android.youtube.tv';
+    if (n === 'plex' || n.startsWith('plex ')) return 'com.plexapp.android';
+    if (n.includes('fubo')) return 'com.fubo.firetv.screen';
+    if (n.includes('sling')) return 'com.sling';
+    return '';
+  }
+
+  interface MatchedStreamingApp {
+    packageName: string;
+    appLabel: string;
+    providerName: string;
+    iconUrl: string;
+    isBanner: boolean;
+    androidTVUrl: string;
+    webUrl: string;
+  }
+
+  const matchedStreamingApps = $derived.by<MatchedStreamingApp[]>(() => {
+    if (!installedApps || installedApps.length === 0) return [];
+    const byPkg = new Map<string, InstalledStreamingApp>();
+    for (const app of installedApps) {
+      byPkg.set(app.packageName.toLowerCase(), app);
+    }
+    const findInstalled = (pkg: string): InstalledStreamingApp | undefined => {
+      const k = pkg.toLowerCase();
+      const exact = byPkg.get(k);
+      if (exact) return exact;
+      if (k === 'com.wbd.stream') return byPkg.get('com.hbo.hbonow');
+      if (k === 'com.hbo.hbonow') return byPkg.get('com.wbd.stream');
+      return undefined;
+    };
+
+    const seenPkgs = new Set<string>();
+    const out: MatchedStreamingApp[] = [];
+    for (const wp of watchProviders) {
+      if (wp.category !== 'flatrate' && wp.category !== 'free' && wp.category !== 'ads') continue;
+      const targetPkg = resolveProviderAndroidPackage(wp);
+      if (!targetPkg) continue;
+      const installed = findInstalled(targetPkg);
+      if (!installed) continue;
+      const pk = installed.packageName.toLowerCase();
+      if (seenPkgs.has(pk)) continue;
+      seenPkgs.add(pk);
+      out.push({
+        packageName: installed.packageName,
+        appLabel: installed.label || wp.name,
+        providerName: wp.name,
+        iconUrl: installed.iconDataUrl || (wp.logo_url ? tmdbImageUrl(wp.logo_url, 'w185', tvToken) : ''),
+        isBanner: Boolean(installed.isBanner && installed.iconDataUrl),
+        androidTVUrl: wp.android_tv_url || '',
+        webUrl: wp.web_url || ''
+      });
+    }
+    return out;
+  });
+
+  const isOnList = $derived(Boolean(addedToList || details?.in_watchlist));
+  const isDownloadingNow = $derived(
+    Boolean(
+      startedDownload ||
+        details?.local_status === 'downloading' ||
+        item?.local_status === 'downloading'
+    )
+  );
 
   const playableId = $derived(
     item?.watch_progress?.library_item_id ||
@@ -254,12 +395,12 @@
   }
 
   async function startExpandedDownload() {
-    if (!item || actionBusy) return;
+    if (!item || downloadBusy) return;
     const tmdbID = details?.tmdb_id || item.tmdb_id;
     const mediaType = details?.media_type || item.media_type;
     const title = details?.title || item.title;
     if (!tmdbID) return;
-    actionBusy = true;
+    downloadBusy = true;
     feedback = null;
     try {
       await reqJSON('/api/downloads', {
@@ -273,25 +414,36 @@
           search_now: true
         })
       });
+      startedDownload = true;
+      if (details) details = { ...details, local_status: 'downloading' };
       feedback = { tone: 'ok', text: `Started download pipeline for ${title}!` };
       if (!tvToken) void mediaStore.refreshActivities();
     } catch (e) {
       feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Download failed' };
     } finally {
-      actionBusy = false;
+      downloadBusy = false;
     }
   }
 
-  async function addExpandedWatchlist() {
+  async function addExpandedToList() {
     if (!item || actionBusy) return;
     const tmdbID = details?.tmdb_id || item.tmdb_id;
     const mediaType = details?.media_type || item.media_type;
     const title = details?.title || item.title;
     if (!tmdbID) return;
+    const onInstalledApp = matchedStreamingApps.length > 0;
+    const primaryApp = matchedStreamingApps[0]?.appLabel || '';
     actionBusy = true;
     feedback = null;
     try {
-      await reqJSON('/api/watchlist', {
+      const res = await reqJSON<{
+        in_list: boolean;
+        downloaded: boolean;
+        has_nzb: boolean;
+        nzb_count: number;
+        show_download_button: boolean;
+        message?: string;
+      }>('/api/list/add', {
         method: 'POST',
         body: JSON.stringify({
           tmdb_id: tmdbID,
@@ -301,15 +453,52 @@
           release_date: details?.release_date || item.release_date || '',
           poster_url: details?.poster_url || item.poster_url || '',
           backdrop_url: details?.backdrop_url || item.backdrop_url || '',
-          auto_download: true
+          on_installed_app: onInstalledApp,
+          installed_app_name: primaryApp
         })
       });
-      if (details) details = { ...details, in_watchlist: true };
-      feedback = { tone: 'ok', text: `Added ${title} to Auto-Download Watchlist!` };
+      addedToList = true;
+      if (details) {
+        details = {
+          ...details,
+          in_watchlist: true,
+          local_status: res.downloaded ? 'downloading' : details.local_status
+        };
+      }
+      if (res.downloaded) {
+        startedDownload = true;
+        nzbAvailableForDownload = false;
+      } else if (res.show_download_button) {
+        nzbAvailableForDownload = true;
+      }
+      feedback = {
+        tone: 'ok',
+        text: res.message || `Added ${title} to your List!`
+      };
+      onListChanged?.();
+      if (!tvToken && res.downloaded) void mediaStore.refreshActivities();
     } catch (e) {
-      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Watchlist failed' };
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Unable to add to List' };
     } finally {
       actionBusy = false;
+    }
+  }
+
+  async function checkNZBForListedStreamingItem(target: PreviewCandidate, currentKey: string) {
+    if (!target.tmdb_id || target.tmdb_id <= 0) return;
+    try {
+      const qs = new URLSearchParams({
+        media_type: target.media_type,
+        tmdb_id: String(target.tmdb_id),
+        title: details?.title || target.title || '',
+        year: String(details?.year || target.year || 0)
+      });
+      const res = await reqJSON<{ has_nzb: boolean; nzb_count: number }>(`/api/media/nzb-check?${qs.toString()}`);
+      if (lastItemKey === currentKey && res.has_nzb) {
+        nzbAvailableForDownload = true;
+      }
+    } catch {
+      // ignore transient check failures
     }
   }
 
@@ -536,6 +725,9 @@
     videoNaturalHeight = 0;
     details = null;
     feedback = null;
+    addedToList = false;
+    nzbAvailableForDownload = false;
+    startedDownload = false;
     activeSeasonIdx = 0;
 
     if (!current) return;
@@ -574,6 +766,41 @@
     const current = item;
     if (expanded && current) {
       void loadRichDetails(current);
+    }
+  });
+
+  // If an item is already on the user's List AND available on an installed streaming app, check NZB availability
+  // so the optional "Download" button appears cleanly in the details pane.
+  let lastNzbCheckKey = '';
+  $effect(() => {
+    const current = item;
+    if (
+      expanded &&
+      current &&
+      !playableId &&
+      !isDownloadingNow &&
+      isOnList &&
+      matchedStreamingApps.length > 0 &&
+      !nzbAvailableForDownload
+    ) {
+      const ck = `${current.key}:${matchedStreamingApps[0].packageName}`;
+      if (ck !== lastNzbCheckKey) {
+        lastNzbCheckKey = ck;
+        void checkNZBForListedStreamingItem(current, current.key);
+      }
+    }
+  });
+
+  // Kill countdown & trailer instantly if TV user toggles session Auto-Play OFF
+  $effect(() => {
+    if (dark && !autoplayEnabled) {
+      clearCountdown();
+      countdownSec = 0;
+      if (playingTrailer) {
+        playingTrailer = false;
+        videoReady = false;
+        forceStopVideo(activeVideoEl);
+      }
     }
   });
 
@@ -775,31 +1002,79 @@
                 >
                   {playbackState.label}
                 </button>
-              {:else if item.tmdb_id > 0}
-                <button
-                  type="button"
-                  class="exp-btn exp-btn-primary"
-                  disabled={actionBusy}
-                  data-tv-focusable
-                  data-tv-expanded-primary
-                  data-tv-expanded-top-action
-                  onclick={() => void startExpandedDownload()}
-                >
-                  {actionBusy ? 'Starting…' : '⬇ Download'}
-                </button>
-              {/if}
+              {:else}
+                <!-- Streaming App Watch Buttons (with real app icon & deep-link right to the title!) -->
+                {#each matchedStreamingApps.slice(0, 2) as app, idx (app.packageName)}
+                  <button
+                    type="button"
+                    class="exp-btn exp-btn-stream"
+                    class:exp-btn-primary={idx === 0}
+                    data-tv-focusable
+                    data-tv-expanded-primary={idx === 0 ? '' : undefined}
+                    data-tv-expanded-top-action
+                    onclick={() => {
+                      if (!item) return;
+                      onLaunchStreamingApp?.({
+                        packageName: app.packageName,
+                        appLabel: app.appLabel,
+                        providerName: app.providerName,
+                        androidTVUrl: app.androidTVUrl,
+                        webUrl: app.webUrl,
+                        title: details?.title || item.title
+                      });
+                    }}
+                  >
+                    {#if app.iconUrl}
+                      <img
+                        src={app.iconUrl}
+                        alt={app.appLabel}
+                        class="exp-app-icon"
+                        class:exp-app-banner={app.isBanner}
+                        decoding="async"
+                      />
+                    {/if}
+                    <span>{app.isBanner ? 'Watch' : `Watch · ${app.appLabel}`}</span>
+                  </button>
+                {/each}
 
-              {#if !details?.in_watchlist && !playableId && item.tmdb_id > 0}
-                <button
-                  type="button"
-                  class="exp-btn"
-                  disabled={actionBusy}
-                  data-tv-focusable
-                  data-tv-expanded-top-action
-                  onclick={() => void addExpandedWatchlist()}
-                >
-                  + Watchlist
-                </button>
+                <!-- Combined Add to List button (replaces separate Download + Watchlist) -->
+                {#if item.tmdb_id > 0}
+                  <button
+                    type="button"
+                    class="exp-btn"
+                    class:exp-btn-primary={matchedStreamingApps.length === 0 && !isOnList && !isDownloadingNow}
+                    class:exp-btn-listed={isOnList || isDownloadingNow}
+                    disabled={actionBusy}
+                    data-tv-focusable
+                    data-tv-expanded-primary={matchedStreamingApps.length === 0 ? '' : undefined}
+                    data-tv-expanded-top-action
+                    onclick={() => void addExpandedToList()}
+                  >
+                    {#if actionBusy}
+                      Checking…
+                    {:else if isDownloadingNow}
+                      ⬇ Downloading…
+                    {:else if isOnList}
+                      ✓ On List
+                    {:else}
+                      + Add to List
+                    {/if}
+                  </button>
+                {/if}
+
+                <!-- Optional Download Anyway button: shown ONLY when on an installed app, added to List, AND an NZB is available -->
+                {#if matchedStreamingApps.length > 0 && isOnList && nzbAvailableForDownload && !isDownloadingNow && item.tmdb_id > 0}
+                  <button
+                    type="button"
+                    class="exp-btn"
+                    disabled={downloadBusy}
+                    data-tv-focusable
+                    data-tv-expanded-top-action
+                    onclick={() => void startExpandedDownload()}
+                  >
+                    {downloadBusy ? 'Starting…' : '⬇ Download'}
+                  </button>
+                {/if}
               {/if}
             </div>
           {:else if !fillHeight}
@@ -847,10 +1122,23 @@
           {/if}
         </div>
 
-        <!-- DESCRIPTION (Compact: clamped preview | Expanded: Lower 1/3 full-width below video & pills) -->
+        <!-- DESCRIPTION (Compact: clamped preview | Expanded: Lower 1/3 full-width, focusable D-pad stop between Actions and Cast) -->
         {#if details?.overview || item.overview}
-          <div class="pane-desc">
-            <p class="pane-overview">{details?.overview || item.overview}</p>
+          <div class="pane-desc" data-tv-expanded-desc-group={expanded ? '' : undefined}>
+            {#if expanded}
+              <button
+                type="button"
+                class="pane-desc-btn"
+                data-tv-focusable
+                data-tv-expanded-desc
+                aria-label="Description"
+                onclick={() => {}}
+              >
+                <p class="pane-overview">{details?.overview || item.overview}</p>
+              </button>
+            {:else}
+              <p class="pane-overview">{details?.overview || item.overview}</p>
+            {/if}
           </div>
         {/if}
       </div>
@@ -1357,12 +1645,62 @@
     font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
   }
 
   .exp-btn-primary {
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
+  }
+
+  .exp-btn-listed {
+    border-color: #22c55e;
+    color: #bbf7d0;
+  }
+
+  .exp-btn-stream {
+    padding: 0.36rem 0.85rem 0.36rem 0.5rem;
+  }
+
+  .exp-app-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 5px;
+    object-fit: cover;
+    display: block;
+    background: #0b1120;
+    flex-shrink: 0;
+  }
+
+  .exp-app-icon.exp-app-banner {
+    width: 42px;
+    height: 24px;
+    object-fit: contain;
+    border-radius: 4px;
+  }
+
+  .pane-desc-btn {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    border: 2px solid transparent;
+    border-radius: 8px;
+    padding: 0.4rem 0.55rem;
+    margin: -0.25rem -0.55rem 0;
+    cursor: default;
+    display: block;
+  }
+
+  .pane-desc-btn:focus-visible,
+  .pane-desc-btn:focus {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #131c31);
   }
 
   .exp-chip {

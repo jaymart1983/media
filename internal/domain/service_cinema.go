@@ -37,9 +37,11 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/ui-prefs", reqCinemaAuth(s.handleGetUIPrefs))
 	mux.Handle("PUT /api/ui-prefs", reqCinemaAuth(s.handlePutUIPrefs))
 
-	// Watchlist (Future Auto-Download)
+	// Watchlist / My List (Smart Add-to-List + Auto-Download)
 	mux.Handle("GET /api/watchlist", reqCinemaAuth(s.handleListWatchlist))
 	mux.Handle("POST /api/watchlist", reqCinemaAuth(s.handleAddWatchlist))
+	mux.Handle("POST /api/list/add", reqCinemaAuth(s.handleSmartAddToList))
+	mux.Handle("GET /api/media/nzb-check", reqCinemaAuth(s.handleCheckNZBAvailability))
 	mux.Handle("DELETE /api/watchlist/{id}", reqCinemaAuth(s.handleDeleteWatchlist))
 	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
 
@@ -474,6 +476,19 @@ func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return
 		}
+		if info != nil && len(info.WatchProviders) > 0 {
+			cp := *info
+			wps := make([]WatchProviderBadge, len(info.WatchProviders))
+			copy(wps, info.WatchProviders)
+			for i := range wps {
+				if wps[i].AndroidTVPackage == "" {
+					wps[i].AndroidTVPackage = StreamingProviderAndroidPackage(wps[i].ID, wps[i].Name)
+				}
+			}
+			cp.WatchProviders = wps
+			writeJSON(w, http.StatusOK, &cp)
+			return
+		}
 		writeJSON(w, http.StatusOK, info)
 		return
 	}
@@ -835,12 +850,198 @@ func (s *Service) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
-	var in WatchlistItem
+type nzbCheckCacheEntry struct {
+	hasNZB    bool
+	count     int
+	expiresAt time.Time
+}
+
+func (s *Service) checkNZBAvailability(ctx context.Context, mediaType string, tmdbID int, title string, year int) (bool, int) {
+	if s.newznab == nil || len(s.newznab.ResolveIndexers(ctx)) == 0 {
+		return false, 0
+	}
+	mt := "movie"
+	if strings.EqualFold(mediaType, "tv") {
+		mt = "tv"
+	}
+	cacheKey := mt + ":" + strconv.Itoa(tmdbID)
+	now := time.Now()
+	s.nzbCheckMu.RLock()
+	if ent, ok := s.nzbCheckCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		s.nzbCheckMu.RUnlock()
+		return ent.hasNZB, ent.count
+	}
+	s.nzbCheckMu.RUnlock()
+
+	searchCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+
+	prof, _ := s.store.GetDefaultQualityProfile(searchCtx)
+	bl, _ := s.store.ListReleaseBlocklist(searchCtx, 500)
+	rels, err := s.newznab.SearchInteractive(searchCtx, InteractiveSearchParams{
+		Query:     strings.TrimSpace(title),
+		Year:      year,
+		MediaType: mt,
+		TMDBID:    tmdbID,
+	}, prof, bl, nil)
+
+	count := 0
+	if err == nil {
+		for _, r := range rels {
+			if !r.Rejected && !r.IsBlocklisted {
+				count++
+			}
+		}
+	}
+	hasNZB := count > 0
+
+	s.nzbCheckMu.Lock()
+	if s.nzbCheckCache == nil {
+		s.nzbCheckCache = make(map[string]nzbCheckCacheEntry)
+	}
+	s.nzbCheckCache[cacheKey] = nzbCheckCacheEntry{
+		hasNZB:    hasNZB,
+		count:     count,
+		expiresAt: now.Add(5 * time.Minute),
+	}
+	s.nzbCheckMu.Unlock()
+	return hasNZB, count
+}
+
+func (s *Service) handleCheckNZBAvailability(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	mt := strings.ToLower(strings.TrimSpace(q.Get("media_type")))
+	if mt != "tv" {
+		mt = "movie"
+	}
+	tmdbID, _ := strconv.Atoi(strings.TrimSpace(q.Get("tmdb_id")))
+	year, _ := strconv.Atoi(strings.TrimSpace(q.Get("year")))
+	title := strings.TrimSpace(q.Get("title"))
+	if tmdbID <= 0 && title == "" {
+		writeJSONError(w, http.StatusBadRequest, "tmdb_id or title required")
+		return
+	}
+	hasNZB, count := s.checkNZBAvailability(r.Context(), mt, tmdbID, title, year)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"has_nzb":   hasNZB,
+		"nzb_count": count,
+	})
+}
+
+func (s *Service) handleSmartAddToList(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		TMDBID           int    `json:"tmdb_id"`
+		MediaType        string `json:"media_type"`
+		Title            string `json:"title"`
+		Year             int    `json:"year"`
+		ReleaseDate      string `json:"release_date"`
+		PosterURL        string `json:"poster_url"`
+		BackdropURL      string `json:"backdrop_url"`
+		OnInstalledApp   bool   `json:"on_installed_app"`
+		InstalledAppName string `json:"installed_app_name"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid list payload")
+		return
+	}
+	if in.TMDBID <= 0 || (in.MediaType != "movie" && in.MediaType != "tv") {
+		writeJSONError(w, http.StatusBadRequest, "tmdb_id and media_type (movie|tv) required")
+		return
+	}
+
+	ctx := r.Context()
+	uid := userIDFromReq(r)
+
+	// Check NZB availability for smart routing (fast cached lookup)
+	hasNZB, nzbCount := s.checkNZBAvailability(ctx, in.MediaType, in.TMDBID, in.Title, in.Year)
+
+	wl := WatchlistItem{
+		UserID:       uid,
+		TMDBID:       in.TMDBID,
+		MediaType:    in.MediaType,
+		Title:        in.Title,
+		Year:         in.Year,
+		ReleaseDate:  in.ReleaseDate,
+		PosterURL:    in.PosterURL,
+		BackdropURL:  in.BackdropURL,
+		Status:       "watching",
+		AutoDownload: !in.OnInstalledApp,
+	}
+	if in.OnInstalledApp && in.InstalledAppName != "" {
+		wl.LastNote = "Available on " + in.InstalledAppName
+	}
+
+	var (
+		downloaded bool
+		activity   *DownloadActivity
+		message    string
+	)
+
+	if !in.OnInstalledApp && hasNZB {
+		// Not on any installed app AND NZB is available -> start downloading automatically!
+		act, dlErr := s.pipeline.StartDownload(ctx, RequestTitleInput{
+			TMDBID:    in.TMDBID,
+			MediaType: in.MediaType,
+			Title:     in.Title,
+			Year:      in.Year,
+			PosterURL: in.PosterURL,
+			SearchNow: true,
+		}, uid)
+		if dlErr == nil && act != nil {
+			downloaded = true
+			activity = act
+			wl.Status = "downloading"
+			wl.LastNote = "Auto-download started from List"
+			message = "Added to List — NZB found, downloading now!"
+		} else {
+			message = "Added to List — will auto-download when ready."
+		}
+	} else if in.OnInstalledApp {
+		if hasNZB {
+			if in.InstalledAppName != "" {
+				message = "Added to List (on " + in.InstalledAppName + "). Download is also available if you want a local copy."
+			} else {
+				message = "Added to List. Download is also available if you want a local copy."
+			}
+		} else if in.InstalledAppName != "" {
+			message = "Added " + in.Title + " to your List (available on " + in.InstalledAppName + ")."
+		} else {
+			message = "Added " + in.Title + " to your List."
+		}
+	} else {
+		message = "Added " + in.Title + " to your List — will download automatically when an NZB is available."
+	}
+
+	if err := s.store.UpsertWatchlistItem(ctx, &wl); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"item":                 wl,
+		"in_list":              true,
+		"downloaded":           downloaded,
+		"activity":             activity,
+		"has_nzb":              hasNZB,
+		"nzb_count":            nzbCount,
+		"show_download_button": in.OnInstalledApp && hasNZB,
+		"message":              message,
+	})
+}
+
+func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
+	var raw struct {
+		WatchlistItem
+		AutoDownloadPtr *bool `json:"auto_download"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid watchlist payload")
 		return
 	}
+	in := raw.WatchlistItem
 	if in.TMDBID <= 0 || (in.MediaType != "movie" && in.MediaType != "tv") {
 		writeJSONError(w, http.StatusBadRequest, "tmdb_id and media_type (movie|tv) required")
 		return
@@ -849,7 +1050,9 @@ func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
 	if in.Status == "" {
 		in.Status = "watching"
 	}
-	if !in.AutoDownload {
+	if raw.AutoDownloadPtr != nil {
+		in.AutoDownload = *raw.AutoDownloadPtr
+	} else {
 		in.AutoDownload = true
 	}
 	if err := s.store.UpsertWatchlistItem(r.Context(), &in); err != nil {
