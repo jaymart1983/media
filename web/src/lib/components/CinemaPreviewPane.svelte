@@ -23,6 +23,7 @@
     item = null,
     tvToken = '',
     dark = false,
+    allowTrailerAutoPlay = undefined,
     fillHeight = false,
     expanded = false,
     paused = false,
@@ -38,6 +39,7 @@
     item: PreviewCandidate | null;
     tvToken?: string;
     dark?: boolean;
+    allowTrailerAutoPlay?: boolean;
     fillHeight?: boolean;
     expanded?: boolean;
     paused?: boolean;
@@ -60,6 +62,7 @@
   let videoNaturalWidth = $state(0);
   let videoNaturalHeight = $state(0);
   let playingTrailer = $state(false);
+  let manualTrailerLoading = $state(false);
   let countdownSec = $state(0);
   let pageHidden = $state(false);
   let activeVideoEl: HTMLVideoElement | null = null;
@@ -71,7 +74,9 @@
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let activeSeasonIdx = $state(0);
 
-  const autoplayEnabled = $derived(mediaStore.uiPrefs.autoplay_trailers);
+  // Auto-play trailers ONLY when explicitly allowed (defaults to dark / TV mode; Web UI is click-to-play)
+  const trailerAutoPlayAllowed = $derived(allowTrailerAutoPlay ?? dark);
+  const autoplayEnabled = $derived(trailerAutoPlayAllowed && mediaStore.uiPrefs.autoplay_trailers);
   const delaySec = $derived(Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5)));
   const showGroup = $derived<TVShowGroup | undefined>(item?.show_group);
 
@@ -83,12 +88,18 @@
   // Emergency fallback embed ONLY on desktop browsers if native stream fails (NEVER on TV dark mode)
   const embedUrl = $derived(
     activeTrailerKey
-      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=0&disablekb=1&fs=0&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=${dark ? 0 : 1}&disablekb=${dark ? 1 : 0}&fs=${dark ? 0 : 1}&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
       : ''
   );
-  // Mount native <video> right away during countdown so it pre-buffers muted behind cover art
+  // Mount native <video> during TV countdown (muted pre-buffer) OR when explicitly started in Web UI
   const mountNativeVideo = $derived(
-    Boolean(!trailerSuppressed && !nativeFailed && autoplayEnabled && nativeStream?.available && nativeStream?.stream_url)
+    Boolean(
+      !trailerSuppressed &&
+        !nativeFailed &&
+        (autoplayEnabled || playingTrailer) &&
+        nativeStream?.available &&
+        nativeStream?.stream_url
+    )
   );
   const showNativeVideo = $derived(Boolean(mountNativeVideo && playingTrailer && videoReady));
   const allowIframeFallback = $derived(
@@ -344,6 +355,10 @@
   function handleTrailerEnded(e: Event) {
     const vid = e.currentTarget as HTMLVideoElement | null;
     if (!vid || trailerSuppressed || !playingTrailer) return;
+    if (!trailerAutoPlayAllowed) {
+      stopManualTrailer();
+      return;
+    }
     vid.currentTime = 0;
     const p = vid.play();
     if (p && typeof p.catch === 'function') {
@@ -352,6 +367,27 @@
         void vid.play().catch(() => {});
       });
     }
+  }
+
+  async function startManualTrailer() {
+    const tKey = activeTrailerKey;
+    const expectedItemKey = lastItemKey;
+    if (!tKey || !expectedItemKey || trailerSuppressed) return;
+    playingTrailer = true;
+    if (!nativeStream && !nativeFailed) {
+      manualTrailerLoading = true;
+      const meta = await resolveNativeStream(tKey);
+      if (lastItemKey !== expectedItemKey) return;
+      nativeStream = meta;
+      manualTrailerLoading = false;
+    }
+  }
+
+  function stopManualTrailer() {
+    manualTrailerLoading = false;
+    playingTrailer = false;
+    videoReady = false;
+    forceStopVideo(activeVideoEl);
   }
 
   function handleTrailerMetadata(e: Event) {
@@ -399,11 +435,16 @@
     const suppressed = trailerSuppressed;
     const shouldPlay = playingTrailer && !suppressed;
     const vid = activeVideoEl;
-    if (!vid) return;
     if (suppressed) {
       forceStopVideo(vid);
+      if (!trailerAutoPlayAllowed && playingTrailer) {
+        playingTrailer = false;
+        manualTrailerLoading = false;
+        videoReady = false;
+      }
       return;
     }
+    if (!vid) return;
     if (shouldPlay) {
       vid.muted = false;
       void vid.play().catch(() => {});
@@ -481,6 +522,7 @@
     clearCountdown();
     forceStopVideo(activeVideoEl);
     playingTrailer = false;
+    manualTrailerLoading = false;
     videoReady = false;
     countdownSec = 0;
     resolvedTrailerKey = current?.trailer_key || '';
@@ -552,7 +594,11 @@
   {#if !item}
     <div class="preview-empty">
       <p style="margin:0;opacity:0.75;font-size:0.9rem;">
-        Focus any movie or TV show to preview artwork, synopsis, streaming availability, and trailers.
+        {#if dark}
+          Focus any movie or TV show to preview artwork, synopsis, streaming availability, and trailers.
+        {:else}
+          Select a movie or show to see details, trailers &amp; NZB availability.
+        {/if}
       </p>
     </div>
   {:else}
@@ -584,7 +630,8 @@
                 poster={backdropUrl}
                 class="preview-trailer-video"
                 class:video-visible={showNativeVideo}
-                autoplay
+                autoplay={autoplayEnabled || playingTrailer}
+                controls={!dark && playingTrailer}
                 muted={!playingTrailer}
                 playsinline
                 preload="auto"
@@ -610,6 +657,25 @@
 
           {#if !showNativeVideo && countdownSec > 0 && activeTrailerKey && autoplayEnabled && !trailerSuppressed}
             <div class="preview-countdown-pill" aria-hidden="true">{countdownSec}</div>
+          {/if}
+
+          {#if !trailerAutoPlayAllowed && activeTrailerKey && !playingTrailer && !trailerSuppressed}
+            <button
+              type="button"
+              class="watch-trailer-btn"
+              onclick={() => void startManualTrailer()}
+            >
+              ▶ Watch Trailer
+            </button>
+          {:else if !trailerAutoPlayAllowed && playingTrailer}
+            <button
+              type="button"
+              class="stop-trailer-btn"
+              onclick={stopManualTrailer}
+              aria-label="Close trailer"
+            >
+              {manualTrailerLoading ? 'Loading…' : '✕ Close Trailer'}
+            </button>
           {/if}
         </div>
 
@@ -1036,6 +1102,67 @@
     display: block;
     pointer-events: none;
     z-index: 1;
+  }
+
+  .preview-pane:not(.preview-dark) .preview-trailer-video.video-visible,
+  .preview-pane:not(.preview-dark) .preview-trailer-iframe {
+    pointer-events: auto;
+  }
+
+  .watch-trailer-btn {
+    position: absolute;
+    right: 0.55rem;
+    bottom: 0.55rem;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.38rem 0.75rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+
+  .watch-trailer-btn:hover,
+  .watch-trailer-btn:focus-visible {
+    background: rgba(124, 58, 237, 0.92);
+    border-color: rgba(196, 181, 253, 0.7);
+    transform: translateY(-1px);
+    outline: none;
+  }
+
+  .stop-trailer-btn {
+    position: absolute;
+    top: 0.5rem;
+    right: 0.5rem;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.28rem 0.62rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(15, 23, 42, 0.85);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+
+  .stop-trailer-btn:hover,
+  .stop-trailer-btn:focus-visible {
+    background: rgba(220, 38, 38, 0.88);
+    border-color: rgba(252, 165, 165, 0.7);
+    outline: none;
   }
 
   .preview-fallback {

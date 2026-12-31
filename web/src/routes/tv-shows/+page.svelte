@@ -218,17 +218,26 @@
     };
   }
 
+  function selectTile(cand: PreviewCandidate) {
+    if (focusedItem?.key === cand.key) {
+      detailItem = cand;
+      return;
+    }
+    focusedItem = cand;
+  }
+
   async function loadTV() {
     loading = true;
     try {
       const qs = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : '';
       const res = await apiFetch<{ shows: TVShowGroup[] }>(`/api/library/tv${qs}`);
       shows = res.shows || [];
-      if (!focusedItem && shows.length > 0) {
-        focusedItem = toCandidate(shows[0]);
+      if (focusedItem && !shows.some((s) => `show:${s.key}` === focusedItem?.key)) {
+        focusedItem = null;
       }
     } catch {
       shows = [];
+      focusedItem = null;
     } finally {
       loading = false;
     }
@@ -314,9 +323,7 @@
             type="button"
             class="cinema-tile"
             class:selected={focusedItem?.key === cand.key}
-            onmouseenter={() => (focusedItem = cand)}
-            onfocus={() => (focusedItem = cand)}
-            onclick={() => (detailItem = cand)}
+            onclick={() => selectTile(cand)}
           >
             <div class="poster-media">
               {#if show.poster_url}
@@ -343,6 +350,7 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
+          paused={Boolean(playingItemId || detailItem || monitorShow)}
           onWatch={(it, fromZero = false) => {
             const firstEp =
               it.watch_progress?.library_item_id ||

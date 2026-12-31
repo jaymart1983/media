@@ -56,6 +56,14 @@
     };
   }
 
+  function selectTile(cand: PreviewCandidate) {
+    if (focusedItem?.key === cand.key) {
+      detailItem = cand;
+      return;
+    }
+    focusedItem = cand;
+  }
+
   async function loadMovies() {
     activeActor = null;
     loading = true;
@@ -63,11 +71,12 @@
       const qs = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : '';
       const res = await apiFetch<{ movies: CinemaLibraryItem[] }>(`/api/library/movies${qs}`);
       movies = res.movies || [];
-      if (!focusedItem && movies.length > 0) {
-        focusedItem = toCandidate(movies[0]);
+      if (focusedItem && !movies.some((m) => `movie:${m.id}` === focusedItem?.key)) {
+        focusedItem = null;
       }
     } catch {
       movies = [];
+      focusedItem = null;
     } finally {
       loading = false;
     }
@@ -89,9 +98,12 @@
         profile_url: res.person.profile_url || actor.profile_url
       };
       movies = res.library_movies || [];
-      focusedItem = movies.length > 0 ? toCandidate(movies[0]) : null;
+      if (focusedItem && !movies.some((m) => `movie:${m.id}` === focusedItem?.key)) {
+        focusedItem = null;
+      }
     } catch {
       movies = [];
+      focusedItem = null;
     } finally {
       actorLoading = false;
       loading = false;
@@ -198,9 +210,7 @@
             type="button"
             class="cinema-tile"
             class:selected={focusedItem?.key === cand.key}
-            onmouseenter={() => (focusedItem = cand)}
-            onfocus={() => (focusedItem = cand)}
-            onclick={() => (detailItem = cand)}
+            onclick={() => selectTile(cand)}
           >
             <div class="poster-media">
               {#if m.poster_url}
@@ -229,6 +239,7 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
+          paused={Boolean(playingItemId || detailItem)}
           onWatch={(it, fromZero = false) => {
             if (it.library_item_id) {
               playStartFromZero = fromZero;

@@ -126,11 +126,16 @@
       watchlistReady = res.watchlist_ready || [];
       quickPicks = res.quick_picks || [];
 
-      if (!focusedItem) {
-        if (continueWatching.length > 0) focusedItem = fromMovie(continueWatching[0].item);
-        else if (recentMovies.length > 0) focusedItem = fromMovie(recentMovies[0]);
-        else if (recentTV.length > 0) focusedItem = fromShow(recentTV[0]);
-        else if (quickPicks.length > 0) focusedItem = fromDiscover(quickPicks[0]);
+      if (focusedItem) {
+        const curKey = focusedItem.key;
+        const stillExists =
+          continueWatching.some((cw) => `movie:${cw.item.id}` === curKey) ||
+          recentMovies.some((m) => `movie:${m.id}` === curKey) ||
+          recentTV.some((sh) => `show:${sh.key}` === curKey) ||
+          topRated.some((tr) => `movie:${tr.id}` === curKey) ||
+          genreRows.some((gr) => gr.items.some((gi) => `movie:${gi.id}` === curKey)) ||
+          quickPicks.some((d) => `disc:${d.media_type}:${d.tmdb_id}` === curKey);
+        if (!stillExists) focusedItem = null;
       }
     } catch {
       // ignore
@@ -146,6 +151,14 @@
     } catch (e) {
       notice = e instanceof Error ? e.message : 'Library scan failed to start';
     }
+  }
+
+  function selectTile(cand: PreviewCandidate) {
+    if (focusedItem?.key === cand.key) {
+      detailItem = cand;
+      return;
+    }
+    focusedItem = cand;
   }
 
   function handleWatch(it: PreviewCandidate, fromZero = false) {
@@ -243,9 +256,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (playingItemId = cw.item.id)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if cw.item.poster_url}
@@ -332,9 +343,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if m.poster_url}
@@ -371,9 +380,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if show.poster_url}
@@ -406,9 +413,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if tr.poster_url}
@@ -440,9 +445,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if gi.poster_url}
@@ -469,9 +472,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
-                onmouseenter={() => (focusedItem = cand)}
-                onfocus={() => (focusedItem = cand)}
-                onclick={() => (detailItem = cand)}
+                onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
                   {#if item.poster_url}
@@ -494,10 +495,11 @@
       {/if}
     </div>
 
-    <!-- Right 1/3 Sticky Preview Pane with 5s Auto-Play Trailer -->
+    <!-- Right 1/3 Sticky Preview Pane (click-to-play trailers only in Web UI) -->
     <div class="cinema-preview-sticky">
       <CinemaPreviewPane
         item={focusedItem}
+        paused={Boolean(playingItemId || detailItem)}
         onWatch={handleWatch}
         onMoreInfo={(it) => (detailItem = it)}
       />

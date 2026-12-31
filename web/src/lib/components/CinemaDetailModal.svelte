@@ -14,6 +14,7 @@
     type InteractiveRelease,
     type PreviewCandidate,
     type TitleDetails,
+    type TrailerStreamMeta,
     type TVShowGroup
   } from '$lib/media.svelte';
 
@@ -47,6 +48,54 @@
   let nzbError = $state('');
   let nzbReleases = $state<InteractiveRelease[]>([]);
   let nzbPickerOpen = $state(false);
+
+  // Web UI click-only trailer state (NEVER autoplays)
+  let trailerPlaying = $state(false);
+  let trailerLoading = $state(false);
+  let trailerStream = $state<TrailerStreamMeta | null>(null);
+  let trailerNativeFailed = $state(false);
+
+  const modalTrailerKey = $derived(details?.trailer_key || candidate.trailer_key || '');
+  const modalTrailerEmbedUrl = $derived(
+    modalTrailerKey
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(modalTrailerKey)}?autoplay=1&controls=1&modestbranding=1&rel=0&playsinline=1`
+      : ''
+  );
+
+  async function startModalTrailer() {
+    const key = modalTrailerKey;
+    if (!key) return;
+    trailerPlaying = true;
+    trailerNativeFailed = false;
+    const cached = discoverCache.getTrailerStream(key);
+    if (cached) {
+      trailerStream = cached;
+      return;
+    }
+    trailerLoading = true;
+    try {
+      const meta = await reqJSON<TrailerStreamMeta>(
+        `/api/media/trailer/resolve?key=${encodeURIComponent(key)}`
+      );
+      if (meta && meta.available && meta.stream_url) {
+        discoverCache.setTrailerStream(key, meta);
+        trailerStream = meta;
+      } else {
+        trailerStream = { key, available: false };
+      }
+    } catch {
+      trailerStream = { key, available: false };
+    } finally {
+      trailerLoading = false;
+    }
+  }
+
+  function stopModalTrailer() {
+    trailerPlaying = false;
+    trailerLoading = false;
+    trailerStream = null;
+    trailerNativeFailed = false;
+  }
 
   const nzbQualifiedCount = $derived(
     nzbReleases.filter((r) => !r.rejected && !r.is_blocklisted).length
@@ -239,6 +288,7 @@
 
   $effect(() => {
     const target = candidate;
+    stopModalTrailer();
     nzbPickerOpen = Boolean(initialOpenNzbPicker && !tvToken);
     nzbReleases = [];
     nzbChecked = false;
@@ -272,7 +322,48 @@
           style="width:100%;height:100%;object-fit:cover;display:block;"
         />
       {/if}
-      <div class="detail-hero-fade"></div>
+      {#if !tvToken && trailerPlaying}
+        {#if !trailerNativeFailed && trailerStream?.available && trailerStream?.stream_url}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            src={trailerStream.stream_url}
+            class="detail-trailer-media"
+            autoplay
+            controls
+            playsinline
+            onended={stopModalTrailer}
+            onerror={() => (trailerNativeFailed = true)}
+          ></video>
+        {:else if !trailerLoading && modalTrailerEmbedUrl}
+          <iframe
+            src={modalTrailerEmbedUrl}
+            title="{details?.title || candidate.title} Trailer"
+            class="detail-trailer-media"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowfullscreen
+            referrerpolicy="strict-origin-when-cross-origin"
+          ></iframe>
+        {/if}
+        <button
+          type="button"
+          class="detail-trailer-close"
+          onclick={stopModalTrailer}
+          aria-label="Close trailer"
+        >
+          {trailerLoading ? 'Loading…' : '✕ Close Trailer'}
+        </button>
+      {:else}
+        <div class="detail-hero-fade"></div>
+        {#if !tvToken && modalTrailerKey}
+          <button
+            type="button"
+            class="detail-trailer-btn"
+            onclick={() => void startModalTrailer()}
+          >
+            ▶ Watch Trailer
+          </button>
+        {/if}
+      {/if}
     </div>
 
     <div class="detail-content">
@@ -569,6 +660,73 @@
     height: 45%;
     background: linear-gradient(0deg, #0b1120, transparent);
     pointer-events: none;
+  }
+
+  .detail-trailer-media {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border: 0;
+    background: #000;
+    object-fit: contain;
+    z-index: 2;
+  }
+
+  .detail-trailer-btn {
+    position: absolute;
+    right: 1rem;
+    bottom: 1rem;
+    z-index: 2;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.44rem 0.85rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.28);
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
+  }
+
+  .detail-trailer-btn:hover,
+  .detail-trailer-btn:focus-visible {
+    background: rgba(124, 58, 237, 0.92);
+    border-color: rgba(196, 181, 253, 0.7);
+    transform: translateY(-1px);
+    outline: none;
+  }
+
+  .detail-trailer-close {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    z-index: 3;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding: 0.32rem 0.7rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: rgba(15, 23, 42, 0.86);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.76rem;
+    font-weight: 600;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+  }
+
+  .detail-trailer-close:hover,
+  .detail-trailer-close:focus-visible {
+    background: rgba(220, 38, 38, 0.88);
+    border-color: rgba(252, 165, 165, 0.7);
+    outline: none;
   }
 
   .ep-row-btn:focus-visible,
