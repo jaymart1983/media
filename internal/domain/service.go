@@ -206,6 +206,7 @@ func (s *Service) Start(ctx context.Context) {
 			Interval: 6 * time.Hour,
 			Run: func(jobCtx context.Context) error {
 				_, err := s.pipeline.RunWatchlistAutoGrab(jobCtx)
+				_, _ = s.runMonitoredSeriesAutoGrab(jobCtx)
 				return err
 			},
 		})

@@ -9,6 +9,7 @@
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
   import {
+    isTouchOrCompactViewport,
     mediaStore,
     type InteractiveRelease,
     type PreviewCandidate,
@@ -219,6 +220,11 @@
   }
 
   function selectTile(cand: PreviewCandidate) {
+    if (isTouchOrCompactViewport()) {
+      focusedItem = null;
+      detailItem = cand;
+      return;
+    }
     if (focusedItem?.key === cand.key) {
       detailItem = cand;
       return;

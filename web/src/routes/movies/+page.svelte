@@ -7,6 +7,7 @@
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
+    isTouchOrCompactViewport,
     mediaStore,
     tmdbImageUrl,
     type CastMember,
@@ -57,6 +58,11 @@
   }
 
   function selectTile(cand: PreviewCandidate) {
+    if (isTouchOrCompactViewport()) {
+      focusedItem = null;
+      detailItem = cand;
+      return;
+    }
     if (focusedItem?.key === cand.key) {
       detailItem = cand;
       return;

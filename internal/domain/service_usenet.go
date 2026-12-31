@@ -159,22 +159,27 @@ type TVEpisodeMonitorView struct {
 	Owned         bool   `json:"owned"`
 	Aired         bool   `json:"aired"`
 	LibraryItemID string `json:"library_item_id,omitempty"`
-	VideoCodec    string `json:"video_codec,omitempty"`
-	Height        int    `json:"height,omitempty"`
-	AudioCodec    string `json:"audio_codec,omitempty"`
-	AudioChannels int    `json:"audio_channels,omitempty"`
-	SizeBytes     int64  `json:"size_bytes,omitempty"`
+	VideoCodec    string         `json:"video_codec,omitempty"`
+	Height        int            `json:"height,omitempty"`
+	HDR           bool           `json:"hdr,omitempty"`
+	AudioCodec    string         `json:"audio_codec,omitempty"`
+	AudioChannels int            `json:"audio_channels,omitempty"`
+	DurationSec   float64        `json:"duration_sec,omitempty"`
+	SizeBytes     int64          `json:"size_bytes,omitempty"`
+	WatchProgress *WatchProgress `json:"watch_progress,omitempty"`
 }
 
-// TVSeasonMonitorView groups monitored and owned/missing episodes for a season.
+// TVSeasonMonitorView groups monitored and owned/missing/upcoming episodes for a season.
 type TVSeasonMonitorView struct {
-	SeasonNumber int                    `json:"season_number"`
-	Name         string                 `json:"name"`
-	Monitored    bool                   `json:"monitored"`
-	OwnedCount   int                    `json:"owned_count"`
-	MissingCount int                    `json:"missing_count"`
-	TotalCount   int                    `json:"total_count"`
-	Episodes     []TVEpisodeMonitorView `json:"episodes"`
+	SeasonNumber  int                    `json:"season_number"`
+	Name          string                 `json:"name"`
+	Monitored     bool                   `json:"monitored"`
+	OwnedCount    int                    `json:"owned_count"`
+	MissingCount  int                    `json:"missing_count"`
+	UpcomingCount int                    `json:"upcoming_count"`
+	NextAirDate   string                 `json:"next_air_date,omitempty"`
+	TotalCount    int                    `json:"total_count"`
+	Episodes      []TVEpisodeMonitorView `json:"episodes"`
 }
 
 // -----------------------------------------------------------------------------
@@ -2283,8 +2288,10 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Map owned local episodes
+	// Map owned local episodes + user watch progress
+	wpMap := s.loadWatchProgressMap(r)
 	_, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
+	attachWatchProgressToItems(tvEps, wpMap)
 	ownedBySE := make(map[string]CinemaLibraryItem)
 	localSeasons := make(map[int][]CinemaLibraryItem)
 	showTitle := ms.Title
@@ -2329,7 +2336,7 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 				sv.Name = fmt.Sprintf("Season %d", sp.SeasonNumber)
 			}
 			for _, ep := range sp.Episodes {
-				aired := ep.AirDate == "" || ep.AirDate <= today
+				aired := ep.AirDate != "" && ep.AirDate <= today
 				ev := TVEpisodeMonitorView{
 					SeasonNumber:  sp.SeasonNumber,
 					EpisodeNumber: ep.EpisodeNumber,
@@ -2343,12 +2350,20 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 					ev.LibraryItemID = owned.ID
 					ev.VideoCodec = owned.VideoCodec
 					ev.Height = owned.Height
+					ev.HDR = owned.HDR
 					ev.AudioCodec = owned.AudioCodec
 					ev.AudioChannels = owned.AudioChannels
+					ev.DurationSec = owned.DurationSec
 					ev.SizeBytes = owned.SizeBytes
+					ev.WatchProgress = owned.WatchProgress
 					sv.OwnedCount++
 				} else if aired {
 					sv.MissingCount++
+				} else {
+					sv.UpcomingCount++
+					if ep.AirDate != "" && ep.AirDate > today && (sv.NextAirDate == "" || ep.AirDate < sv.NextAirDate) {
+						sv.NextAirDate = ep.AirDate
+					}
 				}
 				sv.TotalCount++
 				sv.Episodes = append(sv.Episodes, ev)
@@ -2385,9 +2400,12 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 					LibraryItemID: ep.ID,
 					VideoCodec:    ep.VideoCodec,
 					Height:        ep.Height,
+					HDR:           ep.HDR,
 					AudioCodec:    ep.AudioCodec,
 					AudioChannels: ep.AudioChannels,
+					DurationSec:   ep.DurationSec,
 					SizeBytes:     ep.SizeBytes,
+					WatchProgress: ep.WatchProgress,
 				})
 			}
 			seasonViews = append(seasonViews, sv)
@@ -2398,6 +2416,83 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 		"monitor": ms,
 		"seasons": seasonViews,
 	})
+}
+
+// runMonitoredSeriesAutoGrab checks all monitored TV series (future / all / missing)
+// and automatically queues downloads for newly aired unowned episodes.
+func (s *Service) runMonitoredSeriesAutoGrab(ctx context.Context) (int, error) {
+	if s.newznab == nil || len(s.newznab.ResolveIndexers(ctx)) == 0 {
+		return 0, nil
+	}
+	seriesList, err := s.store.ListMonitoredSeries(ctx)
+	if err != nil || len(seriesList) == 0 {
+		return 0, err
+	}
+	_, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
+	owned := make(map[string]bool, len(tvEps))
+	for _, ep := range tvEps {
+		owned[fmt.Sprintf("%d:%d:%d", ep.TMDBID, ep.SeasonNumber, ep.EpisodeNumber)] = true
+	}
+	acts, _ := s.store.ListDownloadActivities(ctx, 100)
+	activeKeys := make(map[string]bool)
+	for _, a := range acts {
+		if a.Stage != "failed" && a.Stage != "ready" {
+			activeKeys[fmt.Sprintf("%s:%d", a.MediaType, a.TMDBID)] = true
+		}
+	}
+
+	today := time.Now().UTC().Format("2006-01-02")
+	recentCutoff := time.Now().UTC().AddDate(0, 0, -21).Format("2006-01-02")
+	grabbed := 0
+	for _, ms := range seriesList {
+		if ms.MonitorMode == "" || ms.MonitorMode == "none" || ms.TMDBID <= 0 {
+			continue
+		}
+		if activeKeys[fmt.Sprintf("tv:%d", ms.TMDBID)] {
+			continue
+		}
+		seasons, err := s.fetchTMDBTVSeasons(ctx, ms.TMDBID)
+		if err != nil {
+			continue
+		}
+		monSeason := make(map[int]bool)
+		for _, sm := range ms.Seasons {
+			monSeason[sm.SeasonNumber] = sm.Monitored
+		}
+		for _, sp := range seasons {
+			if m, ok := monSeason[sp.SeasonNumber]; ok && !m {
+				continue
+			}
+			for _, ep := range sp.Episodes {
+				if ep.AirDate == "" || ep.AirDate > today {
+					continue
+				}
+				// For "future" mode, auto-grab newly aired episodes from the last 21 days
+				if ms.MonitorMode == "future" && ep.AirDate < recentCutoff {
+					continue
+				}
+				if owned[fmt.Sprintf("%d:%d:%d", ms.TMDBID, sp.SeasonNumber, ep.EpisodeNumber)] {
+					continue
+				}
+				_, dlErr := s.pipeline.StartDownload(ctx, RequestTitleInput{
+					TMDBID:        ms.TMDBID,
+					MediaType:     "tv",
+					Title:         ms.Title,
+					SeasonNumber:  sp.SeasonNumber,
+					EpisodeNumber: ep.EpisodeNumber,
+					SearchNow:     true,
+				}, "system")
+				if dlErr == nil {
+					grabbed++
+					owned[fmt.Sprintf("%d:%d:%d", ms.TMDBID, sp.SeasonNumber, ep.EpisodeNumber)] = true
+				}
+				if grabbed >= 6 {
+					return grabbed, nil
+				}
+			}
+		}
+	}
+	return grabbed, nil
 }
 
 func (s *Service) handlePutTVMonitor(w http.ResponseWriter, r *http.Request) {

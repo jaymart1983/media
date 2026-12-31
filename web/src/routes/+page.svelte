@@ -8,6 +8,7 @@
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
     formatBytes,
+    isTouchOrCompactViewport,
     localStatusMeta,
     mediaStore,
     type CinemaLibraryItem,
@@ -169,6 +170,11 @@
   }
 
   function selectTile(cand: PreviewCandidate) {
+    if (isTouchOrCompactViewport()) {
+      focusedItem = null;
+      detailItem = cand;
+      return;
+    }
     if (focusedItem?.key === cand.key) {
       detailItem = cand;
       return;

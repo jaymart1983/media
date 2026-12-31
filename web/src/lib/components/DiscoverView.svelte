@@ -6,6 +6,7 @@
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import {
     discoverCache,
+    isTouchOrCompactViewport,
     localStatusMeta,
     mediaStore,
     type DiscoverItem,
@@ -136,8 +137,8 @@
   async function loadCuratedRows() {
     if (!tmdbConfigured) return;
     const [tr, fut] = await Promise.all([
-      fetchCachedDiscover(`section=trending&region=${region}&page=1`),
-      fetchCachedDiscover(`media_type=${mediaKind}&release=future&region=${region}&page=1`)
+      fetchCachedDiscover(`section=trending&region=${region}&exclude_owned=1&page=1`),
+      fetchCachedDiscover(`media_type=${mediaKind}&release=future&region=${region}&exclude_owned=1&page=1`)
     ]);
     if (tr) trendingItems = tr.items || [];
     if (fut) futureItems = fut.items || [];
@@ -146,7 +147,7 @@
     if (topGenre) {
       becauseGenreName = topGenre.name;
       const bg = await fetchCachedDiscover(
-        `media_type=${mediaKind}&release=current&genre=${topGenre.id}&region=${region}&page=1`
+        `media_type=${mediaKind}&release=current&genre=${topGenre.id}&region=${region}&exclude_owned=1&page=1`
       );
       becauseGenreItems = bg?.items || [];
     } else {
@@ -156,6 +157,12 @@
   }
 
   function selectTile(cand: PreviewCandidate) {
+    if (isTouchOrCompactViewport()) {
+      openDetailWithNzb = false;
+      focusedItem = null;
+      detailItem = cand;
+      return;
+    }
     if (focusedItem?.key === cand.key) {
       openDetailWithNzb = false;
       detailItem = cand;
@@ -183,6 +190,7 @@
     params.set('media_type', mediaKind);
     params.set('release', releaseFilter);
     params.set('region', region);
+    params.set('exclude_owned', '1');
     params.set('page', String(pageNum));
     if (selectedProvider > 0) params.set('provider', String(selectedProvider));
     if (selectedGenre > 0) params.set('genre', String(selectedGenre));

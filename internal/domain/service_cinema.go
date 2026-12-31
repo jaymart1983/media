@@ -24,6 +24,8 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/library", reqCinemaAuth(s.handleLibraryAll))
 	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
 	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
+	mux.Handle("GET /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handleGetTVMonitor))
+	mux.Handle("PUT /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handlePutTVMonitor))
 	mux.Handle("POST /api/library/scan", reqAuth(s.handleLibraryScanStart))
 	mux.Handle("GET /api/library/scan/status", reqCinemaAuth(s.handleLibraryScanStatus))
 	mux.Handle("POST /api/library/index", reqAuth(s.handleLibraryIndex))
@@ -398,14 +400,32 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			trendingItems = res.Items
 		}
 
-		popularDiscover = interleaveDiscoverLists(movieItems, tvItems, trendingItems, 24)
+		popularDiscover = interleaveDiscoverLists(movieItems, tvItems, trendingItems, 48)
 		s.enrichDiscoverItems(ctx, popularDiscover)
+		unownedPopular := make([]DiscoverItem, 0, 24)
+		for _, it := range popularDiscover {
+			if it.LocalStatus == LocalStatusInLibrary {
+				continue
+			}
+			unownedPopular = append(unownedPopular, it)
+			if len(unownedPopular) >= 24 {
+				break
+			}
+		}
+		popularDiscover = unownedPopular
 
 		if len(trendingItems) > 0 {
-			quickPicks = append(quickPicks, trendingItems...)
-			s.enrichDiscoverItems(ctx, quickPicks)
-			if len(quickPicks) > 10 {
-				quickPicks = quickPicks[:10]
+			quickCandidates := make([]DiscoverItem, len(trendingItems))
+			copy(quickCandidates, trendingItems)
+			s.enrichDiscoverItems(ctx, quickCandidates)
+			for _, it := range quickCandidates {
+				if it.LocalStatus == LocalStatusInLibrary {
+					continue
+				}
+				quickPicks = append(quickPicks, it)
+				if len(quickPicks) >= 10 {
+					break
+				}
 			}
 		}
 	}

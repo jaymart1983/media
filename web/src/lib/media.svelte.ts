@@ -154,6 +154,15 @@ export interface StreamingLaunchTarget {
   title: string;
 }
 
+/** True on phones/tablets/PWA touch screens where single-tap should open Details directly (no double-tap). */
+export function isTouchOrCompactViewport(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia('(max-width: 760px)').matches ||
+    window.matchMedia('(hover: none) and (pointer: coarse)').matches
+  );
+}
+
 export interface TrailerInfo {
   media_type: 'movie' | 'tv';
   tmdb_id: number;
