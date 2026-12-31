@@ -433,7 +433,7 @@
         <div class="ep-monitor-bar">
           <span style="font-size:0.82rem;font-weight:600;">Series Monitor:</span>
           <div class="seg-group">
-            {#each [['all', 'All'], ['future', 'Future'], ['missing', 'Missing'], ['none', 'Off']] as [val, label]}
+            {#each [['all', 'All'], ['future', 'Future'], ['missing', 'Missing'], ['none', 'Off']] as [val, label] (val)}
               <button
                 type="button"
                 class:active={monitorMode === val}

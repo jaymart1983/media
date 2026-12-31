@@ -625,7 +625,6 @@
 
           {#if mountNativeVideo && nativeStream?.stream_url}
             {#key nativeStream.stream_url}
-              <!-- svelte-ignore a11y_media_has_caption -->
               <video
                 use:managedTrailerVideo
                 src={nativeStream.stream_url}

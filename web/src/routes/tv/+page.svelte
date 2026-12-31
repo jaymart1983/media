@@ -5,7 +5,6 @@
     cachedImg,
     CINEMA_THEMES,
     discoverCache,
-    localStatusMeta,
     mediaStore,
     tmdbImageUrl,
     type CastMember,
@@ -29,6 +28,31 @@
   const TV_CACHE_STORAGE_KEY = 'media.tv.snapshot.v1';
   const TV_THEME_STORAGE_KEY = 'media.tv.theme.v1';
   const TV_DISCOVER_PREFS_KEY = 'media.tv.discover_prefs.v1';
+  const TV_PINNED_APPS_KEY = 'media_tv_pinned_apps';
+
+  interface InstalledTVApp {
+    packageName: string;
+    label: string;
+    iconDataUrl: string;
+    preferred: boolean;
+    isBanner?: boolean;
+  }
+
+  interface MediaTVBridgeAPI {
+    onPaired?: (t: string) => void;
+    checkForUpdate?: () => void;
+    openServerSettings?: () => void;
+    quitApp?: () => void;
+    listInstalledApps?: () => string;
+    launchApp?: (packageName: string) => boolean;
+    openAndroidSettings?: () => void;
+    isDefaultLauncher?: () => boolean;
+  }
+
+  function getTVBridge(): MediaTVBridgeAPI | undefined {
+    if (typeof window === 'undefined') return undefined;
+    return (window as unknown as { MediaTVBridge?: MediaTVBridgeAPI }).MediaTVBridge;
+  }
 
   const DISCOVER_REGION_OPTS = [
     { code: 'US', label: 'United States (US)' },
@@ -88,10 +112,35 @@
   // Active 4-tab 10-foot Cinema UI state (ZERO admin controls, ZERO brand logo clutter)
   let activeTab = $state<TVTab>('home');
   let continueWatching = $state<ContinueWatchingItem[]>([]);
+  let popularUnwatched = $state<CinemaLibraryItem[]>([]);
+  let popularDiscover = $state<DiscoverItem[]>([]);
   let movies = $state<CinemaLibraryItem[]>([]);
   let shows = $state<TVShowGroup[]>([]);
   let topRated = $state<CinemaLibraryItem[]>([]);
   let genreRows = $state<GenreLibraryRow[]>([]);
+
+  // Android TV Custom Home Launcher & App Switcher state (active ONLY inside Media TV Android APK)
+  let hasAppSwitcher = $state(false);
+  let installedApps = $state<InstalledTVApp[]>([]);
+  let pinnedAppPkgs = $state<string[]>([]);
+  let allAppsOpen = $state(false);
+  let appRowFocused = $state(false);
+
+  const pinnedApps = $derived.by<InstalledTVApp[]>(() => {
+    const byPkg = new Map<string, InstalledTVApp>();
+    for (const app of installedApps) byPkg.set(app.packageName, app);
+    const out: InstalledTVApp[] = [];
+    for (const pkg of pinnedAppPkgs) {
+      const hit = byPkg.get(pkg);
+      if (hit) out.push(hit);
+    }
+    return out;
+  });
+
+  const homeUnwatchedItems = $derived.by<CinemaLibraryItem[]>(() => {
+    if (popularUnwatched.length > 0) return popularUnwatched;
+    return movies.slice(0, 24);
+  });
   let discoverKind = $state<'all' | 'movie' | 'tv'>('all');
   let discoverRelease = $state<'current' | 'future'>('current');
   let discoverProvider = $state(0);
@@ -117,7 +166,6 @@
 
   // Sectioned Discover feed + infinite progressive genre loading + Section Drill-Down (Popular + A-Z)
   let discoverSections = $state<DiscoverSectionRow[]>([]);
-  let loadedGenreCount = $state(3);
   let activeDiscoverSection = $state<ActiveDiscoverSectionView | null>(null);
   let discoverGeneration = 0;
 
@@ -369,7 +417,7 @@
   let leftScrollEl = $state<HTMLElement | null>(null);
 
   const MOVIE_EST_ROW_PX = 152;
-  const hidePreviewPane = $derived(navBarFocused && !expandedItem);
+  const hidePreviewPane = $derived((navBarFocused || appRowFocused) && !expandedItem);
   const movieCols = $derived(
     hidePreviewPane
       ? Math.min(10, Math.max(6, (mediaStore.uiPrefs.grid_columns || 6) + 2))
@@ -394,17 +442,20 @@
       window.clearTimeout(previewDebounceTimer);
       previewDebounceTimer = null;
     }
+    if (cand) appRowFocused = false;
     selectedKey = cand?.key || '';
     focusedItem = cand;
   }
 
   function clearTileSelectionForNav() {
     navBarFocused = true;
+    appRowFocused = false;
     setFocusedImmediate(null);
   }
 
   function switchTabOnNavFocus(tab: TVTab) {
     navBarFocused = true;
+    appRowFocused = false;
     setFocusedImmediate(null);
     if (expandedItem) expandedItem = null;
     if (actorFilter) actorFilter = null;
@@ -432,6 +483,7 @@
       }
     }
     navBarFocused = false;
+    appRowFocused = false;
     if (tab === 'search') {
       navBarFocused = false;
       queueMicrotask(() => {
@@ -441,9 +493,14 @@
       return;
     }
     if (tab === 'home') {
-      if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
-      else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
-      else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
+      if (hasAppSwitcher) {
+        appRowFocused = true;
+        setFocusedImmediate(null);
+      } else if (homeUnwatchedItems.length > 0) {
+        setFocusedImmediate(candidateFromHomeUnwatched(homeUnwatchedItems[0]));
+      } else if (popularDiscover.length > 0) {
+        setFocusedImmediate(fromDiscover(popularDiscover[0]));
+      }
     } else if (tab === 'tv') {
       if (filteredShows.length > 0) setFocusedImmediate(fromShow(filteredShows[0]));
     } else if (tab === 'movies') {
@@ -457,6 +514,7 @@
     }
     queueMicrotask(() => {
       const firstTile =
+        leftScrollEl?.querySelector<HTMLElement>('.tv-home-strip [data-tv-focusable]') ||
         leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
         leftScrollEl?.querySelector<HTMLElement>('[data-tv-focusable]');
       if (firstTile) {
@@ -467,6 +525,7 @@
 
   function scheduleFocusedItem(cand: PreviewCandidate) {
     navBarFocused = false;
+    appRowFocused = false;
     selectedKey = cand.key;
     if (previewDebounceTimer !== null) {
       window.clearTimeout(previewDebounceTimer);
@@ -476,6 +535,114 @@
       previewDebounceTimer = null;
       focusedItem = cand;
     }, 180);
+  }
+
+  function loadInstalledTVApps() {
+    const bridge = getTVBridge();
+    if (typeof bridge?.listInstalledApps !== 'function') {
+      hasAppSwitcher = false;
+      installedApps = [];
+      return;
+    }
+    hasAppSwitcher = true;
+    try {
+      const rawJson = bridge.listInstalledApps();
+      const parsed = JSON.parse(rawJson) as InstalledTVApp[];
+      const list = Array.isArray(parsed) ? parsed.filter((a) => a && a.packageName) : [];
+      installedApps = list;
+      const validSet = new Set(list.map((a) => a.packageName));
+      let savedRaw: string | null = null;
+      try {
+        savedRaw = localStorage.getItem(TV_PINNED_APPS_KEY);
+      } catch {
+        savedRaw = null;
+      }
+      if (savedRaw !== null) {
+        try {
+          const saved = JSON.parse(savedRaw);
+          if (Array.isArray(saved)) {
+            pinnedAppPkgs = saved.filter((p): p is string => typeof p === 'string' && validSet.has(p));
+            return;
+          }
+        } catch {
+          // fall through to defaults
+        }
+      }
+      const preferred = list.filter((a) => a.preferred).map((a) => a.packageName);
+      pinnedAppPkgs = preferred.length > 0 ? preferred.slice(0, 12) : list.slice(0, 8).map((a) => a.packageName);
+    } catch {
+      installedApps = [];
+    }
+  }
+
+  function isAppPinned(pkg: string): boolean {
+    return pinnedAppPkgs.includes(pkg);
+  }
+
+  function togglePinApp(pkg: string) {
+    if (pinnedAppPkgs.includes(pkg)) {
+      pinnedAppPkgs = pinnedAppPkgs.filter((p) => p !== pkg);
+    } else {
+      pinnedAppPkgs = [...pinnedAppPkgs, pkg];
+    }
+    try {
+      localStorage.setItem(TV_PINNED_APPS_KEY, JSON.stringify(pinnedAppPkgs));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function launchTVApp(pkg: string) {
+    getTVBridge()?.launchApp?.(pkg);
+  }
+
+  function openAndroidSystemSettings() {
+    getTVBridge()?.openAndroidSettings?.();
+  }
+
+  function openAllAppsModal() {
+    loadInstalledTVApps();
+    allAppsOpen = true;
+    queueMicrotask(() => {
+      const first = document.querySelector<HTMLElement>('.tv-all-apps-modal [data-tv-focusable]');
+      first?.focus({ preventScroll: true });
+    });
+  }
+
+  function closeAllAppsModal() {
+    allAppsOpen = false;
+    queueMicrotask(() => {
+      const btn =
+        document.querySelector<HTMLElement>('[data-tv-all-apps-tile]') ||
+        leftScrollEl?.querySelector<HTMLElement>('.tv-apps-strip [data-tv-focusable]') ||
+        getActiveTopNavEl();
+      if (btn) focusTVElement(btn);
+    });
+  }
+
+  function candidateFromHomeUnwatched(it: CinemaLibraryItem): PreviewCandidate {
+    if (it.media_type === 'tv') {
+      const titleLow = (it.title || '').trim().toLowerCase();
+      const matchedShow = shows.find(
+        (sh) => (it.tmdb_id > 0 && sh.tmdb_id === it.tmdb_id) || sh.title.trim().toLowerCase() === titleLow
+      );
+      if (matchedShow) {
+        const cand = fromShow(matchedShow);
+        if (!cand.watch_progress && it.watch_progress) {
+          cand.watch_progress = it.watch_progress;
+        }
+        return cand;
+      }
+    }
+    return fromMovie(it);
+  }
+
+  function itemProgressPct(it: CinemaLibraryItem): number {
+    const wp = it.watch_progress;
+    if (!wp || wp.completed || wp.position_sec < 30) return 0;
+    const dur = wp.duration_sec > 0 ? wp.duration_sec : it.duration_sec;
+    if (!dur || dur <= 0) return 0;
+    return Math.min(100, Math.max(5, Math.round((wp.position_sec / dur) * 100)));
   }
 
   function selectTheme(id: string) {
@@ -993,6 +1160,8 @@
       const snap = JSON.parse(raw) as {
         savedAt: number;
         continueWatching?: ContinueWatchingItem[];
+        popularUnwatched?: CinemaLibraryItem[];
+        popularDiscover?: DiscoverItem[];
         topRated?: CinemaLibraryItem[];
         genreRows?: GenreLibraryRow[];
         movies?: CinemaLibraryItem[];
@@ -1000,14 +1169,15 @@
       };
       if (!snap || Date.now() - (snap.savedAt || 0) > 24 * 60 * 60 * 1000) return;
       if (snap.continueWatching) continueWatching = snap.continueWatching;
+      if (snap.popularUnwatched) popularUnwatched = snap.popularUnwatched;
+      if (snap.popularDiscover) popularDiscover = snap.popularDiscover;
       if (snap.topRated) topRated = snap.topRated;
       if (snap.genreRows) genreRows = snap.genreRows;
       if (snap.movies) movies = snap.movies;
       if (snap.shows) shows = snap.shows;
-      if (!navBarFocused && !focusedItem) {
-        if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
-        else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
-        else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
+      if (!navBarFocused && !appRowFocused && !focusedItem) {
+        if (homeUnwatchedItems.length > 0) setFocusedImmediate(candidateFromHomeUnwatched(homeUnwatchedItems[0]));
+        else if (popularDiscover.length > 0) setFocusedImmediate(fromDiscover(popularDiscover[0]));
       }
     } catch {
       // ignore corrupted/quota localStorage
@@ -1027,6 +1197,8 @@
         JSON.stringify({
           savedAt: Date.now(),
           continueWatching,
+          popularUnwatched: popularUnwatched.slice(0, 24).map(compactMovie),
+          popularDiscover: popularDiscover.slice(0, 24),
           topRated: topRated.slice(0, 18).map(compactMovie),
           genreRows: genreRows.map((gr) => ({ genre: gr.genre, items: gr.items.slice(0, 12).map(compactMovie) })),
           movies: movies.map(compactMovie),
@@ -1039,27 +1211,30 @@
   }
 
   async function loadHomeAndLibrary() {
-    const hadData = movies.length > 0 || shows.length > 0;
+    const hadData = movies.length > 0 || shows.length > 0 || popularUnwatched.length > 0;
     if (!hadData) loadingContent = true;
     try {
       const [homeRes, libRes] = await Promise.all([
         tvFetch<{
           continue_watching: ContinueWatchingItem[];
+          popular_unwatched?: CinemaLibraryItem[];
+          popular_discover?: DiscoverItem[];
           top_rated?: CinemaLibraryItem[];
           genre_rows?: GenreLibraryRow[];
         }>('/api/tv/home'),
         tvFetch<{ movies: CinemaLibraryItem[]; shows: TVShowGroup[] }>('/api/library')
       ]);
       continueWatching = homeRes.continue_watching || [];
+      popularUnwatched = homeRes.popular_unwatched || [];
+      popularDiscover = homeRes.popular_discover || [];
       topRated = homeRes.top_rated || [];
       genreRows = homeRes.genre_rows || [];
       movies = libRes.movies || [];
       shows = libRes.shows || [];
       persistSnapshotToCache();
-      if (!navBarFocused && !focusedItem) {
-        if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
-        else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
-        else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
+      if (!navBarFocused && !appRowFocused && !focusedItem) {
+        if (homeUnwatchedItems.length > 0) setFocusedImmediate(candidateFromHomeUnwatched(homeUnwatchedItems[0]));
+        else if (popularDiscover.length > 0) setFocusedImmediate(fromDiscover(popularDiscover[0]));
       }
     } catch {
       // handled in tvFetch
@@ -1206,7 +1381,6 @@
       if (toAdd.length >= count) break;
     }
     if (toAdd.length === 0) return;
-    loadedGenreCount += toAdd.length;
     discoverSections = [...discoverSections, ...toAdd];
     const gen = discoverGeneration;
     for (const sec of toAdd) {
@@ -1288,7 +1462,6 @@
     activeDiscoverSection = null;
     discoverGeneration += 1;
     const gen = discoverGeneration;
-    loadedGenreCount = 0;
 
     const base = buildBaseDiscoverSections();
     discoverSections = base;
@@ -1325,7 +1498,7 @@
     return !el.hasAttribute('disabled');
   }
 
-  function getFocusableIn(root: ParentNode | null): HTMLElement[] {
+  function getFocusableIn(root: Element | Document | null): HTMLElement[] {
     if (!root) return [];
     return Array.from(root.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
       isFocusableVisible
@@ -1349,10 +1522,14 @@
       if (expScroll && expScroll.contains(el)) {
         scrollContainerToCenter(expScroll, el, rapid);
       }
-      const targetStrip = el.closest<HTMLElement>('[data-tv-horiz-strip]');
-      if (targetStrip) {
-        scrollHorizStripToCenter(targetStrip, el);
+      const modalScroll = el.closest<HTMLElement>('[data-tv-modal-scroll]');
+      if (modalScroll) {
+        scrollContainerToCenter(modalScroll, el, rapid);
       }
+    }
+    const targetStrip = el.closest<HTMLElement>('[data-tv-horiz-strip]');
+    if (targetStrip) {
+      scrollHorizStripToCenter(targetStrip, el);
     }
   }
 
@@ -1401,9 +1578,22 @@
     if (!leftScrollEl) return [];
     return Array.from(
       leftScrollEl.querySelectorAll<HTMLElement>(
-        '.tv-actor-banner, .tv-section-header, .tv-alpha-bar, .tv-filters, .tv-genre-row, .cinema-grid'
+        '.tv-home-strip, .tv-actor-banner, .tv-section-header, .tv-alpha-bar, .tv-filters, .tv-genre-row, .cinema-grid'
       )
     ).filter((zone) => zone.querySelector('[data-tv-focusable]:not([disabled])') !== null);
+  }
+
+  function pickClosestVisibleInStrip(items: HTMLElement[], refX: number): HTMLElement | null {
+    if (items.length === 0) return null;
+    const vw = window.innerWidth || 1280;
+    const measured = items.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, x: r.left + r.width / 2, visible: r.right > 0 && r.left < vw };
+    });
+    const visible = measured.filter((m) => m.visible);
+    const pool = visible.length > 0 ? visible : measured;
+    pool.sort((a, b) => Math.abs(a.x - refX) - Math.abs(b.x - refX));
+    return pool[0]?.el || items[0];
   }
 
   function pickClosestInVisualBand(
@@ -1469,7 +1659,7 @@
   }
 
   function spatialFallbackWithin(
-    scope: ParentNode,
+    scope: Element | Document,
     active: HTMLElement | null,
     key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight'
   ) {
@@ -1525,6 +1715,10 @@
   // 3. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
   // 4. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
+    if (allAppsOpen) {
+      closeAllAppsModal();
+      return 'handled';
+    }
     if (libGenreModalOpen) {
       libGenreModalOpen = false;
       queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-genre-btn]')?.focus());
@@ -1576,6 +1770,15 @@
     if (!isOnTopbar) {
       exitPromptVisible = false;
       focusTopNav();
+      return 'handled';
+    }
+    // When running as the Android TV system Home Launcher, Back stays on Home (never finishes the activity!)
+    if (getTVBridge()?.isDefaultLauncher?.()) {
+      exitPromptVisible = false;
+      if (activeTab !== 'home') {
+        switchTabOnNavFocus('home');
+        queueMicrotask(() => getActiveTopNavEl()?.focus({ preventScroll: true }));
+      }
       return 'handled';
     }
     const now = Date.now();
@@ -1642,6 +1845,7 @@
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
       document.querySelector('.tv-inline-dropdown') ||
+      document.querySelector('.tv-all-apps-modal') ||
       document.querySelector('.tv-lib-genre-modal') ||
       document.querySelector('.tv-lib-sort-modal') ||
       document.querySelector('.tv-more-genres-modal') ||
@@ -1836,6 +2040,58 @@
       }
     }
 
+    // 3b. Horizontal Home Launcher & Curated Poster Strips (.tv-home-strip: Apps -> Popular Unwatched -> Popular on Discover)
+    const homeStrip = active?.closest<HTMLElement>('.tv-home-strip');
+    if (homeStrip && active) {
+      const stripItems = getFocusableIn(homeStrip);
+      const idx = stripItems.indexOf(active);
+      if (idx < 0) return;
+
+      if (key === 'ArrowRight') {
+        if (idx + 1 < stripItems.length) {
+          focusTVElement(stripItems[idx + 1], rapid);
+        }
+        return;
+      }
+      if (key === 'ArrowLeft') {
+        if (idx - 1 >= 0) {
+          focusTVElement(stripItems[idx - 1], rapid);
+        }
+        return;
+      }
+
+      const zones = getLeftScrollZones();
+      const zIdx = zones.indexOf(homeStrip);
+      const aRect = active.getBoundingClientRect();
+      const ax = aRect.left + aRect.width / 2;
+
+      if (key === 'ArrowDown') {
+        if (zIdx >= 0 && zIdx + 1 < zones.length) {
+          const nextZone = zones[zIdx + 1];
+          const nextItems = getFocusableIn(nextZone);
+          const target = nextZone.classList.contains('tv-home-strip')
+            ? pickClosestVisibleInStrip(nextItems, ax)
+            : nextItems[0] || null;
+          focusTVElement(target, rapid);
+        }
+        return;
+      }
+      if (key === 'ArrowUp') {
+        if (zIdx > 0) {
+          const prevZone = zones[zIdx - 1];
+          const prevItems = getFocusableIn(prevZone);
+          const target = prevZone.classList.contains('tv-home-strip')
+            ? pickClosestVisibleInStrip(prevItems, ax)
+            : pickClosestInVisualBand(prevItems, ax, true);
+          focusTVElement(target, rapid);
+        } else {
+          const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+          focusTVElement(toastFirst || getActiveTopNavEl(), rapid);
+        }
+        return;
+      }
+    }
+
     // 4. Poster Grid Zone (.cinema-grid inside .tv-left-scroll)
     const grid = active?.closest<HTMLElement>('.cinema-grid');
     if (grid && active) {
@@ -2021,6 +2277,7 @@
 
   async function bootstrapTV() {
     pairOrigin = window.location.origin;
+    loadInstalledTVApps();
     try {
       const savedTheme = localStorage.getItem(TV_THEME_STORAGE_KEY);
       if (savedTheme && CINEMA_THEMES.some((t) => t.id === savedTheme)) {
@@ -2062,11 +2319,30 @@
   }
 
   $effect(() => {
-    (window as unknown as { MediaTVHandleBack?: () => 'handled' | 'exit' }).MediaTVHandleBack =
-      handleSmartTVBack;
+    const win = window as unknown as {
+      MediaTVHandleBack?: () => 'handled' | 'exit';
+      MediaTVOnHomePressed?: () => void;
+    };
+    win.MediaTVHandleBack = handleSmartTVBack;
+    win.MediaTVOnHomePressed = () => {
+      allAppsOpen = false;
+      settingsOpen = false;
+      moreGenresOpen = false;
+      platformDropdownOpen = false;
+      libGenreModalOpen = false;
+      libSortModalOpen = false;
+      expandedItem = null;
+      actorFilter = null;
+      playingItemId = null;
+      loadInstalledTVApps();
+      switchTabOnNavFocus('home');
+      leftScrollEl?.scrollTo({ top: 0 });
+      queueMicrotask(() => getActiveTopNavEl()?.focus({ preventScroll: true }));
+    };
     void bootstrapTV();
     return () => {
-      delete (window as unknown as { MediaTVHandleBack?: () => 'handled' | 'exit' }).MediaTVHandleBack;
+      delete win.MediaTVHandleBack;
+      delete win.MediaTVOnHomePressed;
       if (previewDebounceTimer !== null) {
         window.clearTimeout(previewDebounceTimer);
         previewDebounceTimer = null;
@@ -2703,48 +2979,65 @@
               {/if}
             </section>
           {:else if activeTab === 'home'}
-            {#if continueWatching.length > 0}
-              <section class="tv-section">
-                <h2>Continue Watching</h2>
-                <div class="cinema-grid">
-                  {#each continueWatching as cw (cw.item.id)}
-                    {@const cand = fromMovie(cw.item)}
+            <!-- Row 0 (Top of Home — Android TV App Switcher; auto-hidden on browsers & RPi 4!) -->
+            {#if hasAppSwitcher}
+              <section class="tv-section tv-home-row-section">
+                <h2>Apps</h2>
+                <div class="tv-home-strip tv-apps-strip" data-tv-horiz-strip data-tv-home-row="apps">
+                  {#each pinnedApps as app (app.packageName)}
                     <button
                       type="button"
-                      class="tv-card"
-                      class:selected={selectedKey === cand.key}
+                      class="tv-app-tile"
                       data-tv-focusable
-                      onfocus={() => scheduleFocusedItem(cand)}
-                      onmouseenter={() => scheduleFocusedItem(cand)}
-                      onclick={() => (playingItemId = cw.item.id)}
+                      onfocus={() => {
+                        appRowFocused = true;
+                        navBarFocused = false;
+                        setFocusedImmediate(null);
+                      }}
+                      onclick={() => launchTVApp(app.packageName)}
                     >
-                      <div class="tv-poster">
-                        {#if cw.item.poster_url}
-                          <img use:cachedImg={tmdbImageUrl(cw.item.poster_url, 'w185', tvToken)} alt={cw.item.title} decoding="async" />
+                      <div class="tv-app-icon-wrap" class:is-banner={Boolean(app.isBanner)}>
+                        {#if app.iconDataUrl}
+                          <img src={app.iconDataUrl} alt={app.label} decoding="async" />
                         {:else}
-                          <div class="tv-poster-fallback">{cw.item.title}</div>
+                          <span class="tv-app-monogram">{app.label.slice(0, 2).toUpperCase()}</span>
                         {/if}
-                        <div class="tv-progress-bar">
-                          <div style="width:{Math.min(100, Math.max(5, cw.progress_pct))}%;"></div>
-                        </div>
                       </div>
+                      <span class="tv-app-label">{app.label}</span>
                     </button>
                   {/each}
+                  <button
+                    type="button"
+                    class="tv-app-tile tv-app-tile-all"
+                    data-tv-focusable
+                    data-tv-all-apps-tile
+                    onfocus={() => {
+                      appRowFocused = true;
+                      navBarFocused = false;
+                      setFocusedImmediate(null);
+                    }}
+                    onclick={openAllAppsModal}
+                  >
+                    <div class="tv-app-icon-wrap tv-app-all-icon" aria-hidden="true">⊞</div>
+                    <span class="tv-app-label">All Apps</span>
+                  </button>
                 </div>
               </section>
             {/if}
 
-            <section class="tv-section">
-              <h2>Recently Added Movies ({movies.length})</h2>
-              {#if movies.length === 0 && !loadingContent}
-                <p class="tv-empty">No local movies indexed yet.</p>
+            <!-- Row 1: Popular Unwatched (Library) -->
+            <section class="tv-section tv-home-row-section">
+              <h2>Popular Unwatched</h2>
+              {#if homeUnwatchedItems.length === 0 && !loadingContent}
+                <p class="tv-empty">No unwatched library titles yet.</p>
               {:else}
-                <div class="cinema-grid">
-                  {#each movies.slice(0, 18) as m (m.id)}
-                    {@const cand = fromMovie(m)}
+                <div class="tv-home-strip tv-poster-strip" data-tv-horiz-strip data-tv-home-row="popular_unwatched">
+                  {#each homeUnwatchedItems as item (`home-unw-${item.media_type}-${item.id}`)}
+                    {@const cand = candidateFromHomeUnwatched(item)}
+                    {@const pct = itemProgressPct(item)}
                     <button
                       type="button"
-                      class="tv-card"
+                      class="tv-card tv-strip-card"
                       class:selected={selectedKey === cand.key}
                       data-tv-focusable
                       onfocus={() => scheduleFocusedItem(cand)}
@@ -2752,10 +3045,15 @@
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
-                        {#if m.poster_url}
-                          <img use:cachedImg={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} decoding="async" />
+                        {#if item.poster_url}
+                          <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
                         {:else}
-                          <div class="tv-poster-fallback">{m.title}</div>
+                          <div class="tv-poster-fallback">{item.title}</div>
+                        {/if}
+                        {#if pct > 0}
+                          <div class="tv-progress-bar">
+                            <div style="width:{pct}%;"></div>
+                          </div>
                         {/if}
                       </div>
                     </button>
@@ -2764,17 +3062,18 @@
               {/if}
             </section>
 
-            <section class="tv-section">
-              <h2>Recently Added TV ({shows.length})</h2>
-              {#if shows.length === 0 && !loadingContent}
-                <p class="tv-empty">No TV shows in your library yet.</p>
+            <!-- Row 2: Popular on Discover -->
+            <section class="tv-section tv-home-row-section">
+              <h2>Popular on Discover</h2>
+              {#if popularDiscover.length === 0 && !loadingContent}
+                <p class="tv-empty">Discover catalog is warming up…</p>
               {:else}
-                <div class="cinema-grid">
-                  {#each shows.slice(0, 12) as sh (sh.key)}
-                    {@const cand = fromShow(sh)}
+                <div class="tv-home-strip tv-poster-strip" data-tv-horiz-strip data-tv-home-row="popular_discover">
+                  {#each popularDiscover as item (`home-disc-${item.media_type}-${item.tmdb_id}`)}
+                    {@const cand = fromDiscover(item)}
                     <button
                       type="button"
-                      class="tv-card"
+                      class="tv-card tv-strip-card"
                       class:selected={selectedKey === cand.key}
                       data-tv-focusable
                       onfocus={() => scheduleFocusedItem(cand)}
@@ -2782,10 +3081,10 @@
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
-                        {#if sh.poster_url}
-                          <img use:cachedImg={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} decoding="async" />
+                        {#if item.poster_url}
+                          <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
                         {:else}
-                          <div class="tv-poster-fallback">{sh.title}</div>
+                          <div class="tv-poster-fallback">{item.title}</div>
                         {/if}
                       </div>
                     </button>
@@ -2793,62 +3092,6 @@
                 </div>
               {/if}
             </section>
-
-            {#if topRated.length > 0}
-              <section class="tv-section">
-                <h2>Top Rated in Your Library</h2>
-                <div class="cinema-grid">
-                  {#each topRated.slice(0, 12) as tr (tr.id)}
-                    {@const cand = fromMovie(tr)}
-                    <button
-                      type="button"
-                      class="tv-card"
-                      class:selected={selectedKey === cand.key}
-                      data-tv-focusable
-                      onfocus={() => scheduleFocusedItem(cand)}
-                      onmouseenter={() => scheduleFocusedItem(cand)}
-                      onclick={(e) => openTileDetails(cand, e)}
-                    >
-                      <div class="tv-poster">
-                        {#if tr.poster_url}
-                          <img use:cachedImg={tmdbImageUrl(tr.poster_url, 'w185', tvToken)} alt={tr.title} decoding="async" />
-                        {:else}
-                          <div class="tv-poster-fallback">{tr.title}</div>
-                        {/if}
-                      </div>
-                    </button>
-                  {/each}
-                </div>
-              </section>
-            {/if}
-
-            {#each genreRows.slice(0, 2) as gr (gr.genre)}
-              <section class="tv-section">
-                <h2>{gr.genre} in Your Library</h2>
-                <div class="cinema-grid">
-                  {#each gr.items.slice(0, 12) as gi (`${gr.genre}-${gi.id}`)}
-                    {@const cand = fromMovie(gi)}
-                    <button
-                      type="button"
-                      class="tv-card"
-                      class:selected={selectedKey === cand.key}
-                      data-tv-focusable
-                      onfocus={() => scheduleFocusedItem(cand)}
-                      onmouseenter={() => scheduleFocusedItem(cand)}
-                      onclick={(e) => openTileDetails(cand, e)}
-                    >
-                      <div class="tv-poster">
-                        {#if gi.poster_url}
-                          <img use:cachedImg={tmdbImageUrl(gi.poster_url, 'w185', tvToken)} alt={gi.title} decoding="async" />
-                        {:else}
-                          <div class="tv-poster-fallback">{gi.title}</div>
-                        {/if}
-                      </div>
-                    </button>
-                  {/each}
-                </div>
-              </section>
-            {/each}
           {:else if activeTab === 'tv'}
             <section class="tv-section">
               <div class="cinema-grid">
@@ -3542,6 +3785,11 @@
           <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeUpdateCheck}>
             Check for APK Update
           </button>
+          {#if hasAppSwitcher}
+            <button type="button" class="tv-btn" data-tv-focusable onclick={openAndroidSystemSettings}>
+              ⚙ Android Settings
+            </button>
+          {/if}
           {#if tvToken}
             <button
               type="button"
@@ -3556,6 +3804,86 @@
         </div>
       </section>
     </aside>
+  </div>
+{/if}
+
+<!-- Android TV All Apps & Pin Manager Overlay -->
+{#if allAppsOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="All Android TV Apps"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeAllAppsModal();
+    }}
+  >
+    <div class="tv-all-apps-modal">
+      <div class="tv-all-apps-header">
+        <div>
+          <h2 style="margin:0;font-size:1.25rem;">All Apps ({installedApps.length})</h2>
+          <p style="margin:0.15rem 0 0;font-size:0.82rem;color:#94a3b8;">
+            Select an app to launch, or press ★ to pin/unpin it on your Home row.
+          </p>
+        </div>
+        <div style="display:flex;gap:0.5rem;align-items:center;">
+          <button
+            type="button"
+            class="tv-btn tv-btn-primary"
+            data-tv-focusable
+            onclick={openAndroidSystemSettings}
+          >
+            ⚙ Android Settings
+          </button>
+          <button type="button" class="tv-btn" data-tv-focusable onclick={closeAllAppsModal}>
+            Done
+          </button>
+        </div>
+      </div>
+
+      {#if installedApps.length === 0}
+        <p class="tv-empty">No Android TV apps reported by PackageManager.</p>
+      {:else}
+        <div class="tv-all-apps-grid" data-tv-modal-scroll>
+          {#each installedApps as app (app.packageName)}
+            {@const pinned = isAppPinned(app.packageName)}
+            <div class="tv-all-apps-row">
+              <button
+                type="button"
+                class="tv-all-apps-launch"
+                data-tv-focusable
+                onclick={() => {
+                  closeAllAppsModal();
+                  launchTVApp(app.packageName);
+                }}
+              >
+                <span class="tv-all-apps-icon" class:is-banner={Boolean(app.isBanner)}>
+                  {#if app.iconDataUrl}
+                    <img src={app.iconDataUrl} alt="" decoding="async" />
+                  {:else}
+                    <span class="tv-app-monogram">{app.label.slice(0, 2).toUpperCase()}</span>
+                  {/if}
+                </span>
+                <span class="tv-all-apps-name">{app.label}</span>
+              </button>
+              <button
+                type="button"
+                class="tv-all-apps-pin"
+                class:pinned
+                aria-label={pinned ? `Unpin ${app.label}` : `Pin ${app.label}`}
+                title={pinned ? 'Pinned on Home' : 'Pin to Home'}
+                data-tv-focusable
+                onclick={() => togglePinApp(app.packageName)}
+              >
+                {pinned ? '★' : '☆'}
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
   </div>
 {/if}
 
@@ -4227,5 +4555,232 @@
     border-radius: 999px;
     font-weight: 700;
     font-size: 1rem;
+  }
+
+  /* Curated Home horizontal strips (Row 0 App Switcher + Row 1 Popular Unwatched + Row 2 Popular on Discover) */
+  .tv-home-row-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .tv-home-strip {
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 0.65rem;
+    overflow-x: auto;
+    overflow-y: hidden;
+    padding: 0.15rem 0.25rem 0.35rem 0.05rem;
+    scrollbar-width: none;
+  }
+
+  .tv-home-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tv-strip-card {
+    flex: 0 0 clamp(118px, 12.2vw, 154px);
+    width: clamp(118px, 12.2vw, 154px);
+  }
+
+  .tv-apps-strip {
+    gap: 0.6rem;
+    padding-bottom: 0.25rem;
+  }
+
+  .tv-app-tile {
+    flex: 0 0 132px;
+    width: 132px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.45rem 0.4rem 0.42rem;
+    border-radius: 12px;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-card-border, #1e293b);
+    color: #f1f5f9;
+    font: inherit;
+    cursor: pointer;
+    contain: layout style paint;
+  }
+
+  .tv-app-tile:hover,
+  .tv-app-tile:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
+    color: #ffffff;
+  }
+
+  .tv-app-icon-wrap {
+    width: 112px;
+    height: 62px;
+    border-radius: 8px;
+    background: var(--tv-surface, #0b1120);
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tv-app-icon-wrap img {
+    max-width: 52px;
+    max-height: 52px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .tv-app-icon-wrap.is-banner img {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: cover;
+  }
+
+  .tv-app-all-icon {
+    font-size: 1.7rem;
+    font-weight: 700;
+    color: var(--tv-focus, #38bdf8);
+    background: var(--tv-accent-soft, #2e1065);
+  }
+
+  .tv-app-monogram {
+    font-size: 1.15rem;
+    font-weight: 800;
+    color: #cbd5e1;
+  }
+
+  .tv-app-label {
+    width: 100%;
+    text-align: center;
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tv-all-apps-modal {
+    margin: auto;
+    width: min(860px, 94vw);
+    max-height: 86vh;
+    background: var(--tv-surface, #0b1120);
+    border: 2px solid var(--tv-accent, #7c3aed);
+    border-radius: 16px;
+    padding: 1.25rem 1.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    color: #f8fafc;
+    overflow: hidden;
+  }
+
+  .tv-all-apps-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding-bottom: 0.65rem;
+    border-bottom: 1px solid var(--tv-card-border, #1e293b);
+  }
+
+  .tv-all-apps-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.55rem;
+    overflow-y: auto;
+    padding: 0.15rem 0.2rem 0.35rem;
+    scrollbar-width: thin;
+  }
+
+  .tv-all-apps-row {
+    display: flex;
+    align-items: stretch;
+    gap: 0.35rem;
+    min-width: 0;
+  }
+
+  .tv-all-apps-launch {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    padding: 0.42rem 0.65rem;
+    border-radius: 10px;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-card-border, #1e293b);
+    color: #f1f5f9;
+    font: inherit;
+    font-size: 0.9rem;
+    font-weight: 600;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .tv-all-apps-icon {
+    width: 64px;
+    height: 36px;
+    border-radius: 6px;
+    background: var(--tv-surface, #0b1120);
+    overflow: hidden;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .tv-all-apps-icon img {
+    max-width: 30px;
+    max-height: 30px;
+    object-fit: contain;
+    display: block;
+  }
+
+  .tv-all-apps-icon.is-banner img {
+    width: 100%;
+    height: 100%;
+    max-width: 100%;
+    max-height: 100%;
+    object-fit: cover;
+  }
+
+  .tv-all-apps-name {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .tv-all-apps-pin {
+    flex-shrink: 0;
+    width: 44px;
+    border-radius: 10px;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-card-border, #1e293b);
+    color: #94a3b8;
+    font: inherit;
+    font-size: 1.1rem;
+    cursor: pointer;
+    display: grid;
+    place-items: center;
+  }
+
+  .tv-all-apps-pin.pinned {
+    background: var(--tv-accent-soft, #2e1065);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #facc15;
+  }
+
+  .tv-all-apps-launch:focus-visible,
+  .tv-all-apps-pin:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
+    color: #ffffff;
   }
 </style>

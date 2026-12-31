@@ -149,7 +149,7 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	}
 
 	// 3. Stale-while-revalidate: backdate expires_at (within stale_until) -> serves immediately & refreshes async
-	key := makeCacheKey("discover", "", "movie", "current", "0", "0", "US", "1", "")
+	key, _, _ := svc.discoverCache.discoverCacheKey(context.Background(), DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: "US", Page: 1})
 	svc.discoverCache.mu.Lock()
 	ent := svc.discoverCache.mem[key]
 	ent.ExpiresAt = time.Now().UTC().Add(-1 * time.Minute)

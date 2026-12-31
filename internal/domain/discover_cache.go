@@ -353,11 +353,7 @@ func (cm *DiscoverCacheManager) triggerAsyncRefresh(
 	}()
 }
 
-// Discover returns a cached (4h fresh / 24h SWR) DiscoverResult.
-func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
-	if !cm.catalog.Configured(ctx) {
-		return cm.catalog.Discover(ctx, req)
-	}
+func (cm *DiscoverCacheManager) discoverCacheKey(ctx context.Context, req DiscoverQuery) (string, string, int) {
 	region := strings.ToUpper(strings.TrimSpace(req.Region))
 	if region == "" && cm.resolver != nil {
 		region = strings.ToUpper(strings.TrimSpace(cm.resolver.Resolve(ctx).TMDBRegion))
@@ -383,6 +379,57 @@ func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery)
 		strconv.Itoa(page),
 		strings.ToLower(strings.TrimSpace(req.Query)),
 	)
+	return key, region, page
+}
+
+// DiscoverCachedOnly returns an instant cached DiscoverResult from memory or core.discover_cache
+// without EVER blocking on a live TMDB HTTP request. On cache miss or stale hit, it triggers a
+// non-blocking background refresh so subsequent loads are warm.
+func (cm *DiscoverCacheManager) DiscoverCachedOnly(ctx context.Context, req DiscoverQuery) (*DiscoverResult, bool) {
+	if cm == nil || cm.catalog == nil || !cm.catalog.Configured(ctx) {
+		return nil, false
+	}
+	key, region, page := cm.discoverCacheKey(ctx, req)
+	reqCopy := req
+	reqCopy.Region = region
+	reqCopy.Page = page
+
+	freshTTL := discoverFreshTTL
+	staleTTL := discoverStaleTTL
+	if strings.TrimSpace(req.Query) != "" {
+		freshTTL = 30 * time.Minute
+		staleTTL = 4 * time.Hour
+	}
+
+	fetchFn := func(fCtx context.Context) ([]byte, error) {
+		res, err := cm.catalog.Discover(fCtx, reqCopy)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	}
+
+	now := time.Now().UTC()
+	if ent, ok := cm.getEntry(ctx, key); ok {
+		var out DiscoverResult
+		if err := json.Unmarshal(ent.PayloadJSON, &out); err == nil {
+			if now.After(ent.ExpiresAt) {
+				cm.triggerAsyncRefresh(key, "discover", freshTTL, staleTTL, fetchFn)
+			}
+			return &out, true
+		}
+	}
+
+	cm.triggerAsyncRefresh(key, "discover", freshTTL, staleTTL, fetchFn)
+	return nil, false
+}
+
+// Discover returns a cached (4h fresh / 24h SWR) DiscoverResult.
+func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
+	if !cm.catalog.Configured(ctx) {
+		return cm.catalog.Discover(ctx, req)
+	}
+	key, _, _ := cm.discoverCacheKey(ctx, req)
 
 	freshTTL := discoverFreshTTL
 	staleTTL := discoverStaleTTL

@@ -8,15 +8,13 @@
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import {
     formatBytes,
+    localStatusMeta,
     mediaStore,
     type CinemaLibraryItem,
-    type ContinueWatchingItem,
     type DiscoverItem,
     type DownloadActivity,
-    type GenreLibraryRow,
     type PreviewCandidate,
-    type TVShowGroup,
-    type WatchlistItem
+    type TVShowGroup
   } from '$lib/media.svelte';
 
   let loading = $state(true);
@@ -26,14 +24,10 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
 
-  let continueWatching = $state<ContinueWatchingItem[]>([]);
-  let recentMovies = $state<CinemaLibraryItem[]>([]);
+  let popularUnwatched = $state<CinemaLibraryItem[]>([]);
+  let popularDiscover = $state<DiscoverItem[]>([]);
   let recentTV = $state<TVShowGroup[]>([]);
-  let topRated = $state<CinemaLibraryItem[]>([]);
-  let genreRows = $state<GenreLibraryRow[]>([]);
   let activities = $state<DownloadActivity[]>([]);
-  let watchlistReady = $state<WatchlistItem[]>([]);
-  let quickPicks = $state<DiscoverItem[]>([]);
 
   function fromMovie(m: CinemaLibraryItem): PreviewCandidate {
     return {
@@ -104,37 +98,58 @@
     };
   }
 
+  function candidateFromUnwatched(it: CinemaLibraryItem): PreviewCandidate {
+    if (it.media_type === 'tv') {
+      const titleLow = (it.title || '').trim().toLowerCase();
+      const matchedShow = recentTV.find(
+        (sh) => (it.tmdb_id > 0 && sh.tmdb_id === it.tmdb_id) || sh.title.trim().toLowerCase() === titleLow
+      );
+      if (matchedShow) {
+        const cand = fromShow(matchedShow);
+        if (!cand.watch_progress && it.watch_progress) {
+          cand.watch_progress = it.watch_progress;
+        }
+        return cand;
+      }
+    }
+    return fromMovie(it);
+  }
+
+  function itemProgressPct(it: CinemaLibraryItem): number {
+    const wp = it.watch_progress;
+    if (!wp || wp.completed || wp.position_sec < 30) return 0;
+    const dur = wp.duration_sec > 0 ? wp.duration_sec : it.duration_sec;
+    if (!dur || dur <= 0) return 0;
+    return Math.min(100, Math.max(5, Math.round((wp.position_sec / dur) * 100)));
+  }
+
   async function loadHome() {
     loading = true;
     try {
       const res = await apiFetch<{
-        continue_watching: ContinueWatchingItem[];
-        recent_movies: CinemaLibraryItem[];
-        recent_tv: TVShowGroup[];
-        top_rated?: CinemaLibraryItem[];
-        genre_rows?: GenreLibraryRow[];
-        activities: DownloadActivity[];
-        watchlist_ready: WatchlistItem[];
-        quick_picks: DiscoverItem[];
+        popular_unwatched?: CinemaLibraryItem[];
+        popular_discover?: DiscoverItem[];
+        recent_movies?: CinemaLibraryItem[];
+        recent_tv?: TVShowGroup[];
+        quick_picks?: DiscoverItem[];
+        activities?: DownloadActivity[];
       }>('/api/home');
-      continueWatching = res.continue_watching || [];
-      recentMovies = res.recent_movies || [];
       recentTV = res.recent_tv || [];
-      topRated = res.top_rated || [];
-      genreRows = res.genre_rows || [];
+      popularUnwatched =
+        res.popular_unwatched && res.popular_unwatched.length > 0
+          ? res.popular_unwatched
+          : (res.recent_movies || []).slice(0, 24);
+      popularDiscover =
+        res.popular_discover && res.popular_discover.length > 0
+          ? res.popular_discover
+          : res.quick_picks || [];
       activities = res.activities || [];
-      watchlistReady = res.watchlist_ready || [];
-      quickPicks = res.quick_picks || [];
 
       if (focusedItem) {
         const curKey = focusedItem.key;
         const stillExists =
-          continueWatching.some((cw) => `movie:${cw.item.id}` === curKey) ||
-          recentMovies.some((m) => `movie:${m.id}` === curKey) ||
-          recentTV.some((sh) => `show:${sh.key}` === curKey) ||
-          topRated.some((tr) => `movie:${tr.id}` === curKey) ||
-          genreRows.some((gr) => gr.items.some((gi) => `movie:${gi.id}` === curKey)) ||
-          quickPicks.some((d) => `disc:${d.media_type}:${d.tmdb_id}` === curKey);
+          popularUnwatched.some((it) => candidateFromUnwatched(it).key === curKey) ||
+          popularDiscover.some((d) => `disc:${d.media_type}:${d.tmdb_id}` === curKey);
         if (!stillExists) focusedItem = null;
       }
     } catch {
@@ -274,74 +289,9 @@
   {/if}
 
   <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
-    <!-- Left 2/3 Curated Sections -->
-    <div style="display:flex;flex-direction:column;gap:1.35rem;min-width:0;">
-      {#if continueWatching.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <h2 style="margin:0;font-size:1.05rem;">Continue Watching</h2>
-          <div class="cinema-grid">
-            {#each continueWatching as cw (cw.item.id)}
-              {@const cand = fromMovie(cw.item)}
-              <button
-                type="button"
-                class="cinema-tile"
-                class:selected={focusedItem?.key === cand.key}
-                onclick={() => selectTile(cand)}
-              >
-                <div class="poster-media">
-                  {#if cw.item.poster_url}
-                    <img src={cw.item.poster_url} alt={cw.item.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{cw.item.title}</div>
-                  {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">Resume</span>
-                    <span class="poster-rating">{Math.round(cw.progress_pct)}%</span>
-                  </div>
-                  <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
-                    <div style="height:100%;width:{Math.min(100, Math.max(5, cw.progress_pct))}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
-                  </div>
-                </div>
-                <div class="cinema-tile-title">{cw.item.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{cw.item.year || '—'}</span>
-                  <span>▶</span>
-                </div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      {#if watchlistReady.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <h2 style="margin:0;font-size:1.05rem;">Watchlist Releases Ready</h2>
-          <div class="cinema-grid">
-            {#each watchlistReady as item (item.id)}
-              <button
-                type="button"
-                class="cinema-tile"
-                onclick={() => {
-                  if (item.library_item_id) playingItemId = item.library_item_id;
-                }}
-              >
-                <div class="poster-media">
-                  {#if item.poster_url}
-                    <img src={item.poster_url} alt={item.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{item.title}</div>
-                  {/if}
-                  <div class="poster-top-badges"><span class="poster-type">Ready</span></div>
-                </div>
-                <div class="cinema-tile-title">{item.title}</div>
-                <div class="cinema-tile-meta"><span>{item.year || '—'}</span><span>Watch</span></div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      {#if !loading && recentMovies.length === 0 && recentTV.length === 0}
+    <!-- Left Curated 2-Row Home (Full-width until a tile is clicked) -->
+    <div style="display:flex;flex-direction:column;gap:1.5rem;min-width:0;">
+      {#if !loading && popularUnwatched.length === 0}
         <div class="mwap-card" style="padding:1.3rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;">
           <div>
             <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Your Cinema Library is ready to index</h2>
@@ -358,146 +308,20 @@
             {mediaStore.libraryScan?.running ? 'Scanning…' : 'Scan Local Library'}
           </button>
         </div>
-      {/if}
-
-      {#if recentMovies.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <h2 style="margin:0;font-size:1.05rem;">Recently Added Movies</h2>
-            <a href="/movies" style="font-size:0.82rem;color:var(--accent);">All Movies →</a>
+      {:else if popularUnwatched.length > 0}
+        <!-- Row 1: Popular Unwatched (Library) -->
+        <section style="display:flex;flex-direction:column;gap:0.65rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+            <h2 style="margin:0;font-size:1.08rem;">Popular Unwatched</h2>
+            <div style="display:flex;gap:0.85rem;font-size:0.82rem;">
+              <a href="/movies" style="color:var(--accent);">All Movies →</a>
+              <a href="/tv-shows" style="color:var(--accent);">All TV →</a>
+            </div>
           </div>
           <div class="cinema-grid">
-            {#each recentMovies.slice(0, 18) as m (m.id)}
-              {@const cand = fromMovie(m)}
-              <button
-                type="button"
-                class="cinema-tile"
-                class:selected={focusedItem?.key === cand.key}
-                onclick={() => selectTile(cand)}
-              >
-                <div class="poster-media">
-                  {#if m.poster_url}
-                    <img src={m.poster_url} alt={m.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{m.title}</div>
-                  {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : 'HD'}</span>
-                    {#if m.hdr}<span class="poster-rating">HDR</span>{/if}
-                  </div>
-                </div>
-                <div class="cinema-tile-title">{m.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{m.year || '—'}</span>
-                  <span>{m.audio_channels && m.audio_channels >= 6 ? '5.1' : ''}</span>
-                </div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      {#if recentTV.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <h2 style="margin:0;font-size:1.05rem;">Recently Added TV</h2>
-            <a href="/tv-shows" style="font-size:0.82rem;color:var(--accent);">All TV →</a>
-          </div>
-          <div class="cinema-grid">
-            {#each recentTV.slice(0, 18) as show (show.key)}
-              {@const cand = fromShow(show)}
-              <button
-                type="button"
-                class="cinema-tile"
-                class:selected={focusedItem?.key === cand.key}
-                onclick={() => selectTile(cand)}
-              >
-                <div class="poster-media">
-                  {#if show.poster_url}
-                    <img src={show.poster_url} alt={show.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{show.title}</div>
-                  {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">{show.episode_count} ep</span>
-                  </div>
-                </div>
-                <div class="cinema-tile-title">{show.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{show.year || '—'}</span>
-                  <span>{show.seasons.length}S</span>
-                </div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      {#if topRated.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <h2 style="margin:0;font-size:1.05rem;">Top Rated in Your Library</h2>
-          <div class="cinema-grid">
-            {#each topRated.slice(0, 12) as tr (tr.id)}
-              {@const cand = fromMovie(tr)}
-              <button
-                type="button"
-                class="cinema-tile"
-                class:selected={focusedItem?.key === cand.key}
-                onclick={() => selectTile(cand)}
-              >
-                <div class="poster-media">
-                  {#if tr.poster_url}
-                    <img src={tr.poster_url} alt={tr.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{tr.title}</div>
-                  {/if}
-                  {#if tr.vote_average > 0}
-                    <div class="poster-top-badges">
-                      <span class="poster-rating">★ {tr.vote_average.toFixed(1)}</span>
-                    </div>
-                  {/if}
-                </div>
-                <div class="cinema-tile-title">{tr.title}</div>
-                <div class="cinema-tile-meta"><span>{tr.year || '—'}</span><span>{tr.media_type === 'tv' ? 'TV' : 'Film'}</span></div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/if}
-
-      {#each genreRows as gr (gr.genre)}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <h2 style="margin:0;font-size:1.05rem;">{gr.genre} in Your Library</h2>
-          <div class="cinema-grid">
-            {#each gr.items.slice(0, 12) as gi (`${gr.genre}-${gi.id}`)}
-              {@const cand = fromMovie(gi)}
-              <button
-                type="button"
-                class="cinema-tile"
-                class:selected={focusedItem?.key === cand.key}
-                onclick={() => selectTile(cand)}
-              >
-                <div class="poster-media">
-                  {#if gi.poster_url}
-                    <img src={gi.poster_url} alt={gi.title} loading="lazy" />
-                  {:else}
-                    <div class="poster-placeholder">{gi.title}</div>
-                  {/if}
-                </div>
-                <div class="cinema-tile-title">{gi.title}</div>
-                <div class="cinema-tile-meta"><span>{gi.year || '—'}</span></div>
-              </button>
-            {/each}
-          </div>
-        </section>
-      {/each}
-
-      {#if quickPicks.length > 0}
-        <section style="display:flex;flex-direction:column;gap:0.6rem;">
-          <h2 style="margin:0;font-size:1.05rem;">Trending Now</h2>
-          <div class="cinema-grid">
-            {#each quickPicks.slice(0, 12) as item (`${item.media_type}-${item.tmdb_id}`)}
-              {@const cand = fromDiscover(item)}
+            {#each popularUnwatched as item (`unw-${item.media_type}-${item.id}`)}
+              {@const cand = candidateFromUnwatched(item)}
+              {@const pct = itemProgressPct(item)}
               <button
                 type="button"
                 class="cinema-tile"
@@ -510,14 +334,64 @@
                   {:else}
                     <div class="poster-placeholder">{item.title}</div>
                   {/if}
-                  {#if item.vote_average > 0}
-                    <div class="poster-top-badges">
+                  <div class="poster-top-badges">
+                    <span class="poster-type">{item.media_type === 'tv' ? 'TV' : item.height && item.height >= 2000 ? '4K' : 'Film'}</span>
+                    {#if item.vote_average > 0}
                       <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
+                    {/if}
+                  </div>
+                  {#if pct > 0}
+                    <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
+                      <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                     </div>
                   {/if}
                 </div>
                 <div class="cinema-tile-title">{item.title}</div>
-                <div class="cinema-tile-meta"><span>{item.year || '—'}</span><span>{item.media_type === 'tv' ? 'TV' : 'Film'}</span></div>
+                <div class="cinema-tile-meta">
+                  <span>{item.year || '—'}</span>
+                  <span>{pct > 0 ? `${pct}%` : item.hdr ? 'HDR' : ''}</span>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      <!-- Row 2: Popular on Discover -->
+      {#if popularDiscover.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.65rem;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+            <h2 style="margin:0;font-size:1.08rem;">Popular on Discover</h2>
+            <a href="/discover" style="font-size:0.82rem;color:var(--accent);">Explore Discover →</a>
+          </div>
+          <div class="cinema-grid">
+            {#each popularDiscover as item (`disc-${item.media_type}-${item.tmdb_id}`)}
+              {@const cand = fromDiscover(item)}
+              {@const badge = localStatusMeta(item.local_status)}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onclick={() => selectTile(cand)}
+              >
+                <div class="poster-media">
+                  {#if item.poster_url}
+                    <img src={item.poster_url} alt={item.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{item.title}</div>
+                  {/if}
+                  <div class="poster-top-badges">
+                    <span class="poster-type">{item.media_type === 'tv' ? 'TV' : 'Film'}</span>
+                    {#if item.vote_average > 0}
+                      <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
+                    {/if}
+                  </div>
+                </div>
+                <div class="cinema-tile-title">{item.title}</div>
+                <div class="cinema-tile-meta">
+                  <span>{item.year || '—'}</span>
+                  <span>{item.local_status !== 'not_in_library' ? badge.label : ''}</span>
+                </div>
               </button>
             {/each}
           </div>
@@ -530,6 +404,7 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
+          allowTrailerAutoPlay={false}
           paused={Boolean(playingItemId || detailItem)}
           onWatch={handleWatch}
           onMoreInfo={(it) => (detailItem = it)}

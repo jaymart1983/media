@@ -922,7 +922,7 @@
               </div>
 
               <div class="dl-stage-pills">
-                {#each ['Downloading', 'PAR2 Verify', 'Unpacking', 'QSV 5.1 Fix', 'Importing'] as label, idx}
+                {#each ['Downloading', 'PAR2 Verify', 'Unpacking', 'QSV 5.1 Fix', 'Importing'] as label, idx (label)}
                   <span class="dl-stage-pill" class:done={step > idx} class:active={step === idx}>{label}</span>
                 {/each}
               </div>
@@ -1133,7 +1133,7 @@
           <div class="dl-field dl-full">
             <span>Allowed Resolutions</span>
             <div class="chip-row">
-              {#each ['2160p', '1080p', '720p', 'sd'] as r}
+              {#each ['2160p', '1080p', '720p', 'sd'] as r (r)}
                 <label class="dl-checkbox">
                   <input type="checkbox" checked={editProfile.allowed_resolutions.includes(r)} onchange={() => toggleRes('allowed_resolutions', r)} />
                   {r}
@@ -1145,7 +1145,7 @@
           <div class="dl-field dl-full">
             <span>Preferred Resolutions (Bonus Points)</span>
             <div class="chip-row">
-              {#each ['2160p', '1080p', '720p'] as r}
+              {#each ['2160p', '1080p', '720p'] as r (r)}
                 <label class="dl-checkbox">
                   <input type="checkbox" checked={editProfile.preferred_resolutions.includes(r)} onchange={() => toggleRes('preferred_resolutions', r)} />
                   {r}
@@ -1343,7 +1343,7 @@
 
         {#if indexerTestResults.length > 0}
           <div class="dl-cal-list" style="margin-bottom:0.85rem;">
-            {#each indexerTestResults as r}
+            {#each indexerTestResults as r (r.name)}
               <div class="dl-tiny" style="color:{r.ok ? '#10b981' : '#ef4444'};">
                 {r.ok ? '✓' : '✕'} <strong>{r.name}</strong>: {r.message}
               </div>

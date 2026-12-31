@@ -785,3 +785,20 @@ type GenreLibraryRow struct {
 	Genre string              `json:"genre"`
 	Items []CinemaLibraryItem `json:"items"`
 }
+
+// HomeOverview is the unified response for GET /api/home and GET /api/tv/home.
+type HomeOverview struct {
+	ContinueWatching  []ContinueWatchingItem `json:"continue_watching"`
+	PopularUnwatched  []CinemaLibraryItem    `json:"popular_unwatched"`
+	PopularDiscover   []DiscoverItem         `json:"popular_discover"`
+	RecentMovies      []CinemaLibraryItem    `json:"recent_movies"`
+	RecentTV          []TVShowGroup          `json:"recent_tv"`
+	TopRated          []CinemaLibraryItem    `json:"top_rated"`
+	GenreRows         []GenreLibraryRow      `json:"genre_rows"`
+	MoviesTotal       int                    `json:"movies_total"`
+	ShowsTotal        int                    `json:"shows_total"`
+	Activities        []DownloadActivity     `json:"activities"`
+	WatchlistReady    []WatchlistItem        `json:"watchlist_ready"`
+	WatchlistUpcoming []WatchlistItem        `json:"watchlist_upcoming"`
+	QuickPicks        []DiscoverItem         `json:"quick_picks"`
+}
