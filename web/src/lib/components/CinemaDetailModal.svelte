@@ -7,6 +7,8 @@
     getPlaybackButtonState,
     localStatusMeta,
     mediaStore,
+    tmdbImageUrl,
+    type CastMember,
     type DiscoverItem,
     type PreviewCandidate,
     type TitleDetails,
@@ -18,13 +20,15 @@
     tvToken = '',
     onClose,
     onPlayItem,
-    onSelectSimilar
+    onSelectSimilar,
+    onSelectActor
   }: {
     candidate: PreviewCandidate;
     tvToken?: string;
     onClose: () => void;
     onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
+    onSelectActor?: (actor: CastMember) => void;
   } = $props();
 
   let details = $state<TitleDetails | null>(null);
@@ -350,15 +354,20 @@
         </section>
       {/if}
 
-      <!-- Actors / Cast Row -->
+      <!-- Actors / Cast Row (Clickable to filter by actor) -->
       {#if castList.length > 0}
         <section style="display:flex;flex-direction:column;gap:0.5rem;">
           <h3 style="margin:0;font-size:0.98rem;">Cast &amp; Actors</h3>
           <div class="horiz-strip">
-            {#each castList.slice(0, 10) as actor (actor.name)}
-              <div class="cast-card">
+            {#each castList.slice(0, 10) as actor (`${actor.id || 0}-${actor.name}`)}
+              <button
+                type="button"
+                class="cast-card"
+                data-tv-focusable
+                onclick={() => onSelectActor?.(actor)}
+              >
                 {#if actor.profile_url}
-                  <img src={actor.profile_url} alt={actor.name} loading="lazy" />
+                  <img src={tmdbImageUrl(actor.profile_url, 'w185', tvToken)} alt={actor.name} loading="lazy" decoding="async" />
                 {:else}
                   <div class="cast-avatar-fallback">{actor.name.slice(0, 2).toUpperCase()}</div>
                 {/if}
@@ -366,7 +375,7 @@
                 {#if actor.character}
                   <span style="font-size:0.7rem;color:#94a3b8;line-height:1.15;">{actor.character}</span>
                 {/if}
-              </div>
+              </button>
             {/each}
           </div>
         </section>
@@ -466,11 +475,26 @@
 
   .cast-card {
     flex: 0 0 92px;
+    padding: 0.25rem;
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
     gap: 0.28rem;
+    transition: border-color 120ms ease, transform 120ms ease;
+  }
+
+  .cast-card:hover,
+  .cast-card:focus-visible {
+    border-color: #7c3aed;
+    transform: translateY(-2px);
+    outline: none;
   }
 
   .cast-card img,

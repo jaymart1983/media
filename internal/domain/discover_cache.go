@@ -518,6 +518,34 @@ func (cm *DiscoverCacheManager) Trailer(ctx context.Context, mediaType string, t
 	return &out, nil
 }
 
+// PersonCredits returns cached (12h fresh / 48h SWR) actor credits from TMDB.
+func (cm *DiscoverCacheManager) PersonCredits(ctx context.Context, personID int, name string) (*PersonCreditsResult, error) {
+	prov, ok := cm.catalog.(PersonCreditsProvider)
+	if !ok || !cm.catalog.Configured(ctx) {
+		return &PersonCreditsResult{
+			Person: PersonProfile{ID: personID, Name: strings.TrimSpace(name)},
+			Items:  []DiscoverItem{},
+		}, nil
+	}
+	normName := strings.ToLower(strings.TrimSpace(name))
+	key := makeCacheKey("person_credits", strconv.Itoa(personID), normName)
+	raw, err := cm.getOrFetchSWR(ctx, key, "person_credits", genresFreshTTL, genresStaleTTL, func(fCtx context.Context) ([]byte, error) {
+		res, err := prov.PersonCredits(fCtx, personID, name)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out PersonCreditsResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // ComputeTopLibraryGenres tallies genres_json across core.library_items and maps them to canonical TMDB genre IDs.
 func (cm *DiscoverCacheManager) ComputeTopLibraryGenres(ctx context.Context) (movieGenres []LibraryGenreStat, tvGenres []LibraryGenreStat) {
 	items, err := cm.store.ListLibraryItems(ctx, "all", "", 20000)

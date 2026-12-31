@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { goto } from '$app/navigation';
   import { apiFetch } from '@mwap/ui';
   import CinemaDetailModal from '$lib/components/CinemaDetailModal.svelte';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
@@ -514,6 +515,12 @@
       playingItemId = id;
     }}
     onSelectSimilar={(next) => (detailItem = next)}
+    onSelectActor={(actor) => {
+      detailItem = null;
+      const qs = new URLSearchParams({ actor: actor.name });
+      if (actor.id) qs.set('actor_id', String(actor.id));
+      void goto(`/movies?${qs.toString()}`);
+    }}
   />
 {/if}
 

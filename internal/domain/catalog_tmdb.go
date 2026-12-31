@@ -529,6 +529,7 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		} `json:"external_ids"`
 		Credits struct {
 			Cast []struct {
+				ID          int    `json:"id"`
 				Name        string `json:"name"`
 				Character   string `json:"character"`
 				ProfilePath string `json:"profile_path"`
@@ -603,7 +604,7 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		if c.ProfilePath != "" {
 			prof = tmdbImageBaseW185 + c.ProfilePath
 		}
-		cast = append(cast, CastMember{Name: c.Name, Character: c.Character, ProfileURL: prof})
+		cast = append(cast, CastMember{ID: c.ID, Name: c.Name, Character: c.Character, ProfileURL: prof})
 	}
 
 	director := ""
@@ -750,4 +751,118 @@ func (p *TMDBProvider) Genres(ctx context.Context, mediaType string) ([]Genre, e
 		return nil, err
 	}
 	return parsed.Genres, nil
+}
+
+// PersonCreditsProvider is an optional extension implemented by TMDBProvider to fetch actor filmographies.
+type PersonCreditsProvider interface {
+	PersonCredits(ctx context.Context, personID int, name string) (*PersonCreditsResult, error)
+}
+
+// PersonCredits resolves an actor (by TMDB person ID or name search) and returns their combined movie/TV credits.
+func (p *TMDBProvider) PersonCredits(ctx context.Context, personID int, name string) (*PersonCreditsResult, error) {
+	if !p.Configured(ctx) {
+		return &PersonCreditsResult{
+			Person: PersonProfile{ID: personID, Name: strings.TrimSpace(name)},
+			Items:  []DiscoverItem{},
+		}, nil
+	}
+
+	profile := PersonProfile{ID: personID, Name: strings.TrimSpace(name)}
+	if profile.ID <= 0 {
+		q := strings.TrimSpace(name)
+		if q == "" {
+			return &PersonCreditsResult{Person: profile, Items: []DiscoverItem{}}, nil
+		}
+		raw, err := p.doGet(ctx, "/search/person", url.Values{
+			"query":         {q},
+			"language":      {"en-US"},
+			"include_adult": {"false"},
+		}, 12*time.Hour)
+		if err != nil {
+			return nil, err
+		}
+		var searchRes struct {
+			Results []struct {
+				ID          int    `json:"id"`
+				Name        string `json:"name"`
+				ProfilePath string `json:"profile_path"`
+			} `json:"results"`
+		}
+		if err := json.Unmarshal(raw, &searchRes); err != nil {
+			return nil, err
+		}
+		if len(searchRes.Results) == 0 {
+			return &PersonCreditsResult{Person: profile, Items: []DiscoverItem{}}, nil
+		}
+		hit := searchRes.Results[0]
+		profile.ID = hit.ID
+		if hit.Name != "" {
+			profile.Name = hit.Name
+		}
+		if hit.ProfilePath != "" {
+			profile.ProfileURL = tmdbImageBaseW185 + hit.ProfilePath
+		}
+	}
+
+	raw, err := p.doGet(ctx, fmt.Sprintf("/person/%d", profile.ID), url.Values{
+		"append_to_response": {"combined_credits"},
+		"language":           {"en-US"},
+	}, 12*time.Hour)
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		ID              int    `json:"id"`
+		Name            string `json:"name"`
+		ProfilePath     string `json:"profile_path"`
+		CombinedCredits struct {
+			Cast []tmdbRawEntry `json:"cast"`
+		} `json:"combined_credits"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	if parsed.ID > 0 {
+		profile.ID = parsed.ID
+	}
+	if parsed.Name != "" {
+		profile.Name = parsed.Name
+	}
+	if parsed.ProfilePath != "" {
+		profile.ProfileURL = tmdbImageBaseW185 + parsed.ProfilePath
+	}
+
+	seen := make(map[string]bool, len(parsed.CombinedCredits.Cast))
+	items := make([]DiscoverItem, 0, len(parsed.CombinedCredits.Cast))
+	for _, c := range parsed.CombinedCredits.Cast {
+		mt := c.MediaType
+		if mt != "movie" && mt != "tv" {
+			continue
+		}
+		if c.ID <= 0 {
+			continue
+		}
+		k := mt + ":" + strconv.Itoa(c.ID)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		items = append(items, c.toDiscoverItem(mt))
+	}
+	// Sort by popularity descending so best-known movies appear first
+	for i := 0; i < len(items); i++ {
+		for j := i + 1; j < len(items); j++ {
+			if items[j].Popularity > items[i].Popularity {
+				items[i], items[j] = items[j], items[i]
+			}
+		}
+	}
+	if len(items) > 80 {
+		items = items[:80]
+	}
+
+	return &PersonCreditsResult{
+		Person: profile,
+		Items:  items,
+	}, nil
 }

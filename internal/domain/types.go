@@ -109,9 +109,23 @@ type DiscoverResult struct {
 
 // CastMember is a top-billed actor in TitleDetails.
 type CastMember struct {
-	Name        string `json:"name"`
-	Character   string `json:"character,omitempty"`
-	ProfileURL  string `json:"profile_url,omitempty"`
+	ID         int    `json:"id,omitempty"`
+	Name       string `json:"name"`
+	Character  string `json:"character,omitempty"`
+	ProfileURL string `json:"profile_url,omitempty"`
+}
+
+// PersonProfile summarizes a TMDB actor/person.
+type PersonProfile struct {
+	ID         int    `json:"id"`
+	Name       string `json:"name"`
+	ProfileURL string `json:"profile_url,omitempty"`
+}
+
+// PersonCreditsResult holds an actor's profile and combined TMDB filmography.
+type PersonCreditsResult struct {
+	Person PersonProfile  `json:"person"`
+	Items  []DiscoverItem `json:"items"`
 }
 
 // WatchProviderBadge represents streaming/rent/buy availability for a title.
@@ -903,6 +917,9 @@ type TrailerInfo struct {
 	TrailerKey  string `json:"trailer_key"`
 	TrailerName string `json:"trailer_name,omitempty"`
 	EmbedURL    string `json:"embed_url,omitempty"`
+	StreamURL   string `json:"stream_url,omitempty"`
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
 }
 
 // GenreLibraryRow groups local movies/TV shows under a top user library genre on Home.

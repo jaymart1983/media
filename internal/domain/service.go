@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jaymart1983/homelab-ops/platform/pkg/auth"
@@ -52,6 +53,12 @@ type Service struct {
 	crossRef      *LibraryCrossRefIndex
 	discoverCache *DiscoverCacheManager
 	libScanner    *LibraryScanner
+	trailerStream *TrailerStreamResolver
+	imgCache      *TMDBImageCache
+	libCacheMu    sync.RWMutex
+	libCacheAt    time.Time
+	libMoviesSnap []CinemaLibraryItem
+	libTVEpsSnap  []CinemaLibraryItem
 	appLimiter    *appRedeemRateLimiter
 	adbJobs       *adbJobStore
 	audit         AuditEngine
@@ -96,6 +103,9 @@ func NewService(opts Options) *Service {
 	crossRef := NewLibraryCrossRefIndex(store, library, acquisition, logger)
 	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
 	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
+	trailerStream := NewTrailerStreamResolver(logger)
+	tempDir := resolver.Resolve(context.Background()).TranscodeTempDir
+	imgCache := NewTMDBImageCache(tempDir)
 
 	audit := opts.Audit
 	if audit == nil {
@@ -118,6 +128,8 @@ func NewService(opts Options) *Service {
 		crossRef:      crossRef,
 		discoverCache: discoverCache,
 		libScanner:    libScanner,
+		trailerStream: trailerStream,
+		imgCache:      imgCache,
 		appLimiter:    newAppRedeemRateLimiter(),
 		adbJobs:       newADBJobStore(),
 		audit:         audit,

@@ -7,10 +7,13 @@
     getPlaybackButtonState,
     localStatusMeta,
     mediaStore,
+    tmdbImageUrl,
+    type CastMember,
     type DiscoverItem,
     type PreviewCandidate,
     type TitleDetails,
     type TrailerInfo,
+    type TrailerStreamMeta,
     type TVShowGroup
   } from '$lib/media.svelte';
 
@@ -25,7 +28,8 @@
     onDownload,
     onWatchlist,
     onPlayItem,
-    onSelectSimilar
+    onSelectSimilar,
+    onSelectActor
   }: {
     item: PreviewCandidate | null;
     tvToken?: string;
@@ -38,9 +42,14 @@
     onWatchlist?: (it: PreviewCandidate) => void;
     onPlayItem?: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
+    onSelectActor?: (actor: CastMember) => void;
   } = $props();
 
   let resolvedTrailerKey = $state('');
+  let nativeStream = $state<TrailerStreamMeta | null>(null);
+  let nativeFailed = $state(false);
+  let videoNaturalWidth = $state(0);
+  let videoNaturalHeight = $state(0);
   let playingTrailer = $state(false);
   let countdownSec = $state(0);
 
@@ -58,10 +67,23 @@
   const activeTrailerKey = $derived(
     details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
   );
-  // Zero-control, zero-overlay, smooth vq=medium looping embed
+  const useNativeVideo = $derived(
+    Boolean(playingTrailer && !nativeFailed && nativeStream?.available && nativeStream?.stream_url)
+  );
+  // Dynamic natural aspect ratio from resolved video stream / video metadata (clamped cleanly so nothing cuts off)
+  const heroAspectRatio = $derived.by(() => {
+    const w = videoNaturalWidth || nativeStream?.width || 0;
+    const h = videoNaturalHeight || nativeStream?.height || 0;
+    if (playingTrailer && w > 0 && h > 0) {
+      const ratio = w / h;
+      return Math.max(1.33, Math.min(2.55, ratio)).toFixed(3);
+    }
+    return '16 / 9';
+  });
+  // Emergency fallback embed ONLY if native stream is unavailable — no captions, no overscan crop
   const embedUrl = $derived(
     activeTrailerKey
-      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=0&disablekb=1&fs=0&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
       : ''
   );
   const castList = $derived(details?.cast?.length ? details.cast : item?.cast || []);
@@ -232,6 +254,51 @@
     });
   }
 
+  async function resolveNativeStream(ytKey: string): Promise<TrailerStreamMeta | null> {
+    if (!ytKey) return null;
+    const cached = discoverCache.getTrailerStream(ytKey);
+    if (cached) return cached;
+    try {
+      const url = `/api/media/trailer/resolve?key=${encodeURIComponent(ytKey)}`;
+      const meta = await reqJSON<TrailerStreamMeta>(url);
+      if (meta && meta.available && meta.stream_url) {
+        discoverCache.setTrailerStream(ytKey, meta);
+        return meta;
+      }
+      return { key: ytKey, available: false };
+    } catch {
+      return { key: ytKey, available: false };
+    }
+  }
+
+  function handleTrailerEnded(e: Event) {
+    const vid = e.currentTarget as HTMLVideoElement | null;
+    if (!vid) return;
+    vid.currentTime = 0;
+    const p = vid.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        vid.load();
+        void vid.play().catch(() => {});
+      });
+    }
+  }
+
+  function handleTrailerMetadata(e: Event) {
+    const vid = e.currentTarget as HTMLVideoElement | null;
+    if (!vid) return;
+    if (vid.videoWidth > 0 && vid.videoHeight > 0) {
+      videoNaturalWidth = vid.videoWidth;
+      videoNaturalHeight = vid.videoHeight;
+    }
+    // Explicitly disable any text tracks if the browser ever exposes one
+    if (vid.textTracks) {
+      for (let i = 0; i < vid.textTracks.length; i++) {
+        vid.textTracks[i].mode = 'disabled';
+      }
+    }
+  }
+
   // Track item key changes cleanly so expanding the same item does NOT restart its trailer
   let lastItemKey = '';
   $effect(() => {
@@ -243,6 +310,10 @@
     playingTrailer = false;
     countdownSec = 0;
     resolvedTrailerKey = current?.trailer_key || '';
+    nativeStream = null;
+    nativeFailed = false;
+    videoNaturalWidth = 0;
+    videoNaturalHeight = 0;
     details = null;
     feedback = null;
     activeSeasonIdx = 0;
@@ -256,6 +327,13 @@
       if (cancelled) return;
       resolvedTrailerKey = tKey;
       if (tKey && autoplayEnabled) {
+        // Pre-resolve native stream URL & exact resolution during the countdown so playback starts instantaneously!
+        void resolveNativeStream(tKey).then((meta) => {
+          if (!cancelled && meta) {
+            nativeStream = meta;
+          }
+        });
+
         let remaining = Math.max(1, delaySec);
         countdownSec = remaining;
         intervalId = window.setInterval(() => {
@@ -310,8 +388,21 @@
       : null}
     <div class="expanded-scroll" data-tv-expanded-scroll>
       <div class="expanded-top-grid">
-        <div class="expanded-hero">
-          {#if playingTrailer && embedUrl}
+        <div class="expanded-hero" style="aspect-ratio:{heroAspectRatio};">
+          {#if useNativeVideo && nativeStream?.stream_url}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              src={nativeStream.stream_url}
+              class="preview-trailer-video"
+              autoplay
+              playsinline
+              disablepictureinpicture
+              controlslist="nodownload noplaybackrate noremoteplayback"
+              onloadedmetadata={handleTrailerMetadata}
+              onended={handleTrailerEnded}
+              onerror={() => (nativeFailed = true)}
+            ></video>
+          {:else if playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false)}
             <iframe
               src={embedUrl}
               title="{item.title} Trailer"
@@ -321,16 +412,17 @@
             ></iframe>
           {:else if details?.backdrop_url || item.backdrop_url || item.poster_url}
             <img
-              src={details?.backdrop_url || item.backdrop_url || item.poster_url}
+              src={tmdbImageUrl(details?.backdrop_url || item.backdrop_url || item.poster_url, 'w780', tvToken)}
               alt={item.title}
               class="preview-backdrop"
+              decoding="async"
             />
           {:else}
             <div class="preview-fallback">{item.title}</div>
           {/if}
 
           {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
-            <div class="preview-countdown-pill" aria-hidden="true">Trailer in {countdownSec}s…</div>
+            <div class="preview-countdown-pill" aria-hidden="true">{countdownSec}</div>
           {/if}
         </div>
 
@@ -488,20 +580,21 @@
         </section>
       {/if}
 
-      <!-- Actors / Cast Portraits (Focusable & horizontally scrollable via D-pad) -->
+      <!-- Actors / Cast Portraits (Focusable & selectable to filter all movies by actor) -->
       {#if castList.length > 0}
         <section class="expanded-section">
           <h3>Cast &amp; Actors</h3>
           <div class="exp-horiz-strip" data-tv-horiz-strip>
-            {#each castList.slice(0, 12) as actor (actor.name)}
+            {#each castList.slice(0, 12) as actor (`${actor.id || 0}-${actor.name}`)}
               <button
                 type="button"
                 class="exp-cast-card"
                 data-tv-focusable
                 data-tv-horiz-item
+                onclick={() => onSelectActor?.(actor)}
               >
                 {#if actor.profile_url}
-                  <img src={actor.profile_url} alt={actor.name} loading="lazy" />
+                  <img src={tmdbImageUrl(actor.profile_url, 'w185', tvToken)} alt={actor.name} loading="lazy" decoding="async" />
                 {:else}
                   <div class="exp-cast-fallback">{actor.name.slice(0, 2).toUpperCase()}</div>
                 {/if}
@@ -530,7 +623,7 @@
               >
                 <div class="exp-similar-poster">
                   {#if sim.poster_url}
-                    <img src={sim.poster_url} alt={sim.title} loading="lazy" />
+                    <img src={tmdbImageUrl(sim.poster_url, 'w185', tvToken)} alt={sim.title} loading="lazy" decoding="async" />
                   {:else}
                     <div class="preview-fallback" style="font-size:0.78rem;">{sim.title}</div>
                   {/if}
@@ -545,11 +638,24 @@
       {/if}
     </div>
   {:else}
-    <!-- Compact 1/3 Permanent Right Preview Pane (ZERO trailer buttons — subtle countdown pill only) -->
+    <!-- Compact 1/3 Permanent Right Preview Pane (ZERO trailer buttons — minimal countdown number only) -->
     {@const st = item.local_status ? localStatusMeta(item.local_status) : null}
     <div class="preview-hero-wrap">
-      <div class="preview-hero">
-        {#if playingTrailer && embedUrl}
+      <div class="preview-hero" style="aspect-ratio:{heroAspectRatio};">
+        {#if useNativeVideo && nativeStream?.stream_url}
+          <!-- svelte-ignore a11y_media_has_caption -->
+          <video
+            src={nativeStream.stream_url}
+            class="preview-trailer-video"
+            autoplay
+            playsinline
+            disablepictureinpicture
+            controlslist="nodownload noplaybackrate noremoteplayback"
+            onloadedmetadata={handleTrailerMetadata}
+            onended={handleTrailerEnded}
+            onerror={() => (nativeFailed = true)}
+          ></video>
+        {:else if playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false)}
           <iframe
             src={embedUrl}
             title="{item.title} Trailer"
@@ -558,13 +664,18 @@
             referrerpolicy="strict-origin-when-cross-origin"
           ></iframe>
         {:else if item.backdrop_url || item.poster_url}
-          <img src={item.backdrop_url || item.poster_url} alt={item.title} class="preview-backdrop" />
+          <img
+            src={tmdbImageUrl(item.backdrop_url || item.poster_url, 'w780', tvToken)}
+            alt={item.title}
+            class="preview-backdrop"
+            decoding="async"
+          />
         {:else}
           <div class="preview-fallback">{item.title}</div>
         {/if}
 
         {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
-          <div class="preview-countdown-pill" aria-hidden="true">Trailer in {countdownSec}s…</div>
+          <div class="preview-countdown-pill" aria-hidden="true">{countdownSec}</div>
         {/if}
       </div>
     </div>
@@ -680,14 +791,15 @@
     flex-shrink: 0;
   }
 
-  /* Clean 16:9 full-bleed trailer frame with edge-to-edge overscan crop to eliminate black bars */
+  /* Auto-sized trailer frame matching exact video resolution with zero cropping */
   .preview-hero {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
+    max-height: 220px;
     flex-shrink: 0;
     border-radius: 10px;
-    background: linear-gradient(135deg, #1e1b4b, #0f172a);
+    background: #050812;
     overflow: hidden;
   }
 
@@ -697,25 +809,24 @@
     object-fit: cover;
     border: 0;
     display: block;
-    animation: fadeInHero 200ms ease-out;
+  }
+
+  .preview-trailer-video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    border: 0;
+    display: block;
+    background: #000;
+    pointer-events: none;
   }
 
   .preview-trailer-iframe {
     width: 100%;
     height: 100%;
-    transform: scale(1.16);
     border: 0;
     display: block;
     pointer-events: none;
-  }
-
-  @keyframes fadeInHero {
-    from {
-      opacity: 0.3;
-    }
-    to {
-      opacity: 1;
-    }
   }
 
   .preview-fallback {
@@ -730,20 +841,25 @@
     text-align: center;
   }
 
-  /* Subtle non-interactive dwell countdown pill — hidden completely once trailer starts */
+  /* Minimal numeric countdown badge (number only, hidden once trailer starts) */
   .preview-countdown-pill {
     position: absolute;
     right: 0.5rem;
     bottom: 0.5rem;
     z-index: 2;
-    background: rgba(5, 8, 18, 0.78);
-    color: #e2e8f0;
-    border: 1px solid rgba(148, 163, 184, 0.35);
+    min-width: 1.65rem;
+    height: 1.65rem;
+    padding: 0 0.35rem;
+    display: grid;
+    place-items: center;
+    background: rgba(5, 8, 18, 0.82);
+    color: #f8fafc;
+    border: 1px solid rgba(148, 163, 184, 0.4);
     border-radius: 999px;
-    padding: 0.18rem 0.56rem;
-    font-size: 0.68rem;
-    font-weight: 600;
-    letter-spacing: 0.01em;
+    font-size: 0.78rem;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
     pointer-events: none;
   }
 
@@ -831,9 +947,10 @@
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
+    max-height: 260px;
     border-radius: 10px;
     overflow: hidden;
-    background: linear-gradient(135deg, #1e1b4b, #0f172a);
+    background: #050812;
     border: 1px solid rgba(148, 163, 184, 0.2);
   }
 

@@ -78,9 +78,31 @@ export interface ArrOptions {
 }
 
 export interface CastMember {
+  id?: number;
   name: string;
   character?: string;
   profile_url?: string;
+}
+
+export interface PersonProfile {
+  id: number;
+  name: string;
+  profile_url?: string;
+}
+
+export interface PersonCreditsResponse {
+  person: PersonProfile;
+  library_movies: CinemaLibraryItem[];
+  library_shows: TVShowGroup[];
+  discover_items: DiscoverItem[];
+}
+
+export interface TrailerStreamMeta {
+  key: string;
+  available: boolean;
+  stream_url?: string;
+  width?: number;
+  height?: number;
 }
 
 export interface UserUIPrefs {
@@ -96,6 +118,27 @@ export interface TrailerInfo {
   trailer_key: string;
   trailer_name?: string;
   embed_url?: string;
+  stream_url?: string;
+  width?: number;
+  height?: number;
+}
+
+const TMDB_IMG_RE = /^https:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|original)(\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))$/i;
+
+/**
+ * Rewrites TMDB CDN URLs to our Unraid local LAN image cache proxy at the optimal resolution
+ * (e.g. w185 for TV grid tiles -> 7x smaller decode, ~1-2ms LAN load even when WebView HTTP cache is off).
+ */
+export function tmdbImageUrl(
+  rawUrl: string | undefined | null,
+  size: 'w185' | 'w342' | 'w500' | 'w780' | 'w1280' = 'w185',
+  tvToken = ''
+): string {
+  if (!rawUrl) return '';
+  const m = TMDB_IMG_RE.exec(rawUrl.trim());
+  if (!m) return rawUrl;
+  const qs = `size=${size}&path=${encodeURIComponent(m[1])}${tvToken ? `&tv_token=${encodeURIComponent(tvToken)}` : ''}`;
+  return `/api/media/img?${qs}`;
 }
 
 export interface GenreLibraryRow {
@@ -814,6 +857,8 @@ class DiscoverClientCache {
   private results = new Map<string, CacheBox<DiscoverResult>>();
   private details = new Map<string, CacheBox<TitleDetails>>();
   private trailers = new Map<string, CacheBox<TrailerInfo>>();
+  private trailerStreams = new Map<string, CacheBox<TrailerStreamMeta>>();
+  private persons = new Map<string, CacheBox<PersonCreditsResponse>>();
   private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
 
   getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
@@ -863,10 +908,40 @@ class DiscoverClientCache {
     this.trailers.set(key, { data, fetchedAt: Date.now() });
   }
 
+  getTrailerStream(ytKey: string): TrailerStreamMeta | null {
+    const hit = this.trailerStreams.get(ytKey);
+    if (!hit) return null;
+    // Cached stream metadata valid for 2 hours client-side
+    if (Date.now() - hit.fetchedAt > 2 * 60 * 60 * 1000) {
+      this.trailerStreams.delete(ytKey);
+      return null;
+    }
+    return hit.data;
+  }
+
+  setTrailerStream(ytKey: string, data: TrailerStreamMeta): void {
+    this.trailerStreams.set(ytKey, { data, fetchedAt: Date.now() });
+  }
+
+  getPerson(key: string): { data: PersonCreditsResponse; stale: boolean } | null {
+    const hit = this.persons.get(key);
+    if (!hit) return null;
+    return {
+      data: hit.data,
+      stale: Date.now() - hit.fetchedAt > DISCOVER_CLIENT_SWR_MS
+    };
+  }
+
+  setPerson(key: string, data: PersonCreditsResponse): void {
+    this.persons.set(key, { data, fetchedAt: Date.now() });
+  }
+
   clear(): void {
     this.results.clear();
     this.details.clear();
     this.trailers.clear();
+    this.trailerStreams.clear();
+    this.persons.clear();
     this.metaBox = null;
   }
 }

@@ -5,6 +5,8 @@
     discoverCache,
     localStatusMeta,
     mediaStore,
+    tmdbImageUrl,
+    type CastMember,
     type CinemaLibraryItem,
     type ContinueWatchingItem,
     type DiscoverItem,
@@ -13,6 +15,7 @@
     type Genre,
     type GenreLibraryRow,
     type LibraryGenreStat,
+    type PersonCreditsResponse,
     type PreviewCandidate,
     type ReadyToast,
     type StreamingProvider,
@@ -20,6 +23,7 @@
   } from '$lib/media.svelte';
 
   const TV_TOKEN_STORAGE_KEY = 'media.tv.token';
+  const TV_CACHE_STORAGE_KEY = 'media.tv.snapshot.v1';
 
   type TVTab = 'home' | 'tv' | 'movies' | 'discover';
 
@@ -53,9 +57,18 @@
   let discoverItems = $state<DiscoverItem[]>([]);
   let loadingContent = $state(false);
 
-  // Preview, Expand-In-Place Details, Settings Drawer, More Genres & Smart Back Navigation state
+  // Preview, Expand-In-Place Details, Actor Filter, Virtualized Movies Window, Settings & Smart Back state
   let focusedItem = $state<PreviewCandidate | null>(null);
+  let selectedKey = $state('');
   let expandedItem = $state<PreviewCandidate | null>(null);
+  let actorFilter = $state<{
+    actor: CastMember;
+    loading: boolean;
+    libraryMovies: CinemaLibraryItem[];
+    libraryShows: TVShowGroup[];
+    discoverItems: DiscoverItem[];
+  } | null>(null);
+  let movieAnchorRow = $state(0);
   let playingItemId = $state<string | null>(null);
   let playStartFromZero = $state(false);
   let settingsOpen = $state(false);
@@ -64,13 +77,48 @@
   let readyToast = $state<ReadyToast | null>(null);
   let exitPromptVisible = $state(false);
   let lastBackOnTopbarMs = 0;
+  let lastNavKeyMs = 0;
+  let previewDebounceTimer: number | null = null;
   let lastFocusedTileEl: HTMLElement | null = null;
   let leftScrollEl = $state<HTMLElement | null>(null);
   let hasNativeBridge = $state(false);
-  let scrollAnimId: number | null = null;
+
+  const MOVIE_EST_ROW_PX = 148;
+  const movieCols = $derived(Math.max(4, Math.min(8, mediaStore.uiPrefs.grid_columns || 6)));
+  const movieTotalRows = $derived(Math.ceil(movies.length / movieCols));
+  const movieWinStartRow = $derived(Math.max(0, movieAnchorRow - 3));
+  const movieWinEndRow = $derived(Math.min(movieTotalRows, movieAnchorRow + 7));
+  const visibleMovies = $derived.by(() => {
+    const startIdx = movieWinStartRow * movieCols;
+    const endIdx = Math.min(movies.length, movieWinEndRow * movieCols);
+    return movies.slice(startIdx, endIdx).map((m, offset) => ({ item: m, idx: startIdx + offset }));
+  });
+  const movieTopSpacerPx = $derived(movieWinStartRow * MOVIE_EST_ROW_PX);
+  const movieBottomSpacerPx = $derived(Math.max(0, movieTotalRows - movieWinEndRow) * MOVIE_EST_ROW_PX);
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
+
+  function setFocusedImmediate(cand: PreviewCandidate | null) {
+    if (previewDebounceTimer !== null) {
+      window.clearTimeout(previewDebounceTimer);
+      previewDebounceTimer = null;
+    }
+    selectedKey = cand?.key || '';
+    focusedItem = cand;
+  }
+
+  function scheduleFocusedItem(cand: PreviewCandidate) {
+    selectedKey = cand.key;
+    if (previewDebounceTimer !== null) {
+      window.clearTimeout(previewDebounceTimer);
+    }
+    // Short 110ms dwell debounce keeps rapid D-pad scrolling at 60fps with zero preview churn
+    previewDebounceTimer = window.setTimeout(() => {
+      previewDebounceTimer = null;
+      focusedItem = cand;
+    }, 110);
+  }
 
   const visibleTVGenres = $derived(discoverKind === 'tv' ? allTVGenres : allMovieGenres);
   const quickTVGenres = $derived.by<{ id: number; name: string; count?: number }[]>(() => {
@@ -180,44 +228,21 @@
     };
   }
 
-  function smoothScrollContainerToCenter(container: HTMLElement, target: HTMLElement) {
-    if (scrollAnimId !== null) {
-      window.cancelAnimationFrame(scrollAnimId);
-      scrollAnimId = null;
-    }
+  function scrollContainerToCenter(container: HTMLElement, target: HTMLElement, rapid = false) {
     const cRect = container.getBoundingClientRect();
     const tRect = target.getBoundingClientRect();
     const startTop = container.scrollTop;
     const targetCenter = startTop + (tRect.top - cRect.top) + tRect.height / 2;
     const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
     const desiredTop = Math.max(0, Math.min(maxScroll, targetCenter - container.clientHeight * 0.46));
-    const delta = desiredTop - startTop;
-    if (Math.abs(delta) < 2) return;
-
-    const duration = 175;
-    const startTime = performance.now();
-    const step = (now: number) => {
-      const elapsed = now - startTime;
-      const t = Math.min(1, elapsed / duration);
-      const eased = 1 - Math.pow(1 - t, 3);
-      container.scrollTop = startTop + delta * eased;
-      if (t < 1) {
-        scrollAnimId = window.requestAnimationFrame(step);
-      } else {
-        scrollAnimId = null;
-      }
-    };
-    scrollAnimId = window.requestAnimationFrame(step);
+    if (Math.abs(desiredTop - startTop) < 4) return;
+    container.scrollTo({ top: desiredTop, behavior: rapid ? 'auto' : 'smooth' });
   }
 
   function scrollExpandedToTop() {
-    if (scrollAnimId !== null) {
-      window.cancelAnimationFrame(scrollAnimId);
-      scrollAnimId = null;
-    }
     const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
     if (expScroll) {
-      expScroll.scrollTo({ top: 0, behavior: 'smooth' });
+      expScroll.scrollTo({ top: 0, behavior: 'auto' });
     }
   }
 
@@ -232,7 +257,7 @@
 
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
     lastFocusedTileEl = (ev?.currentTarget as HTMLElement | null) || (document.activeElement as HTMLElement | null);
-    focusedItem = cand;
+    setFocusedImmediate(cand);
     expandedItem = cand;
     queueMicrotask(() => {
       scrollExpandedToTop();
@@ -240,6 +265,93 @@
         document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
         document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
       primary?.focus({ preventScroll: true });
+    });
+  }
+
+  async function selectActorFilter(actor: CastMember) {
+    expandedItem = null;
+    const cacheKey = `tv:${actor.id || 0}:${actor.name.toLowerCase()}`;
+    const cached = discoverCache.getPerson(cacheKey);
+    if (cached) {
+      const d = cached.data;
+      actorFilter = {
+        actor: {
+          id: d.person.id || actor.id,
+          name: d.person.name || actor.name,
+          profile_url: d.person.profile_url || actor.profile_url
+        },
+        loading: false,
+        libraryMovies: d.library_movies || [],
+        libraryShows: d.library_shows || [],
+        discoverItems: d.discover_items || []
+      };
+      leftScrollEl?.scrollTo({ top: 0 });
+      if (d.library_movies?.length) setFocusedImmediate(fromMovie(d.library_movies[0]));
+      else if (d.library_shows?.length) setFocusedImmediate(fromShow(d.library_shows[0]));
+      else if (d.discover_items?.length) setFocusedImmediate(fromDiscover(d.discover_items[0]));
+      queueMicrotask(() => {
+        const first =
+          leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
+          leftScrollEl?.querySelector<HTMLElement>('[data-tv-focusable]');
+        first?.focus({ preventScroll: true });
+      });
+      if (!cached.stale) return;
+    } else {
+      actorFilter = {
+        actor,
+        loading: true,
+        libraryMovies: [],
+        libraryShows: [],
+        discoverItems: []
+      };
+      leftScrollEl?.scrollTo({ top: 0 });
+      queueMicrotask(() => {
+        leftScrollEl?.querySelector<HTMLElement>('[data-tv-actor-clear]')?.focus({ preventScroll: true });
+      });
+    }
+
+    try {
+      const qs = new URLSearchParams();
+      if (actor.id && actor.id > 0) qs.set('id', String(actor.id));
+      if (actor.name) qs.set('name', actor.name);
+      const res = await tvFetch<PersonCreditsResponse>(`/api/discover/person?${qs.toString()}`);
+      discoverCache.setPerson(cacheKey, res);
+      if (!actorFilter || actorFilter.actor.name.toLowerCase() !== actor.name.toLowerCase()) return;
+      actorFilter = {
+        actor: {
+          id: res.person.id || actor.id,
+          name: res.person.name || actor.name,
+          profile_url: res.person.profile_url || actor.profile_url
+        },
+        loading: false,
+        libraryMovies: res.library_movies || [],
+        libraryShows: res.library_shows || [],
+        discoverItems: res.discover_items || []
+      };
+      if (res.library_movies?.length) setFocusedImmediate(fromMovie(res.library_movies[0]));
+      else if (res.library_shows?.length) setFocusedImmediate(fromShow(res.library_shows[0]));
+      else if (res.discover_items?.length) setFocusedImmediate(fromDiscover(res.discover_items[0]));
+      queueMicrotask(() => {
+        const first =
+          leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
+          leftScrollEl?.querySelector<HTMLElement>('[data-tv-actor-clear]');
+        first?.focus({ preventScroll: true });
+      });
+    } catch {
+      if (actorFilter) actorFilter = { ...actorFilter, loading: false };
+    }
+  }
+
+  function clearActorFilter() {
+    actorFilter = null;
+    leftScrollEl?.scrollTo({ top: 0 });
+    queueMicrotask(() => {
+      if (lastFocusedTileEl && document.contains(lastFocusedTileEl)) {
+        lastFocusedTileEl.focus({ preventScroll: true });
+      } else {
+        const first = leftScrollEl?.querySelector<HTMLElement>('[data-tv-focusable]');
+        (first || getActiveTopNavEl())?.focus({ preventScroll: true });
+      }
     });
   }
 
@@ -262,7 +374,7 @@
       if (lastFocusedTileEl && document.contains(lastFocusedTileEl)) {
         lastFocusedTileEl.focus({ preventScroll: true });
         if (leftScrollEl && leftScrollEl.contains(lastFocusedTileEl)) {
-          smoothScrollContainerToCenter(leftScrollEl, lastFocusedTileEl);
+          scrollContainerToCenter(leftScrollEl, lastFocusedTileEl, true);
         }
       }
     });
@@ -424,8 +536,61 @@
     void startPairing();
   }
 
+  function hydrateSnapshotFromCache() {
+    try {
+      const raw = localStorage.getItem(TV_CACHE_STORAGE_KEY);
+      if (!raw) return;
+      const snap = JSON.parse(raw) as {
+        savedAt: number;
+        continueWatching?: ContinueWatchingItem[];
+        topRated?: CinemaLibraryItem[];
+        genreRows?: GenreLibraryRow[];
+        movies?: CinemaLibraryItem[];
+        shows?: TVShowGroup[];
+      };
+      if (!snap || Date.now() - (snap.savedAt || 0) > 24 * 60 * 60 * 1000) return;
+      if (snap.continueWatching) continueWatching = snap.continueWatching;
+      if (snap.topRated) topRated = snap.topRated;
+      if (snap.genreRows) genreRows = snap.genreRows;
+      if (snap.movies) movies = snap.movies;
+      if (snap.shows) shows = snap.shows;
+      if (!focusedItem) {
+        if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
+        else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
+        else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
+      }
+    } catch {
+      // ignore corrupted/quota localStorage
+    }
+  }
+
+  function persistSnapshotToCache() {
+    try {
+      // Keep snapshot compact (~400KB) so localStorage stays fast and well under 5MB quota
+      const compactMovie = (m: CinemaLibraryItem): CinemaLibraryItem => ({
+        ...m,
+        cast: undefined,
+        similar: undefined
+      });
+      localStorage.setItem(
+        TV_CACHE_STORAGE_KEY,
+        JSON.stringify({
+          savedAt: Date.now(),
+          continueWatching,
+          topRated: topRated.slice(0, 18).map(compactMovie),
+          genreRows: genreRows.map((gr) => ({ genre: gr.genre, items: gr.items.slice(0, 12).map(compactMovie) })),
+          movies: movies.map(compactMovie),
+          shows: shows.map((sh) => ({ ...sh, cast: undefined, similar: undefined }))
+        })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }
+
   async function loadHomeAndLibrary() {
-    loadingContent = true;
+    const hadData = movies.length > 0 || shows.length > 0;
+    if (!hadData) loadingContent = true;
     try {
       const [homeRes, libRes] = await Promise.all([
         tvFetch<{
@@ -440,10 +605,11 @@
       genreRows = homeRes.genre_rows || [];
       movies = libRes.movies || [];
       shows = libRes.shows || [];
+      persistSnapshotToCache();
       if (!focusedItem) {
-        if (continueWatching.length > 0) focusedItem = fromMovie(continueWatching[0].item);
-        else if (movies.length > 0) focusedItem = fromMovie(movies[0]);
-        else if (shows.length > 0) focusedItem = fromShow(shows[0]);
+        if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
+        else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
+        else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
       }
     } catch {
       // handled in tvFetch
@@ -501,9 +667,10 @@
   }
 
   async function loadAllTabs() {
+    hydrateSnapshotFromCache();
+    focusTopNav();
     await mediaStore.refreshUIPrefs(tvToken);
     await Promise.all([loadHomeAndLibrary(), loadDiscoverMeta(), loadDiscover()]);
-    focusTopNav();
   }
 
   function getActiveTopNavEl(): HTMLElement | null {
@@ -520,7 +687,8 @@
   }
 
   function isFocusableVisible(el: HTMLElement): boolean {
-    return el.offsetParent !== null && !el.hasAttribute('disabled');
+    // Inactive tabs are unmounted by Svelte, so avoiding el.offsetParent eliminates 100+ forced reflows per keypress!
+    return !el.hasAttribute('disabled');
   }
 
   function getFocusableIn(root: ParentNode | null): HTMLElement[] {
@@ -530,17 +698,17 @@
     );
   }
 
-  function focusTVElement(el: HTMLElement | null) {
+  function focusTVElement(el: HTMLElement | null, rapid = false) {
     if (!el) return;
     el.focus({ preventScroll: true });
     if (el.closest('[data-tv-expanded-top-row]')) {
       scrollExpandedToTop();
     } else if (leftScrollEl && leftScrollEl.contains(el)) {
-      smoothScrollContainerToCenter(leftScrollEl, el);
+      scrollContainerToCenter(leftScrollEl, el, rapid);
     } else {
       const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
       if (expScroll && expScroll.contains(el)) {
-        smoothScrollContainerToCenter(expScroll, el);
+        scrollContainerToCenter(expScroll, el, rapid);
       }
       const targetStrip = el.closest<HTMLElement>('[data-tv-horiz-strip]');
       if (targetStrip) {
@@ -549,12 +717,35 @@
     }
   }
 
-  function getGridColumnCount(grid: HTMLElement, tiles: HTMLElement[]): number {
-    const tpl = window.getComputedStyle(grid).gridTemplateColumns;
-    if (tpl && tpl !== 'none') {
-      const cols = tpl.trim().split(/\s+/).filter(Boolean).length;
-      if (cols >= 1) return cols;
+  function focusVirtualizedMovieIndex(nextIdx: number, rapid: boolean) {
+    if (movies.length === 0) return;
+    const clamped = Math.max(0, Math.min(movies.length - 1, nextIdx));
+    const targetRow = Math.floor(clamped / movieCols);
+    if (Math.abs(targetRow - movieAnchorRow) >= 2) {
+      movieAnchorRow = targetRow;
     }
+    const tryFocus = () => {
+      const el = leftScrollEl?.querySelector<HTMLElement>(`[data-movie-idx="${clamped}"]`);
+      if (el) {
+        focusTVElement(el, rapid);
+        return true;
+      }
+      return false;
+    };
+    if (!tryFocus()) {
+      movieAnchorRow = targetRow;
+      requestAnimationFrame(() => {
+        tryFocus();
+      });
+    }
+  }
+
+  function getGridColumnCount(grid: HTMLElement, tiles: HTMLElement[]): number {
+    if (grid.hasAttribute('data-tv-virtual-movies')) {
+      return movieCols;
+    }
+    const prefsCols = mediaStore.uiPrefs.grid_columns || 6;
+    if (prefsCols >= 4 && prefsCols <= 8) return prefsCols;
     if (tiles.length >= 2) {
       const firstTop = tiles[0].getBoundingClientRect().top;
       let count = 1;
@@ -564,14 +755,14 @@
       }
       if (count >= 1) return count;
     }
-    return Math.max(1, mediaStore.uiPrefs.grid_columns || 5);
+    return 6;
   }
 
   function getLeftScrollZones(): HTMLElement[] {
     if (!leftScrollEl) return [];
     return Array.from(
-      leftScrollEl.querySelectorAll<HTMLElement>('.tv-filters, .tv-genre-row, .cinema-grid')
-    ).filter((zone) => getFocusableIn(zone).length > 0);
+      leftScrollEl.querySelectorAll<HTMLElement>('.tv-actor-banner, .tv-filters, .tv-genre-row, .cinema-grid')
+    ).filter((zone) => zone.querySelector('[data-tv-focusable]:not([disabled])') !== null);
   }
 
   function pickClosestInVisualBand(
@@ -687,10 +878,11 @@
     focusTVElement(best);
   }
 
-  // Exact 3-level Chromecast / Android TV Back-Button Hierarchy:
+  // Exact Chromecast / Android TV Back-Button Hierarchy:
   // 1. If Video Player / Expanded Details / Settings Drawer / More Genres Popover is open -> close & restore focus ("handled")
-  // 2. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
-  // 3. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
+  // 2. If Actor Filter view is active -> clear actor filter & restore previous catalog ("handled")
+  // 3. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
+  // 4. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
     if (moreGenresOpen) {
       closeMoreGenresModal();
@@ -702,6 +894,10 @@
     }
     if (playingItemId || expandedItem) {
       closeModalAndRestoreFocus();
+      return 'handled';
+    }
+    if (actorFilter) {
+      clearActorFilter();
       return 'handled';
     }
     const active = document.activeElement as HTMLElement | null;
@@ -745,6 +941,9 @@
       return;
     }
     const key = e.key;
+    const nowMs = performance.now();
+    const rapid = nowMs - lastNavKeyMs < 150;
+    lastNavKeyMs = nowMs;
     exitPromptVisible = false;
     e.preventDefault();
 
@@ -884,6 +1083,37 @@
     // 4. Poster Grid Zone (.cinema-grid inside .tv-left-scroll)
     const grid = active?.closest<HTMLElement>('.cinema-grid');
     if (grid && active) {
+      // O(1) virtualized Movies tab navigation (never scans 609 DOM tiles!)
+      if (grid.hasAttribute('data-tv-virtual-movies')) {
+        const idx = Number(active.getAttribute('data-movie-idx') ?? '-1');
+        if (idx >= 0) {
+          if (key === 'ArrowRight') {
+            if (idx + 1 < movies.length) focusVirtualizedMovieIndex(idx + 1, rapid);
+            return;
+          }
+          if (key === 'ArrowLeft') {
+            if (idx - 1 >= 0) focusVirtualizedMovieIndex(idx - 1, rapid);
+            return;
+          }
+          if (key === 'ArrowDown') {
+            const curRow = Math.floor(idx / movieCols);
+            const lastRow = Math.floor((movies.length - 1) / movieCols);
+            if (idx + movieCols < movies.length) focusVirtualizedMovieIndex(idx + movieCols, rapid);
+            else if (curRow < lastRow && idx < movies.length - 1) focusVirtualizedMovieIndex(movies.length - 1, rapid);
+            return;
+          }
+          if (key === 'ArrowUp') {
+            if (idx - movieCols >= 0) {
+              focusVirtualizedMovieIndex(idx - movieCols, rapid);
+            } else {
+              const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+              focusTVElement(toastFirst || getActiveTopNavEl(), rapid);
+            }
+            return;
+          }
+        }
+      }
+
       const tiles = getFocusableIn(grid);
       const idx = tiles.indexOf(active);
       if (idx < 0) return;
@@ -893,11 +1123,11 @@
 
       if (key === 'ArrowRight') {
         if (idx + 1 < tiles.length) {
-          focusTVElement(tiles[idx + 1]);
+          focusTVElement(tiles[idx + 1], rapid);
         } else if (zIdx >= 0 && zIdx + 1 < zones.length) {
           const nextZone = zones[zIdx + 1];
           if (nextZone.classList.contains('cinema-grid')) {
-            focusTVElement(getFocusableIn(nextZone)[0] || null);
+            focusTVElement(getFocusableIn(nextZone)[0] || null, rapid);
           }
         }
         return;
@@ -905,12 +1135,12 @@
 
       if (key === 'ArrowLeft') {
         if (idx - 1 >= 0) {
-          focusTVElement(tiles[idx - 1]);
+          focusTVElement(tiles[idx - 1], rapid);
         } else if (zIdx > 0) {
           const prevZone = zones[zIdx - 1];
           if (prevZone.classList.contains('cinema-grid')) {
             const prevTiles = getFocusableIn(prevZone);
-            focusTVElement(prevTiles[prevTiles.length - 1] || null);
+            focusTVElement(prevTiles[prevTiles.length - 1] || null, rapid);
           }
         }
         return;
@@ -920,18 +1150,18 @@
         const curRow = Math.floor(idx / cols);
         const lastRow = Math.floor((tiles.length - 1) / cols);
         if (idx + cols < tiles.length) {
-          focusTVElement(tiles[idx + cols]);
+          focusTVElement(tiles[idx + cols], rapid);
         } else if (curRow < lastRow && idx < tiles.length - 1) {
-          focusTVElement(tiles[tiles.length - 1]);
+          focusTVElement(tiles[tiles.length - 1], rapid);
         } else if (zIdx >= 0 && zIdx + 1 < zones.length) {
-          focusTVElement(getFocusableIn(zones[zIdx + 1])[0] || null);
+          focusTVElement(getFocusableIn(zones[zIdx + 1])[0] || null, rapid);
         }
         return;
       }
 
       if (key === 'ArrowUp') {
         if (idx - cols >= 0) {
-          focusTVElement(tiles[idx - cols]);
+          focusTVElement(tiles[idx - cols], rapid);
         } else if (zIdx > 0) {
           const prevZone = zones[zIdx - 1];
           const prevItems = getFocusableIn(prevZone);
@@ -939,22 +1169,22 @@
             const prevCols = getGridColumnCount(prevZone, prevItems);
             const prevLastRowStart = Math.floor((prevItems.length - 1) / prevCols) * prevCols;
             const col = idx % cols;
-            focusTVElement(prevItems[Math.min(prevLastRowStart + col, prevItems.length - 1)] || null);
+            focusTVElement(prevItems[Math.min(prevLastRowStart + col, prevItems.length - 1)] || null, rapid);
           } else {
             const aRect = active.getBoundingClientRect();
             const ax = aRect.left + aRect.width / 2;
-            focusTVElement(pickClosestInVisualBand(prevItems, ax, true));
+            focusTVElement(pickClosestInVisualBand(prevItems, ax, true), rapid);
           }
         } else {
           const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
-          focusTVElement(toastFirst || getActiveTopNavEl());
+          focusTVElement(toastFirst || getActiveTopNavEl(), rapid);
         }
         return;
       }
     }
 
-    // 5. Horizontal Chip / Filter / Genre Rows (.tv-filters, .tv-genre-row, [data-tv-row])
-    const horizRow = active?.closest<HTMLElement>('.tv-filters, .tv-genre-row, [data-tv-row]');
+    // 5. Horizontal Chip / Filter / Genre / Actor Banner Rows (.tv-actor-banner, .tv-filters, .tv-genre-row, [data-tv-row])
+    const horizRow = active?.closest<HTMLElement>('.tv-actor-banner, .tv-filters, .tv-genre-row, [data-tv-row]');
     if (horizRow && active) {
       const rowItems = getFocusableIn(horizRow);
       const idx = rowItems.indexOf(active);
@@ -1065,9 +1295,9 @@
     void bootstrapTV();
     return () => {
       delete (window as unknown as { MediaTVHandleBack?: () => 'handled' | 'exit' }).MediaTVHandleBack;
-      if (scrollAnimId !== null) {
-        window.cancelAnimationFrame(scrollAnimId);
-        scrollAnimId = null;
+      if (previewDebounceTimer !== null) {
+        window.clearTimeout(previewDebounceTimer);
+        previewDebounceTimer = null;
       }
       stopPolling();
       if (sseSource) sseSource.close();
@@ -1113,15 +1343,16 @@
         <button
           type="button"
           class="tv-nav-tab"
-          class:active={activeTab === 'home'}
+          class:active={activeTab === 'home' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
           onclick={() => {
+            actorFilter = null;
             expandedItem = null;
             activeTab = 'home';
             leftScrollEl?.scrollTo({ top: 0 });
-            if (continueWatching.length > 0) focusedItem = fromMovie(continueWatching[0].item);
-            else if (movies.length > 0) focusedItem = fromMovie(movies[0]);
+            if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
+            else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
           }}
         >
           Home
@@ -1129,14 +1360,15 @@
         <button
           type="button"
           class="tv-nav-tab"
-          class:active={activeTab === 'tv'}
+          class:active={activeTab === 'tv' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
           onclick={() => {
+            actorFilter = null;
             expandedItem = null;
             activeTab = 'tv';
             leftScrollEl?.scrollTo({ top: 0 });
-            if (shows.length > 0) focusedItem = fromShow(shows[0]);
+            if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
           }}
         >
           TV
@@ -1144,14 +1376,16 @@
         <button
           type="button"
           class="tv-nav-tab"
-          class:active={activeTab === 'movies'}
+          class:active={activeTab === 'movies' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
           onclick={() => {
+            actorFilter = null;
             expandedItem = null;
+            movieAnchorRow = 0;
             activeTab = 'movies';
             leftScrollEl?.scrollTo({ top: 0 });
-            if (movies.length > 0) focusedItem = fromMovie(movies[0]);
+            if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
           }}
         >
           Movies
@@ -1159,15 +1393,16 @@
         <button
           type="button"
           class="tv-nav-tab"
-          class:active={activeTab === 'discover'}
+          class:active={activeTab === 'discover' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
           onclick={() => {
+            actorFilter = null;
             expandedItem = null;
             activeTab = 'discover';
             leftScrollEl?.scrollTo({ top: 0 });
             if (discoverItems.length === 0) void loadDiscover();
-            else focusedItem = fromDiscover(discoverItems[0]);
+            else setFocusedImmediate(fromDiscover(discoverItems[0]));
           }}
         >
           Discover
@@ -1214,21 +1449,166 @@
       </div>
     {/if}
 
-    <!-- Locked 16:9 2/3-Left Independent Scroll + Permanent 1/3-Right Preview Pane (Expands Smoothly In-Place) -->
+    <!-- Locked 16:9 2/3-Left Independent Scroll + Permanent 1/3-Right Preview Pane (Expands to 3/4) -->
     <main class="tv-main">
       <div class="tv-split-body" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
         <div
           class="tv-left-scroll"
           class:tv-left-dimmed={Boolean(expandedItem)}
           bind:this={leftScrollEl}
-          onfocusin={(e) => {
-            const target = e.target as HTMLElement | null;
-            if (leftScrollEl && target && target.hasAttribute('data-tv-focusable')) {
-              smoothScrollContainerToCenter(leftScrollEl, target);
+          onscroll={() => {
+            if (activeTab === 'movies' && !actorFilter && leftScrollEl) {
+              const approxRow = Math.max(0, Math.floor(leftScrollEl.scrollTop / MOVIE_EST_ROW_PX));
+              if (Math.abs(approxRow - movieAnchorRow) >= 2) {
+                movieAnchorRow = approxRow;
+              }
             }
           }}
         >
-          {#if activeTab === 'home'}
+          {#if actorFilter}
+            <section class="tv-section">
+              <div class="tv-actor-banner">
+                <div class="tv-actor-banner-info">
+                  {#if actorFilter.actor.profile_url}
+                    <img
+                      src={tmdbImageUrl(actorFilter.actor.profile_url, 'w185', tvToken)}
+                      alt={actorFilter.actor.name}
+                      class="tv-actor-avatar"
+                      decoding="async"
+                    />
+                  {:else}
+                    <div class="tv-actor-avatar tv-actor-avatar-fb">
+                      {actorFilter.actor.name.slice(0, 2).toUpperCase()}
+                    </div>
+                  {/if}
+                  <div>
+                    <h2 style="margin:0;">{actorFilter.actor.name}</h2>
+                    <div style="font-size:0.78rem;color:#94a3b8;">
+                      {#if actorFilter.loading}
+                        Finding movies &amp; shows…
+                      {:else}
+                        {actorFilter.libraryMovies.length + actorFilter.libraryShows.length} in your library
+                        {#if actorFilter.discoverItems.length > 0}
+                          · {actorFilter.discoverItems.length} more on TMDB
+                        {/if}
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="tv-btn"
+                  data-tv-focusable
+                  data-tv-actor-clear
+                  onclick={clearActorFilter}
+                >
+                  Clear Filter
+                </button>
+              </div>
+            </section>
+
+            {#if actorFilter.loading}
+              <p class="tv-empty">Loading filmography for {actorFilter.actor.name}…</p>
+            {:else}
+              {#if actorFilter.libraryMovies.length > 0}
+                <section class="tv-section">
+                  <h2>Movies in Your Library ({actorFilter.libraryMovies.length})</h2>
+                  <div class="cinema-grid">
+                    {#each actorFilter.libraryMovies as m (m.id)}
+                      {@const cand = fromMovie(m)}
+                      <button
+                        type="button"
+                        class="tv-card"
+                        class:selected={selectedKey === cand.key}
+                        data-tv-focusable
+                        onfocus={() => scheduleFocusedItem(cand)}
+                        onmouseenter={() => scheduleFocusedItem(cand)}
+                        onclick={(e) => openTileDetails(cand, e)}
+                      >
+                        <div class="tv-poster">
+                          {#if m.poster_url}
+                            <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
+                          {:else}
+                            <div class="tv-poster-fallback">{m.title}</div>
+                          {/if}
+                          <span class="tv-badge">{m.height && m.height >= 2000 ? '4K' : 'HD'}{m.hdr ? ' HDR' : ''}</span>
+                        </div>
+                        <div class="tv-card-title">{m.title}</div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              {#if actorFilter.libraryShows.length > 0}
+                <section class="tv-section">
+                  <h2>TV Shows in Your Library ({actorFilter.libraryShows.length})</h2>
+                  <div class="cinema-grid">
+                    {#each actorFilter.libraryShows as sh (sh.key)}
+                      {@const cand = fromShow(sh)}
+                      <button
+                        type="button"
+                        class="tv-card"
+                        class:selected={selectedKey === cand.key}
+                        data-tv-focusable
+                        onfocus={() => scheduleFocusedItem(cand)}
+                        onmouseenter={() => scheduleFocusedItem(cand)}
+                        onclick={(e) => openTileDetails(cand, e)}
+                      >
+                        <div class="tv-poster">
+                          {#if sh.poster_url}
+                            <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
+                          {:else}
+                            <div class="tv-poster-fallback">{sh.title}</div>
+                          {/if}
+                          <span class="tv-badge">{sh.episode_count} ep</span>
+                        </div>
+                        <div class="tv-card-title">{sh.title}</div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              {#if actorFilter.discoverItems.length > 0}
+                <section class="tv-section">
+                  <h2>More Featuring {actorFilter.actor.name} ({actorFilter.discoverItems.length})</h2>
+                  <div class="cinema-grid">
+                    {#each actorFilter.discoverItems as item (`actor-${item.media_type}-${item.tmdb_id}`)}
+                      {@const st = localStatusMeta(item.local_status)}
+                      {@const cand = fromDiscover(item)}
+                      <button
+                        type="button"
+                        class="tv-card"
+                        class:selected={selectedKey === cand.key}
+                        data-tv-focusable
+                        onfocus={() => scheduleFocusedItem(cand)}
+                        onmouseenter={() => scheduleFocusedItem(cand)}
+                        onclick={(e) => openTileDetails(cand, e)}
+                      >
+                        <div class="tv-poster">
+                          {#if item.poster_url}
+                            <img src={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} loading="lazy" decoding="async" />
+                          {:else}
+                            <div class="tv-poster-fallback">{item.title}</div>
+                          {/if}
+                          {#if item.vote_average > 0}
+                            <span class="tv-badge">★ {item.vote_average.toFixed(1)}</span>
+                          {/if}
+                        </div>
+                        <div class="tv-card-title">{item.title}</div>
+                        <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+
+              {#if actorFilter.libraryMovies.length === 0 && actorFilter.libraryShows.length === 0 && actorFilter.discoverItems.length === 0}
+                <p class="tv-empty">No titles found for {actorFilter.actor.name}.</p>
+              {/if}
+            {/if}
+          {:else if activeTab === 'home'}
             {#if continueWatching.length > 0}
               <section class="tv-section">
                 <h2>Continue Watching</h2>
@@ -1238,15 +1618,15 @@
                     <button
                       type="button"
                       class="tv-card"
-                      class:selected={focusedItem?.key === cand.key}
+                      class:selected={selectedKey === cand.key}
                       data-tv-focusable
-                      onfocus={() => (focusedItem = cand)}
-                      onmouseenter={() => (focusedItem = cand)}
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
                       onclick={() => (playingItemId = cw.item.id)}
                     >
                       <div class="tv-poster">
                         {#if cw.item.poster_url}
-                          <img src={cw.item.poster_url} alt={cw.item.title} />
+                          <img src={tmdbImageUrl(cw.item.poster_url, 'w185', tvToken)} alt={cw.item.title} loading="lazy" decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{cw.item.title}</div>
                         {/if}
@@ -1272,15 +1652,15 @@
                     <button
                       type="button"
                       class="tv-card"
-                      class:selected={focusedItem?.key === cand.key}
+                      class:selected={selectedKey === cand.key}
                       data-tv-focusable
-                      onfocus={() => (focusedItem = cand)}
-                      onmouseenter={() => (focusedItem = cand)}
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
                         {#if m.poster_url}
-                          <img src={m.poster_url} alt={m.title} />
+                          <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
@@ -1304,15 +1684,15 @@
                     <button
                       type="button"
                       class="tv-card"
-                      class:selected={focusedItem?.key === cand.key}
+                      class:selected={selectedKey === cand.key}
                       data-tv-focusable
-                      onfocus={() => (focusedItem = cand)}
-                      onmouseenter={() => (focusedItem = cand)}
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
                         {#if sh.poster_url}
-                          <img src={sh.poster_url} alt={sh.title} />
+                          <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
@@ -1334,15 +1714,15 @@
                     <button
                       type="button"
                       class="tv-card"
-                      class:selected={focusedItem?.key === cand.key}
+                      class:selected={selectedKey === cand.key}
                       data-tv-focusable
-                      onfocus={() => (focusedItem = cand)}
-                      onmouseenter={() => (focusedItem = cand)}
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
                         {#if tr.poster_url}
-                          <img src={tr.poster_url} alt={tr.title} />
+                          <img src={tmdbImageUrl(tr.poster_url, 'w185', tvToken)} alt={tr.title} loading="lazy" decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{tr.title}</div>
                         {/if}
@@ -1366,15 +1746,15 @@
                     <button
                       type="button"
                       class="tv-card"
-                      class:selected={focusedItem?.key === cand.key}
+                      class:selected={selectedKey === cand.key}
                       data-tv-focusable
-                      onfocus={() => (focusedItem = cand)}
-                      onmouseenter={() => (focusedItem = cand)}
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
                       onclick={(e) => openTileDetails(cand, e)}
                     >
                       <div class="tv-poster">
                         {#if gi.poster_url}
-                          <img src={gi.poster_url} alt={gi.title} />
+                          <img src={tmdbImageUrl(gi.poster_url, 'w185', tvToken)} alt={gi.title} loading="lazy" decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{gi.title}</div>
                         {/if}
@@ -1394,15 +1774,15 @@
                   <button
                     type="button"
                     class="tv-card"
-                    class:selected={focusedItem?.key === cand.key}
+                    class:selected={selectedKey === cand.key}
                     data-tv-focusable
-                    onfocus={() => (focusedItem = cand)}
-                    onmouseenter={() => (focusedItem = cand)}
+                    onfocus={() => scheduleFocusedItem(cand)}
+                    onmouseenter={() => scheduleFocusedItem(cand)}
                     onclick={(e) => openTileDetails(cand, e)}
                   >
                     <div class="tv-poster">
                       {#if sh.poster_url}
-                        <img src={sh.poster_url} alt={sh.title} />
+                        <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{sh.title}</div>
                       {/if}
@@ -1416,21 +1796,30 @@
           {:else if activeTab === 'movies'}
             <section class="tv-section">
               <h2>Movie Library ({movies.length})</h2>
-              <div class="cinema-grid">
-                {#each movies as m (m.id)}
+              {#if movieTopSpacerPx > 0}
+                <div style="height:{movieTopSpacerPx}px;" aria-hidden="true"></div>
+              {/if}
+              <div class="cinema-grid" data-tv-virtual-movies>
+                {#each visibleMovies as entry (entry.item.id)}
+                  {@const m = entry.item}
                   {@const cand = fromMovie(m)}
                   <button
                     type="button"
                     class="tv-card"
-                    class:selected={focusedItem?.key === cand.key}
+                    class:selected={selectedKey === cand.key}
                     data-tv-focusable
-                    onfocus={() => (focusedItem = cand)}
-                    onmouseenter={() => (focusedItem = cand)}
+                    data-movie-idx={entry.idx}
+                    onfocus={() => {
+                      const r = Math.floor(entry.idx / movieCols);
+                      if (Math.abs(r - movieAnchorRow) >= 2) movieAnchorRow = r;
+                      scheduleFocusedItem(cand);
+                    }}
+                    onmouseenter={() => scheduleFocusedItem(cand)}
                     onclick={(e) => openTileDetails(cand, e)}
                   >
                     <div class="tv-poster">
                       {#if m.poster_url}
-                        <img src={m.poster_url} alt={m.title} />
+                        <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{m.title}</div>
                       {/if}
@@ -1440,6 +1829,9 @@
                   </button>
                 {/each}
               </div>
+              {#if movieBottomSpacerPx > 0}
+                <div style="height:{movieBottomSpacerPx}px;" aria-hidden="true"></div>
+              {/if}
             </section>
           {:else if activeTab === 'discover'}
             <section class="tv-section">
@@ -1578,15 +1970,15 @@
                   <button
                     type="button"
                     class="tv-card"
-                    class:selected={focusedItem?.key === cand.key}
+                    class:selected={selectedKey === cand.key}
                     data-tv-focusable
-                    onfocus={() => (focusedItem = cand)}
-                    onmouseenter={() => (focusedItem = cand)}
+                    onfocus={() => scheduleFocusedItem(cand)}
+                    onmouseenter={() => scheduleFocusedItem(cand)}
                     onclick={(e) => openTileDetails(cand, e)}
                   >
                     <div class="tv-poster">
                       {#if item.poster_url}
-                        <img src={item.poster_url} alt={item.title} />
+                        <img src={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} loading="lazy" decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{item.title}</div>
                       {/if}
@@ -1643,7 +2035,7 @@
             }}
             onMoreInfo={(it) => openTileDetails(it)}
             onSelectSimilar={(next) => {
-              focusedItem = next;
+              setFocusedImmediate(next);
               expandedItem = next;
               queueMicrotask(() => {
                 scrollExpandedToTop();
@@ -1653,6 +2045,7 @@
                 primary?.focus({ preventScroll: true });
               });
             }}
+            onSelectActor={(actor) => void selectActorFilter(actor)}
           />
         </div>
       </div>
@@ -1981,8 +2374,8 @@
   .tv-card:focus-visible {
     outline: none;
     border-color: #38bdf8;
-    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.45), 0 12px 28px rgba(0, 0, 0, 0.55);
-    transform: scale(1.04);
+    box-shadow: 0 0 0 2px #38bdf8;
+    transform: translate3d(0, 0, 0) scale(1.03);
   }
 
   .tv-main {
@@ -2015,17 +2408,17 @@
     display: flex;
     flex-direction: column;
     gap: 0.9rem;
-    transition: opacity 220ms ease;
+    transition: opacity 160ms ease;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
 
   .tv-left-dimmed {
-    opacity: 0.12;
+    opacity: 0.24;
     pointer-events: none;
   }
 
-  /* Permanent full-height 1/3 right pane — GPU-only opacity/transform expand (zero layout thrash while iframe decodes) */
+  /* Permanent full-height 1/3 right pane — expands cleanly to 3/4 (75%) across full grid container */
   .tv-right-pane {
     grid-column: 2;
     height: 100%;
@@ -2035,21 +2428,62 @@
   }
 
   .tv-right-pane.expanded {
+    grid-column: 1 / -1;
     position: absolute;
-    inset: 0;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: auto;
+    width: 75%;
     z-index: 25;
-    animation: tvExpandGPU 160ms ease-out;
+    animation: tvExpandGPU 150ms ease-out;
   }
 
   @keyframes tvExpandGPU {
     from {
-      opacity: 0.72;
-      transform: translate3d(20px, 0, 0) scale(0.985);
+      opacity: 0.85;
+      transform: translate3d(28px, 0, 0);
     }
     to {
       opacity: 1;
-      transform: translate3d(0, 0, 0) scale(1);
+      transform: translate3d(0, 0, 0);
     }
+  }
+
+  .tv-actor-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.65rem 0.85rem;
+    border-radius: 12px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(124, 58, 237, 0.45);
+  }
+
+  .tv-actor-banner-info {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+
+  .tv-actor-avatar {
+    width: 46px;
+    height: 46px;
+    border-radius: 999px;
+    object-fit: cover;
+    border: 2px solid rgba(124, 58, 237, 0.55);
+    flex-shrink: 0;
+  }
+
+  .tv-actor-avatar-fb {
+    display: grid;
+    place-items: center;
+    background: #1e293b;
+    color: #cbd5e1;
+    font-weight: 700;
+    font-size: 0.85rem;
   }
 
   .tv-section h2 {
@@ -2067,7 +2501,8 @@
     text-align: left;
     color: inherit;
     cursor: pointer;
-    transition: transform 130ms ease, border-color 130ms ease, box-shadow 130ms ease;
+    contain: layout style paint;
+    transition: transform 90ms ease-out, border-color 90ms ease-out;
   }
 
   .tv-card.selected {

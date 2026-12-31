@@ -40,6 +40,9 @@ RUN set -eux; \
     rm -f /tmp/platform-tools.zip; \
     ln -sf /opt/platform-tools/adb /usr/local/bin/adb; \
     adb version; \
+    curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux" -o /usr/local/bin/yt-dlp; \
+    chmod 0755 /usr/local/bin/yt-dlp; \
+    /usr/local/bin/yt-dlp --version; \
     rm -rf /var/lib/apt/lists/*; \
     mkdir -p /media /temp /data/adb; \
     groupadd -g 10001 media || true; \
