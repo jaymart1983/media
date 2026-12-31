@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -299,12 +300,17 @@ func (s *PostgresStore) PruneExpiredDiscoverCache(ctx context.Context) (int, err
 }
 
 func (s *PostgresStore) GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error) {
+	return s.GetUserSurfaceUIPrefs(ctx, userID, "web")
+}
+
+func (s *PostgresStore) GetUserSurfaceUIPrefs(ctx context.Context, userID, surface string) (*UserUIPrefs, error) {
+	surf := NormalizeUISurface(surface)
 	var p UserUIPrefs
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, autoplay_trailers, trailer_delay_sec, grid_columns, updated_at
+		SELECT user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id, updated_at
 		FROM core.user_ui_prefs
-		WHERE user_id = $1`, userID).Scan(
-		&p.UserID, &p.AutoplayTrailers, &p.TrailerDelaySec, &p.GridColumns, &p.UpdatedAt,
+		WHERE user_id = $1 AND surface = $2`, userID, surf).Scan(
+		&p.UserID, &p.Surface, &p.AutoplayTrailers, &p.TrailerDelaySec, &p.GridColumns, &p.ThemeID, &p.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -316,15 +322,20 @@ func (s *PostgresStore) GetUserUIPrefs(ctx context.Context, userID string) (*Use
 }
 
 func (s *PostgresStore) UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error {
+	prefs.Surface = NormalizeUISurface(prefs.Surface)
+	if strings.TrimSpace(prefs.ThemeID) == "" {
+		prefs.ThemeID = "midnight"
+	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO core.user_ui_prefs (user_id, autoplay_trailers, trailer_delay_sec, grid_columns)
-		VALUES ($1, $2, $3, $4)
-		ON CONFLICT (user_id) DO UPDATE SET
+		INSERT INTO core.user_ui_prefs (user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (user_id, surface) DO UPDATE SET
 			autoplay_trailers = EXCLUDED.autoplay_trailers,
 			trailer_delay_sec = EXCLUDED.trailer_delay_sec,
 			grid_columns = EXCLUDED.grid_columns,
+			theme_id = EXCLUDED.theme_id,
 			updated_at = now()
 		RETURNING updated_at`,
-		prefs.UserID, prefs.AutoplayTrailers, prefs.TrailerDelaySec, prefs.GridColumns,
+		prefs.UserID, prefs.Surface, prefs.AutoplayTrailers, prefs.TrailerDelaySec, prefs.GridColumns, prefs.ThemeID,
 	).Scan(&prefs.UpdatedAt)
 }

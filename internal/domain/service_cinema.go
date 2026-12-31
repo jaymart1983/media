@@ -690,40 +690,63 @@ func (s *Service) handleDiscoverPerson(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func surfaceFromReq(r *http.Request, explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return NormalizeUISurface(s)
+	}
+	if s := strings.TrimSpace(r.URL.Query().Get("surface")); s != "" {
+		return NormalizeUISurface(s)
+	}
+	if strings.HasPrefix(strings.TrimSpace(r.Header.Get("Authorization")), "Bearer ") {
+		return "tv"
+	}
+	return "web"
+}
+
+func defaultSurfaceUIPrefs(uid, surf string) *UserUIPrefs {
+	cols := 6
+	if surf == "mobile" {
+		cols = 4
+	}
+	return &UserUIPrefs{
+		UserID:           uid,
+		Surface:          surf,
+		AutoplayTrailers: true,
+		TrailerDelaySec:  5,
+		GridColumns:      cols,
+		ThemeID:          "midnight",
+	}
+}
+
 func (s *Service) handleGetUIPrefs(w http.ResponseWriter, r *http.Request) {
 	uid := userIDFromReq(r)
-	prefs, err := s.store.GetUserUIPrefs(r.Context(), uid)
+	surf := surfaceFromReq(r, "")
+	prefs, err := s.store.GetUserSurfaceUIPrefs(r.Context(), uid, surf)
 	if err != nil || prefs == nil {
-		prefs = &UserUIPrefs{
-			UserID:           uid,
-			AutoplayTrailers: true,
-			TrailerDelaySec:  5,
-			GridColumns:      6,
-		}
+		prefs = defaultSurfaceUIPrefs(uid, surf)
 	}
 	writeJSON(w, http.StatusOK, prefs)
 }
 
 func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		AutoplayTrailers *bool `json:"autoplay_trailers"`
-		TrailerDelaySec  *int  `json:"trailer_delay_sec"`
-		GridColumns      *int  `json:"grid_columns"`
+		Surface          string `json:"surface"`
+		AutoplayTrailers *bool  `json:"autoplay_trailers"`
+		TrailerDelaySec  *int   `json:"trailer_delay_sec"`
+		GridColumns      *int   `json:"grid_columns"`
+		ThemeID          string `json:"theme_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid UI prefs payload")
 		return
 	}
 	uid := userIDFromReq(r)
-	cur, err := s.store.GetUserUIPrefs(r.Context(), uid)
+	surf := surfaceFromReq(r, in.Surface)
+	cur, err := s.store.GetUserSurfaceUIPrefs(r.Context(), uid, surf)
 	if err != nil || cur == nil {
-		cur = &UserUIPrefs{
-			UserID:           uid,
-			AutoplayTrailers: true,
-			TrailerDelaySec:  5,
-			GridColumns:      6,
-		}
+		cur = defaultSurfaceUIPrefs(uid, surf)
 	}
+	cur.Surface = surf
 	if in.AutoplayTrailers != nil {
 		cur.AutoplayTrailers = *in.AutoplayTrailers
 	}
@@ -746,6 +769,9 @@ func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 			c = 8
 		}
 		cur.GridColumns = c
+	}
+	if t := strings.TrimSpace(in.ThemeID); t != "" && len(t) <= 40 {
+		cur.ThemeID = t
 	}
 	if err := s.store.UpsertUserUIPrefs(r.Context(), cur); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

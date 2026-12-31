@@ -190,6 +190,11 @@
         if (wp.android_tv_url || wp.web_url) return wp;
       }
     }
+    for (const wp of list) {
+      if (wp.category === 'flatrate' || wp.category === 'free' || wp.category === 'ads') {
+        return wp;
+      }
+    }
     return null;
   });
 
@@ -307,6 +312,17 @@
       window.open(wp.web_url, '_blank', 'noopener');
     } else if (wp.android_tv_url) {
       window.location.href = wp.android_tv_url;
+    } else {
+      const q = encodeURIComponent(title);
+      const n = (wp.name || '').toLowerCase();
+      if (n.includes('netflix')) window.open(`https://www.netflix.com/search?q=${q}`, '_blank', 'noopener');
+      else if (n.includes('disney')) window.open(`https://www.disneyplus.com/search`, '_blank', 'noopener');
+      else if (n.includes('hulu')) window.open(`https://www.hulu.com/search?q=${q}`, '_blank', 'noopener');
+      else if (n.includes('amazon') || n.includes('prime')) window.open(`https://www.amazon.com/s?k=${q}&i=instant-video`, '_blank', 'noopener');
+      else if (n.includes('max')) window.open(`https://play.max.com/search`, '_blank', 'noopener');
+      else if (n.includes('peacock')) window.open(`https://www.peacocktv.com/watch/search`, '_blank', 'noopener');
+      else if (n.includes('apple')) window.open(`https://tv.apple.com/search?term=${q}`, '_blank', 'noopener');
+      else window.open(`https://www.justwatch.com/us/search?q=${q}`, '_blank', 'noopener');
     }
   }
 
@@ -912,51 +928,83 @@
             {#if localPlayableId}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary"
+                class="mwap-btn mwap-btn-primary icon-combo-btn"
+                aria-label={playbackState.label}
+                title={playbackState.label}
                 data-tv-focusable
                 onclick={() => onPlayItem(localPlayableId, playbackState.startFromZero)}
               >
-                {playbackState.label}
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4" />
+                </svg>
               </button>
             {:else if integratedStreamProvider}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary"
+                class="mwap-btn mwap-btn-primary icon-combo-btn"
+                aria-label={`Play on ${integratedStreamProvider.name}`}
+                title={`Play on ${integratedStreamProvider.name}`}
                 data-tv-focusable
                 onclick={() => launchIntegratedApp(integratedStreamProvider)}
               >
-                ▶ Play on {integratedStreamProvider.name}
+                {#if integratedStreamProvider.logo_url}
+                  <img
+                    src={tmdbImageUrl(integratedStreamProvider.logo_url, 'w185', tvToken)}
+                    alt={integratedStreamProvider.name}
+                    class="btn-provider-icon"
+                  />
+                {/if}
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4" />
+                </svg>
               </button>
             {:else if nzbQualifiedCount > 0 && candidate.tmdb_id > 0}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary"
+                class="mwap-btn mwap-btn-primary icon-combo-btn"
+                aria-label="Download & Play"
+                title="Download & Play"
                 disabled={actionBusy}
                 data-tv-focusable
                 onclick={() => void startDownloadAndPlay()}
               >
-                {actionBusy ? 'Starting…' : '⬇▶ Download & Play'}
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4" />
+                </svg>
+                <span class="icon-pipe" aria-hidden="true">|</span>
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
               </button>
             {:else if candidate.tmdb_id > 0}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary"
+                class="mwap-btn icon-combo-btn"
+                class:mwap-btn-primary={!isMonitored}
+                aria-label={isMonitored ? 'Monitoring' : 'Monitor'}
+                title={isMonitored ? 'Monitoring' : 'Monitor'}
                 disabled={actionBusy}
                 data-tv-focusable
                 onclick={() => void applyWatchlistAction('monitor')}
               >
-                {isMonitored ? 'Monitoring' : 'Monitor'}
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
               </button>
             {/if}
           {/if}
 
-          <!-- Unified Eyeball Watchlist Icon (controls Save for Later | Monitor | Both everywhere — NO download icon) -->
+          <!-- Unified Eyeball Watchlist Icon -->
           {#if candidate.tmdb_id > 0}
             <button
               type="button"
               class="icon-action-btn"
               class:eye-active={currentEyeActive}
-              aria-label="Watchlist"
+              aria-label="Watchlist & Monitor"
               title="Save for Later / Monitor"
               disabled={actionBusy}
               data-tv-focusable
@@ -971,21 +1019,63 @@
         </div>
       </div>
 
-      <!-- Unified Eyeball Popover: Save for Later | Monitor | Both -->
+      <!-- Unified Eyeball Popover: Bookmark (Save for Later) | Download (Monitor) | Bookmark | Download (Both) -->
       {#if eyePopupOpen}
         <div class="watchlist-popover" role="menu" aria-label="Watchlist options">
-          <button type="button" class="mwap-btn" disabled={actionBusy} onclick={() => void applyWatchlistAction('save')}>
-            Save for Later
+          <button
+            type="button"
+            class="mwap-btn icon-combo-btn"
+            aria-label="Save for Later"
+            title="Save for Later"
+            disabled={actionBusy}
+            onclick={() => void applyWatchlistAction('save')}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+            </svg>
           </button>
-          <button type="button" class="mwap-btn" disabled={actionBusy} onclick={() => void applyWatchlistAction('monitor')}>
-            Monitor
+          <button
+            type="button"
+            class="mwap-btn icon-combo-btn"
+            aria-label="Monitor / Download"
+            title="Monitor / Download"
+            disabled={actionBusy}
+            onclick={() => void applyWatchlistAction('monitor')}
+          >
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
           </button>
-          <button type="button" class="mwap-btn mwap-btn-primary" disabled={actionBusy} onclick={() => void applyWatchlistAction('both')}>
-            Both
+          <button
+            type="button"
+            class="mwap-btn mwap-btn-primary icon-combo-btn"
+            aria-label="Save for Later & Monitor"
+            title="Save for Later & Monitor"
+            disabled={actionBusy}
+            onclick={() => void applyWatchlistAction('both')}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+            </svg>
+            <span class="icon-pipe" aria-hidden="true">|</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
           </button>
           {#if isMonitored}
-            <button type="button" class="mwap-btn" disabled={actionBusy} onclick={() => void stopMonitoring()}>
-              Stop Monitoring
+            <button
+              type="button"
+              class="mwap-btn icon-combo-btn"
+              aria-label="Stop Monitoring"
+              title="Stop Monitoring"
+              disabled={actionBusy}
+              onclick={() => void stopMonitoring()}
+            >
+              ✕
             </button>
           {/if}
         </div>
@@ -1520,6 +1610,30 @@
     background: rgba(124, 58, 237, 0.32);
     border-color: #a78bfa;
     color: #c4b5fd;
+  }
+
+  .icon-combo-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    min-width: 40px;
+    min-height: 38px;
+    padding: 0.4rem 0.65rem;
+  }
+
+  .icon-pipe {
+    opacity: 0.65;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .btn-provider-icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    object-fit: cover;
+    display: block;
   }
 
   .watchlist-popover {

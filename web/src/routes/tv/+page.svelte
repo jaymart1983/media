@@ -679,6 +679,8 @@
       if (hasAppSwitcher) {
         appRowFocused = true;
         setFocusedImmediate(null);
+      } else if (continueWatching.length > 0) {
+        setFocusedImmediate(fromContinueWatching(continueWatching[0]));
       } else if (homeUnwatchedItems.length > 0) {
         setFocusedImmediate(candidateFromHomeUnwatched(homeUnwatchedItems[0]));
       } else if (popularDiscover.length > 0) {
@@ -835,6 +837,7 @@
     } catch {
       // ignore storage errors
     }
+    void mediaStore.saveUIPrefs({ theme_id: id }, tvToken, 'tv');
   }
 
   const visibleTVGenres = $derived.by<Genre[]>(() => {
@@ -926,6 +929,36 @@
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
+    };
+  }
+
+  function fromContinueWatching(cw: ContinueWatchingItem): PreviewCandidate {
+    const m = cw.item;
+    return {
+      key: `cw:${m.id}`,
+      media_type: m.media_type,
+      tmdb_id: m.tmdb_id,
+      title: m.title,
+      year: m.year,
+      overview: m.overview,
+      poster_url: m.poster_url,
+      backdrop_url: m.backdrop_url,
+      vote_average: m.vote_average,
+      genres: m.genres,
+      trailer_key: m.trailer_key,
+      director: m.director,
+      cast: m.cast,
+      similar: m.similar,
+      local_status: 'in_library',
+      library_item_id: m.id,
+      height: m.height,
+      hdr: m.hdr,
+      video_codec: m.video_codec,
+      audio_codec: m.audio_codec,
+      audio_channels: m.audio_channels,
+      duration_sec: m.duration_sec,
+      watch_progress: cw.progress,
+      library_item: m
     };
   }
 
@@ -1755,7 +1788,10 @@
   async function loadAllTabs() {
     hydrateSnapshotFromCache();
     focusTopNav();
-    await mediaStore.refreshUIPrefs(tvToken);
+    const tvPrefs = await mediaStore.refreshUIPrefs(tvToken, 'tv');
+    if (tvPrefs.theme_id && CINEMA_THEMES.some((t) => t.id === tvPrefs.theme_id)) {
+      themeId = tvPrefs.theme_id;
+    }
     await Promise.all([loadHomeAndLibrary(), loadDiscoverMeta()]);
     void loadDiscover();
   }
@@ -3371,7 +3407,41 @@
               </section>
             {/if}
 
-            <!-- Optional My List Row (shows items added via "+ Add to List") -->
+            <!-- Row 1 (First Media Line on Home): Continue Watching -->
+            {#if continueWatching.length > 0}
+              <section class="tv-section tv-home-row-section">
+                <h2>Continue Watching</h2>
+                <div class="tv-home-strip tv-poster-strip" data-tv-horiz-strip data-tv-home-row="continue_watching">
+                  {#each continueWatching as cw (`home-cw-${cw.item.id}`)}
+                    {@const item = cw.item}
+                    {@const cand = fromContinueWatching(cw)}
+                    {@const pct = Math.min(100, Math.max(5, Math.round(cw.progress_pct || 0)))}
+                    <button
+                      type="button"
+                      class="tv-card tv-strip-card"
+                      class:selected={selectedKey === cand.key}
+                      data-tv-focusable
+                      onfocus={() => scheduleFocusedItem(cand)}
+                      onmouseenter={() => scheduleFocusedItem(cand)}
+                      onclick={(e) => openTileDetails(cand, e)}
+                    >
+                      <div class="tv-poster">
+                        {#if item.poster_url}
+                          <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                        {:else}
+                          <div class="tv-poster-fallback">{item.title}</div>
+                        {/if}
+                        <div class="tv-progress-bar">
+                          <div style="width:{pct}%;"></div>
+                        </div>
+                      </div>
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {/if}
+
+            <!-- Optional My List Row -->
             {#if myListItems.length > 0}
               <section class="tv-section tv-home-row-section">
                 <h2>My List ({myListItems.length})</h2>
@@ -4226,7 +4296,8 @@
               sessionTrailerAutoPlay = null;
               void mediaStore.saveUIPrefs(
                 { autoplay_trailers: !mediaStore.uiPrefs.autoplay_trailers },
-                tvToken
+                tvToken,
+                'tv'
               );
             }}
           >
@@ -4253,7 +4324,7 @@
                       class:active={mediaStore.uiPrefs.trailer_delay_sec === sec}
                       data-tv-focusable
                       onclick={() => {
-                        void mediaStore.saveUIPrefs({ trailer_delay_sec: sec }, tvToken);
+                        void mediaStore.saveUIPrefs({ trailer_delay_sec: sec }, tvToken, 'tv');
                         closeDelayDropdown();
                       }}
                     >
@@ -4376,7 +4447,7 @@
               class="tv-btn"
               class:tv-btn-primary={mediaStore.uiPrefs.grid_columns === cols}
               data-tv-focusable
-              onclick={() => mediaStore.setGridColumns(cols, tvToken)}
+              onclick={() => mediaStore.setGridColumns(cols, tvToken, 'tv')}
             >
               {cols}×
             </button>

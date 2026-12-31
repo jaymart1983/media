@@ -243,14 +243,12 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
         webView.setBackgroundColor(Color.parseColor("#05070D"))
-        webView.clearCache(true)
-        webView.clearHistory()
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            cacheMode = WebSettings.LOAD_NO_CACHE
+            cacheMode = WebSettings.LOAD_DEFAULT
             useWideViewPort = true
             loadWithOverviewMode = true
             userAgentString = "$userAgentString MediaTVHybrid/${BuildConfig.VERSION_NAME}"
@@ -277,11 +275,9 @@ class MainActivity : AppCompatActivity() {
     private fun launchTVMode(serverUrl: String) {
         setupContainer.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        webView.clearCache(true)
-        webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        webView.settings.cacheMode = WebSettings.LOAD_DEFAULT
         val noCacheHeaders = mapOf(
-            "Cache-Control" to "no-cache, no-store",
-            "Pragma" to "no-cache"
+            "Cache-Control" to "no-cache"
         )
         webView.loadUrl("$serverUrl/tv", noCacheHeaders)
         webView.requestFocus()
@@ -661,6 +657,20 @@ class MainActivity : AppCompatActivity() {
             itemId: String,
             tvToken: String
         ) {
+            playWithCover(streamUrl, title, resumeSec, headersJson, subtitlesJson, itemId, tvToken, "")
+        }
+
+        @JavascriptInterface
+        fun playWithCover(
+            streamUrl: String,
+            title: String,
+            resumeSec: Double,
+            headersJson: String,
+            subtitlesJson: String,
+            itemId: String,
+            tvToken: String,
+            coverUrl: String
+        ) {
             if (tvToken.isNotBlank()) {
                 prefs.edit().putString(KEY_TV_TOKEN, tvToken.trim()).apply()
             }
@@ -669,6 +679,7 @@ class MainActivity : AppCompatActivity() {
                 val intent = Intent(this@MainActivity, PlayerActivity::class.java).apply {
                     putExtra(PlayerActivity.EXTRA_STREAM_URL, streamUrl)
                     putExtra(PlayerActivity.EXTRA_TITLE, title)
+                    putExtra(PlayerActivity.EXTRA_COVER_URL, coverUrl)
                     putExtra(PlayerActivity.EXTRA_RESUME_SEC, resumeSec)
                     putExtra(PlayerActivity.EXTRA_HEADERS_JSON, headersJson)
                     putExtra(PlayerActivity.EXTRA_SUBTITLES_JSON, subtitlesJson)

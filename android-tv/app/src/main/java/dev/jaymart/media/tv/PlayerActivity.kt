@@ -1,21 +1,29 @@
 package dev.jaymart.media.tv
 
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.ui.PlayerView
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -31,17 +39,22 @@ class PlayerActivity : AppCompatActivity() {
 
     private lateinit var playerView: PlayerView
     private lateinit var titleBanner: TextView
+    private lateinit var splashContainer: FrameLayout
+    private lateinit var coverArtView: ImageView
+    private lateinit var loadingSpinner: ProgressBar
+    private lateinit var errorText: TextView
     private var player: ExoPlayer? = null
 
     private var serverUrl: String = ""
     private var itemId: String = ""
     private var tvToken: String = ""
+    private var firstFrameRendered: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     private val progressSyncRunnable = object : Runnable {
@@ -57,9 +70,14 @@ class PlayerActivity : AppCompatActivity() {
 
         playerView = findViewById(R.id.playerView)
         titleBanner = findViewById(R.id.playerTitleBanner)
+        splashContainer = findViewById(R.id.playerSplashContainer)
+        coverArtView = findViewById(R.id.playerCoverArt)
+        loadingSpinner = findViewById(R.id.playerLoadingSpinner)
+        errorText = findViewById(R.id.playerErrorText)
 
         val streamUrl = intent.getStringExtra(EXTRA_STREAM_URL).orEmpty()
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
+        val coverUrl = intent.getStringExtra(EXTRA_COVER_URL).orEmpty()
         val resumeSec = intent.getDoubleExtra(EXTRA_RESUME_SEC, 0.0)
         val headersJson = intent.getStringExtra(EXTRA_HEADERS_JSON).orEmpty()
         val subtitlesJson = intent.getStringExtra(EXTRA_SUBTITLES_JSON).orEmpty()
@@ -73,7 +91,48 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
 
+        if (coverUrl.isNotBlank()) {
+            loadCoverBitmap(coverUrl)
+        }
+
         initializePlayer(streamUrl, resumeSec, headersJson, subtitlesJson)
+    }
+
+    private fun loadCoverBitmap(coverUrl: String) {
+        ioExecutor.execute {
+            try {
+                val reqBuilder = Request.Builder().url(coverUrl)
+                if (tvToken.isNotBlank() && coverUrl.startsWith(serverUrl)) {
+                    reqBuilder.header("Authorization", "Bearer $tvToken")
+                }
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use
+                    val bytes = resp.body?.bytes() ?: return@use
+                    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                    var sample = 1
+                    while (opts.outWidth / sample > 960 || opts.outHeight / sample > 540) {
+                        sample *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts) ?: return@use
+                    mainHandler.post {
+                        if (!isFinishing && !isDestroyed && !firstFrameRendered) {
+                            coverArtView.setImageBitmap(bmp)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Non-fatal: spinner still shows cleanly on dark backdrop
+            }
+        }
+    }
+
+    private fun hideSplash() {
+        if (firstFrameRendered) return
+        firstFrameRendered = true
+        splashContainer.visibility = View.GONE
+        coverArtView.setImageDrawable(null)
     }
 
     private fun initializePlayer(
@@ -89,9 +148,24 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
+        // Memory-safe bounded buffer ceiling (24 MB max) prevents OutOfMemoryError on Chromecast HD
+        // during high-bitrate HLS/Direct Play movies while starting playback in 1.5s.
+        val loadControl = DefaultLoadControl.Builder()
+            .setAllocator(DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE))
+            .setBufferDurationsMs(
+                12_000,
+                25_000,
+                1_500,
+                3_000
+            )
+            .setTargetBufferBytes(24 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
         val exo = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
@@ -106,20 +180,35 @@ class PlayerActivity : AppCompatActivity() {
         }
         exo.playWhenReady = true
         exo.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hideSplash()
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_ENDED) {
+                if (playbackState == Player.STATE_READY && !firstFrameRendered) {
+                    // Fallback hide if audio-only or surface already ready
+                    mainHandler.postDelayed({ hideSplash() }, 250L)
+                } else if (playbackState == Player.STATE_ENDED) {
                     syncWatchProgress(forceCompleted = true)
                     finish()
                 }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                loadingSpinner.visibility = View.GONE
+                splashContainer.visibility = View.VISIBLE
+                errorText.text = error.localizedMessage ?: "Playback error (${error.errorCodeName})"
+                errorText.visibility = View.VISIBLE
             }
         })
         exo.prepare()
 
         player = exo
         playerView.player = exo
+        playerView.hideController()
         playerView.setControllerVisibilityListener(
             PlayerView.ControllerVisibilityListener { visibility ->
-                titleBanner.visibility = visibility
+                titleBanner.visibility = if (firstFrameRendered) visibility else View.GONE
             }
         )
         mainHandler.postDelayed(progressSyncRunnable, 15_000L)
@@ -253,6 +342,7 @@ class PlayerActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_STREAM_URL = "stream_url"
         const val EXTRA_TITLE = "title"
+        const val EXTRA_COVER_URL = "cover_url"
         const val EXTRA_RESUME_SEC = "resume_sec"
         const val EXTRA_HEADERS_JSON = "headers_json"
         const val EXTRA_SUBTITLES_JSON = "subtitles_json"

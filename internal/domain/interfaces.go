@@ -126,8 +126,9 @@ type Store interface {
 	UpsertDiscoverCache(ctx context.Context, entry *DiscoverCacheEntry) error
 	PruneExpiredDiscoverCache(ctx context.Context) (int, error)
 
-	// Phase 5 (PR #7): Persisted Cinema UI Preferences
+	// Phase 5 (PR #7): Persisted Cinema UI Preferences (per-surface: web | mobile | tv)
 	GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error)
+	GetUserSurfaceUIPrefs(ctx context.Context, userID, surface string) (*UserUIPrefs, error)
 	UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error
 
 	// Phase 6: Native Go Usenet Engine, Quality Profiles, Blocklist & TV Monitoring

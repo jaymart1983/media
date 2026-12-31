@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -256,10 +257,15 @@ func (m *MemoryStore) PruneExpiredDiscoverCache(_ context.Context) (int, error) 
 	return removed, nil
 }
 
-func (m *MemoryStore) GetUserUIPrefs(_ context.Context, userID string) (*UserUIPrefs, error) {
+func (m *MemoryStore) GetUserUIPrefs(ctx context.Context, userID string) (*UserUIPrefs, error) {
+	return m.GetUserSurfaceUIPrefs(ctx, userID, "web")
+}
+
+func (m *MemoryStore) GetUserSurfaceUIPrefs(_ context.Context, userID, surface string) (*UserUIPrefs, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if p, ok := m.uiPrefs[userID]; ok {
+	surf := NormalizeUISurface(surface)
+	if p, ok := m.uiPrefs[userID+":"+surf]; ok {
 		cp := p
 		return &cp, nil
 	}
@@ -269,7 +275,11 @@ func (m *MemoryStore) GetUserUIPrefs(_ context.Context, userID string) (*UserUIP
 func (m *MemoryStore) UpsertUserUIPrefs(_ context.Context, prefs *UserUIPrefs) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	prefs.Surface = NormalizeUISurface(prefs.Surface)
+	if strings.TrimSpace(prefs.ThemeID) == "" {
+		prefs.ThemeID = "midnight"
+	}
 	prefs.UpdatedAt = time.Now().UTC()
-	m.uiPrefs[prefs.UserID] = *prefs
+	m.uiPrefs[prefs.UserID+":"+prefs.Surface] = *prefs
 	return nil
 }

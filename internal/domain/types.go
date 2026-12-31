@@ -1,6 +1,9 @@
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // Local availability statuses computed natively from core.library_items, core.usenet_jobs, and core.watchlist_items.
 const (
@@ -760,13 +763,27 @@ type LibraryScanStatus struct {
 	LastError   string     `json:"last_error,omitempty"`
 }
 
-// UserUIPrefs stores persisted Cinema UI preferences shared across /tv, Web UI & PWA.
+// UserUIPrefs stores persisted Cinema UI preferences scoped per surface (web, mobile, tv).
 type UserUIPrefs struct {
 	UserID           string    `json:"user_id,omitempty"`
+	Surface          string    `json:"surface,omitempty"`
 	AutoplayTrailers bool      `json:"autoplay_trailers"`
 	TrailerDelaySec  int       `json:"trailer_delay_sec"`
 	GridColumns      int       `json:"grid_columns"`
+	ThemeID          string    `json:"theme_id,omitempty"`
 	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+}
+
+// NormalizeUISurface returns a canonical UI profile surface ("web", "mobile", or "tv").
+func NormalizeUISurface(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "tv":
+		return "tv"
+	case "mobile":
+		return "mobile"
+	default:
+		return "web"
+	}
 }
 
 // TrailerInfo is returned by GET /api/media/trailer (cached 30 days in core.discover_cache).

@@ -120,11 +120,23 @@ export interface TrailerStreamMeta {
   height?: number;
 }
 
+export type UISurface = 'web' | 'mobile' | 'tv';
+
 export interface UserUIPrefs {
   user_id?: string;
+  surface?: UISurface;
   autoplay_trailers: boolean;
   trailer_delay_sec: number;
   grid_columns: number;
+  theme_id?: string;
+}
+
+export function detectUISurface(tvToken = ''): UISurface {
+  if (tvToken) return 'tv';
+  if (typeof window === 'undefined') return 'web';
+  if (window.location.pathname.startsWith('/tv')) return 'tv';
+  if (isTouchOrCompactViewport()) return 'mobile';
+  return 'web';
 }
 
 export interface WatchProviderBadge {
@@ -859,9 +871,11 @@ class MediaStore {
   readyToast = $state<ReadyToast | null>(null);
   libraryScan = $state<LibraryScanStatus | null>(null);
   uiPrefs = $state<UserUIPrefs>({
+    surface: 'web',
     autoplay_trailers: true,
     trailer_delay_sec: 5,
-    grid_columns: 6
+    grid_columns: 6,
+    theme_id: 'midnight'
   });
 
   private hub: StreamHub | null = null;
@@ -870,13 +884,24 @@ class MediaStore {
   constructor() {
     if (typeof window !== 'undefined') {
       try {
-        const raw = window.localStorage.getItem('media.ui.prefs');
+        const surf = detectUISurface();
+        const raw = window.localStorage.getItem(`media.ui.prefs.${surf}`);
         if (raw) {
           const parsed = JSON.parse(raw) as Partial<UserUIPrefs>;
           this.uiPrefs = {
+            surface: surf,
             autoplay_trailers: parsed.autoplay_trailers ?? true,
             trailer_delay_sec: Math.min(30, Math.max(1, Number(parsed.trailer_delay_sec) || 5)),
-            grid_columns: Math.min(8, Math.max(4, Number(parsed.grid_columns) || 6))
+            grid_columns: Math.min(8, Math.max(4, Number(parsed.grid_columns) || (surf === 'mobile' ? 4 : 6))),
+            theme_id: parsed.theme_id || 'midnight'
+          };
+        } else {
+          this.uiPrefs = {
+            surface: surf,
+            autoplay_trailers: true,
+            trailer_delay_sec: 5,
+            grid_columns: surf === 'mobile' ? 4 : 6,
+            theme_id: 'midnight'
           };
         }
       } catch {
@@ -918,25 +943,29 @@ class MediaStore {
     }
   }
 
-  async refreshUIPrefs(tvToken = ''): Promise<UserUIPrefs> {
+  async refreshUIPrefs(tvToken = '', surface?: UISurface): Promise<UserUIPrefs> {
+    const surf = surface || detectUISurface(tvToken);
+    const qs = `?surface=${encodeURIComponent(surf)}`;
     try {
       let data: UserUIPrefs;
       if (tvToken) {
-        const res = await fetch('/api/ui-prefs', {
+        const res = await fetch(`/api/ui-prefs${qs}`, {
           headers: { Authorization: `Bearer ${tvToken}` }
         });
         if (!res.ok) return this.uiPrefs;
         data = (await res.json()) as UserUIPrefs;
       } else {
-        data = await apiFetch<UserUIPrefs>('/api/ui-prefs');
+        data = await apiFetch<UserUIPrefs>(`/api/ui-prefs${qs}`);
       }
       this.uiPrefs = {
+        surface: surf,
         autoplay_trailers: data.autoplay_trailers ?? true,
         trailer_delay_sec: Math.min(30, Math.max(1, Number(data.trailer_delay_sec) || 5)),
-        grid_columns: Math.min(8, Math.max(4, Number(data.grid_columns) || 6))
+        grid_columns: Math.min(8, Math.max(4, Number(data.grid_columns) || (surf === 'mobile' ? 4 : 6))),
+        theme_id: data.theme_id || this.uiPrefs.theme_id || 'midnight'
       };
       if (typeof window !== 'undefined') {
-        window.localStorage.setItem('media.ui.prefs', JSON.stringify(this.uiPrefs));
+        window.localStorage.setItem(`media.ui.prefs.${surf}`, JSON.stringify(this.uiPrefs));
       }
     } catch {
       // keep local defaults
@@ -944,25 +973,29 @@ class MediaStore {
     return this.uiPrefs;
   }
 
-  async saveUIPrefs(patch: Partial<UserUIPrefs>, tvToken = ''): Promise<UserUIPrefs> {
+  async saveUIPrefs(patch: Partial<UserUIPrefs>, tvToken = '', surface?: UISurface): Promise<UserUIPrefs> {
+    const surf = surface || patch.surface || detectUISurface(tvToken);
     const next: UserUIPrefs = {
+      surface: surf,
       autoplay_trailers: patch.autoplay_trailers ?? this.uiPrefs.autoplay_trailers,
       trailer_delay_sec: Math.min(30, Math.max(1, Number(patch.trailer_delay_sec ?? this.uiPrefs.trailer_delay_sec) || 5)),
-      grid_columns: Math.min(8, Math.max(4, Number(patch.grid_columns ?? this.uiPrefs.grid_columns) || 6))
+      grid_columns: Math.min(8, Math.max(4, Number(patch.grid_columns ?? this.uiPrefs.grid_columns) || 6)),
+      theme_id: patch.theme_id ?? this.uiPrefs.theme_id ?? 'midnight'
     };
     this.uiPrefs = next;
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem('media.ui.prefs', JSON.stringify(next));
+      window.localStorage.setItem(`media.ui.prefs.${surf}`, JSON.stringify(next));
     }
     try {
+      const qs = `?surface=${encodeURIComponent(surf)}`;
       if (tvToken) {
-        await fetch('/api/ui-prefs', {
+        await fetch(`/api/ui-prefs${qs}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tvToken}` },
           body: JSON.stringify(next)
         });
       } else {
-        await apiFetch<UserUIPrefs>('/api/ui-prefs', {
+        await apiFetch<UserUIPrefs>(`/api/ui-prefs${qs}`, {
           method: 'PUT',
           body: JSON.stringify(next)
         });
@@ -973,9 +1006,9 @@ class MediaStore {
     return next;
   }
 
-  setGridColumns(cols: number, tvToken = ''): void {
+  setGridColumns(cols: number, tvToken = '', surface?: UISurface): void {
     const clamped = Math.min(8, Math.max(4, Math.round(cols)));
-    void this.saveUIPrefs({ grid_columns: clamped }, tvToken);
+    void this.saveUIPrefs({ grid_columns: clamped }, tvToken, surface);
   }
 
   async refreshScanStatus(): Promise<LibraryScanStatus | null> {

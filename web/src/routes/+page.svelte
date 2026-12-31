@@ -12,6 +12,7 @@
     localStatusMeta,
     mediaStore,
     type CinemaLibraryItem,
+    type ContinueWatchingItem,
     type DiscoverItem,
     type DownloadActivity,
     type PreviewCandidate,
@@ -25,6 +26,7 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
 
+  let continueWatching = $state<ContinueWatchingItem[]>([]);
   let popularUnwatched = $state<CinemaLibraryItem[]>([]);
   let popularDiscover = $state<DiscoverItem[]>([]);
   let recentTV = $state<TVShowGroup[]>([]);
@@ -116,6 +118,36 @@
     return fromMovie(it);
   }
 
+  function fromContinueWatching(cw: ContinueWatchingItem): PreviewCandidate {
+    const it = cw.item;
+    return {
+      key: `cw:${it.id}`,
+      media_type: it.media_type,
+      tmdb_id: it.tmdb_id,
+      title: it.title,
+      year: it.year,
+      overview: it.overview,
+      poster_url: it.poster_url,
+      backdrop_url: it.backdrop_url,
+      vote_average: it.vote_average,
+      genres: it.genres,
+      trailer_key: it.trailer_key,
+      director: it.director,
+      cast: it.cast,
+      similar: it.similar,
+      local_status: 'in_library',
+      library_item_id: it.id,
+      height: it.height,
+      hdr: it.hdr,
+      video_codec: it.video_codec,
+      audio_codec: it.audio_codec,
+      audio_channels: it.audio_channels,
+      duration_sec: it.duration_sec,
+      watch_progress: cw.progress,
+      library_item: it
+    };
+  }
+
   function itemProgressPct(it: CinemaLibraryItem): number {
     const wp = it.watch_progress;
     if (!wp || wp.completed || wp.position_sec < 30) return 0;
@@ -128,6 +160,7 @@
     loading = true;
     try {
       const res = await apiFetch<{
+        continue_watching?: ContinueWatchingItem[];
         popular_unwatched?: CinemaLibraryItem[];
         popular_discover?: DiscoverItem[];
         recent_movies?: CinemaLibraryItem[];
@@ -135,6 +168,7 @@
         quick_picks?: DiscoverItem[];
         activities?: DownloadActivity[];
       }>('/api/home');
+      continueWatching = res.continue_watching || [];
       recentTV = res.recent_tv || [];
       popularUnwatched =
         res.popular_unwatched && res.popular_unwatched.length > 0
@@ -149,6 +183,7 @@
       if (focusedItem) {
         const curKey = focusedItem.key;
         const stillExists =
+          continueWatching.some((cw) => `cw:${cw.item.id}` === curKey) ||
           popularUnwatched.some((it) => candidateFromUnwatched(it).key === curKey) ||
           popularDiscover.some((d) => `disc:${d.media_type}:${d.tmdb_id}` === curKey);
         if (!stillExists) focusedItem = null;
@@ -295,9 +330,53 @@
   {/if}
 
   <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
-    <!-- Left Curated 2-Row Home (Full-width until a tile is clicked) -->
+    <!-- Left Curated Home Rows (Continue Watching FIRST -> Popular Unwatched -> Popular on Discover) -->
     <div style="display:flex;flex-direction:column;gap:1.5rem;min-width:0;">
-      {#if !loading && popularUnwatched.length === 0}
+      {#if continueWatching.length > 0}
+        <section style="display:flex;flex-direction:column;gap:0.65rem;">
+          <h2 style="margin:0;font-size:1.08rem;">Continue Watching</h2>
+          <div class="cinema-grid">
+            {#each continueWatching as cw (`cw-${cw.item.id}`)}
+              {@const item = cw.item}
+              {@const cand = fromContinueWatching(cw)}
+              {@const pct = Math.min(100, Math.max(5, Math.round(cw.progress_pct || 0)))}
+              <button
+                type="button"
+                class="cinema-tile"
+                class:selected={focusedItem?.key === cand.key}
+                onclick={() => selectTile(cand)}
+              >
+                <div class="poster-media">
+                  {#if item.poster_url}
+                    <img src={item.poster_url} alt={item.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{item.title}</div>
+                  {/if}
+                  <div class="poster-top-badges">
+                    <span class="poster-type">
+                      {#if item.media_type === 'tv' && item.season_number && item.episode_number}
+                        S{String(item.season_number).padStart(2, '0')}E{String(item.episode_number).padStart(2, '0')}
+                      {:else}
+                        {pct}%
+                      {/if}
+                    </span>
+                  </div>
+                  <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
+                    <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
+                  </div>
+                </div>
+                <div class="cinema-tile-title">{item.title}</div>
+                <div class="cinema-tile-meta">
+                  <span>{item.year || '—'}</span>
+                  <span>{pct}%</span>
+                </div>
+              </button>
+            {/each}
+          </div>
+        </section>
+      {/if}
+
+      {#if !loading && popularUnwatched.length === 0 && continueWatching.length === 0}
         <div class="mwap-card" style="padding:1.3rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:1rem;">
           <div>
             <h2 style="margin:0 0 0.25rem;font-size:1.05rem;">Your Cinema Library is ready to index</h2>

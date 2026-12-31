@@ -271,11 +271,9 @@
       <ThemePicker />
 
       <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
-        <div>
-          <strong style="font-size:0.95rem;">Trailer Auto-Play &amp; Grid Density (Synced to /tv &amp; Web/PWA)</strong>
-          <p style="margin:0.2rem 0 0;font-size:0.84rem;color:var(--text-muted);">
-            Stream YouTube trailers automatically in the 1/3 preview pane after dwelling on any tile.
-          </p>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <strong style="font-size:0.95rem;">Display &amp; Trailer Preferences</strong>
+          <span class="status-pill info" style="text-transform:capitalize;">{mediaStore.uiPrefs.surface || 'web'} Profile</span>
         </div>
 
         <label style="display:inline-flex;align-items:center;gap:0.55rem;font-size:0.9rem;cursor:pointer;">

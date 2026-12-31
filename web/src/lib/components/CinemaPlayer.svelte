@@ -13,6 +13,16 @@
       itemId?: string,
       tvToken?: string
     ) => void;
+    playWithCover?: (
+      streamUrl: string,
+      title: string,
+      resumeSec: number,
+      headersJson: string,
+      subtitlesJson: string,
+      itemId?: string,
+      tvToken?: string,
+      coverUrl?: string
+    ) => void;
     checkForUpdate?: () => void;
   }
 
@@ -60,6 +70,7 @@
   let playbackRate = $state(1);
 
   let playing = $state(false);
+  let videoHasFrame = $state(false);
   let currentTime = $state(0);
   let duration = $state(0);
   let muted = $state(false);
@@ -571,15 +582,29 @@
           itemH <= 1088 &&
           (vc === 'h264' || vc === 'avc' || vc === 'hevc' || vc === 'h265' || vc === '');
         const playUrl = absUrl(canNativeDirect ? data.direct_play_url : currentStreamURL());
-        bridge.play(
-          playUrl,
-          displayTitle(),
-          resumeSec,
-          headersJson,
-          subsJson,
-          data.item.id,
-          tvToken
-        );
+        const fullCover = splashCoverUrl ? absUrl(splashCoverUrl) : '';
+        if (typeof bridge.playWithCover === 'function') {
+          bridge.playWithCover(
+            playUrl,
+            displayTitle(),
+            resumeSec,
+            headersJson,
+            subsJson,
+            data.item.id,
+            tvToken,
+            fullCover
+          );
+        } else {
+          bridge.play(
+            playUrl,
+            displayTitle(),
+            resumeSec,
+            headersJson,
+            subsJson,
+            data.item.id,
+            tvToken
+          );
+        }
         nativeHandedOff = true;
         loading = false;
         return;
@@ -637,7 +662,7 @@
 <svelte:window onkeydown={handleKeydown} />
 
 {#if isNativeTVApp && !errorMsg}
-  <!-- Seamless full-bleed cover-art transition while native TV playback launches (ZERO ExoPlayer text/chrome!) -->
+  <!-- Instant full-bleed cover art + spinning wheel while native TV playback launches -->
   <div
     bind:this={containerEl}
     class="tv-launch-cover"
@@ -649,6 +674,9 @@
       <img src={splashCoverUrl} alt={titleHint || displayTitle()} class="tv-launch-cover-img" />
     {/if}
     <div class="tv-launch-cover-scrim"></div>
+    <div class="tv-launch-spinner-wrap" aria-live="polite">
+      <div class="cinema-spinner" aria-label="Loading"></div>
+    </div>
   </div>
 {:else}
 <div
@@ -700,7 +728,15 @@
 
   <div class="cinema-player-stage">
     {#if loading}
-      <div style="color:#cbd5e1;font-size:1rem;">Preparing cinema stream…</div>
+      <div class="stage-cover-splash">
+        {#if splashCoverUrl}
+          <img src={splashCoverUrl} alt={titleHint || displayTitle()} class="tv-launch-cover-img" />
+        {/if}
+        <div class="tv-launch-cover-scrim"></div>
+        <div class="tv-launch-spinner-wrap">
+          <div class="cinema-spinner" aria-label="Loading"></div>
+        </div>
+      </div>
     {:else if errorMsg}
       <div style="max-width:460px;text-align:center;color:#fca5a5;display:grid;gap:0.75rem;">
         <p style="margin:0;">{errorMsg}</p>
@@ -733,6 +769,11 @@
         playsinline
         crossorigin="anonymous"
         onclick={togglePlay}
+        onloadeddata={() => (videoHasFrame = true)}
+        onplaying={() => {
+          playing = true;
+          videoHasFrame = true;
+        }}
         onplay={() => (playing = true)}
         onpause={() => {
           playing = false;
@@ -765,6 +806,18 @@
           {/each}
         {/if}
       </video>
+
+      {#if !videoHasFrame && !errorMsg}
+        <div class="stage-cover-splash" style="pointer-events:none;">
+          {#if splashCoverUrl}
+            <img src={splashCoverUrl} alt={titleHint || displayTitle()} class="tv-launch-cover-img" />
+          {/if}
+          <div class="tv-launch-cover-scrim"></div>
+          <div class="tv-launch-spinner-wrap">
+            <div class="cinema-spinner" aria-label="Loading"></div>
+          </div>
+        </div>
+      {/if}
 
       {#if showNextOverlay && info?.next_episode && onPlayNext}
         {@const nextEp = info.next_episode}
@@ -996,7 +1049,38 @@
   .tv-launch-cover-scrim {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at center, rgba(0, 0, 0, 0.15), rgba(0, 0, 0, 0.78));
+    background: radial-gradient(circle at center, rgba(0, 0, 0, 0.25), rgba(0, 0, 0, 0.8));
+  }
+
+  .stage-cover-splash {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    background: #000;
+    overflow: hidden;
+  }
+
+  .tv-launch-spinner-wrap {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    z-index: 3;
+  }
+
+  .cinema-spinner {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    border: 4px solid rgba(255, 255, 255, 0.2);
+    border-top-color: #a78bfa;
+    animation: cinema-spin 0.8s linear infinite;
+  }
+
+  @keyframes cinema-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .cinema-player-backdrop {

@@ -400,15 +400,41 @@
     return out;
   });
 
-  // Fallback web provider if running outside Android TV APK
+  // Fallback web provider if running outside Android TV APK (matches any flatrate/free/ads service!)
   const webStreamingProvider = $derived.by<WatchProviderBadge | null>(() => {
     for (const wp of watchProviders) {
       if (wp.category === 'flatrate' || wp.category === 'free' || wp.category === 'ads') {
         if (wp.android_tv_url || wp.web_url) return wp;
       }
     }
+    for (const wp of watchProviders) {
+      if (wp.category === 'flatrate' || wp.category === 'free' || wp.category === 'ads') {
+        return wp;
+      }
+    }
     return null;
   });
+
+  function openWebProvider(wp: WatchProviderBadge) {
+    if (wp.web_url) {
+      window.open(wp.web_url, '_blank', 'noopener');
+      return;
+    }
+    if (wp.android_tv_url) {
+      window.location.href = wp.android_tv_url;
+      return;
+    }
+    const q = encodeURIComponent(activeHeading || showTitle);
+    const n = (wp.name || '').toLowerCase();
+    if (n.includes('netflix')) window.open(`https://www.netflix.com/search?q=${q}`, '_blank', 'noopener');
+    else if (n.includes('disney')) window.open(`https://www.disneyplus.com/search`, '_blank', 'noopener');
+    else if (n.includes('hulu')) window.open(`https://www.hulu.com/search?q=${q}`, '_blank', 'noopener');
+    else if (n.includes('amazon') || n.includes('prime')) window.open(`https://www.amazon.com/s?k=${q}&i=instant-video`, '_blank', 'noopener');
+    else if (n.includes('max')) window.open(`https://play.max.com/search`, '_blank', 'noopener');
+    else if (n.includes('peacock')) window.open(`https://www.peacocktv.com/watch/search`, '_blank', 'noopener');
+    else if (n.includes('apple')) window.open(`https://tv.apple.com/search?term=${q}`, '_blank', 'noopener');
+    else window.open(`https://www.justwatch.com/us/search?q=${q}`, '_blank', 'noopener');
+  }
 
   const tvSummary = $derived.by(() => {
     let owned = 0;
@@ -1236,7 +1262,7 @@
     }
   });
 
-  // Load rich TMDB details, TV seasons/monitor state, and NZB availability whenever expanded
+  // Load rich TMDB details, TV seasons/monitor state, and lightweight NZB availability
   $effect(() => {
     const current = item;
     if (expanded && current) {
@@ -1244,7 +1270,11 @@
       if (current.media_type === 'tv') {
         void loadTVSeasonsAndMonitor(current, current.key);
       }
-      if (current.tmdb_id > 0) {
+      // Performance: ONLY query Newznab indexers when item isn't already owned locally!
+      const alreadyOwned =
+        current.media_type === 'movie' &&
+        Boolean(current.library_item_id || current.watch_progress?.library_item_id || current.local_status === 'in_library');
+      if (current.tmdb_id > 0 && !alreadyOwned) {
         void checkNZBForTarget(current, current.key, 0, 0);
       }
     } else if (!expanded) {
@@ -1253,6 +1283,16 @@
       selectedEpisodeNum = null;
       focusedEpisodeOverview = '';
       eyePopupOpen = false;
+      // In compact Web preview pane (!dark && !fillHeight), fetch rich details + NZB availability for non-owned movies
+      if (!dark && !fillHeight && current && current.tmdb_id > 0) {
+        void loadRichDetails(current);
+        const alreadyOwned =
+          current.media_type === 'movie' &&
+          Boolean(current.library_item_id || current.local_status === 'in_library');
+        if (current.media_type === 'movie' && !alreadyOwned) {
+          void checkNZBForTarget(current, current.key, 0, 0);
+        }
+      }
     }
   });
 
@@ -1533,12 +1573,14 @@
                 </button>
               {/if}
 
-              <!-- Primary Action Button ONLY on Movie or drilled-down Episode (NEVER on Show or Season!) -->
+              <!-- Primary Action Button ONLY on Movie or drilled-down Episode (Icon-first!) -->
               {#if !isTV || drillLevel === 'episode'}
                 {#if activePlayableId && (onPlayItem || onWatch)}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary"
+                    class="exp-btn exp-btn-primary exp-icon-btn"
+                    aria-label={playbackState.label}
+                    title={playbackState.label}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
@@ -1547,13 +1589,17 @@
                       else if (onWatch && item) onWatch(item, playbackState.startFromZero);
                     }}
                   >
-                    {playbackState.label}
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
                   </button>
                 {:else if matchedStreamingApps.length > 0}
                   {@const primaryApp = matchedStreamingApps[0]}
                   <button
                     type="button"
                     class="exp-btn exp-btn-primary exp-btn-stream"
+                    aria-label={`Play on ${primaryApp.appLabel}`}
+                    title={`Play on ${primaryApp.appLabel}`}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
@@ -1578,53 +1624,79 @@
                         decoding="async"
                       />
                     {/if}
-                    <span>{primaryApp.isBanner ? '▶ Play' : `▶ Play · ${primaryApp.appLabel}`}</span>
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
                   </button>
                 {:else if !dark && webStreamingProvider}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary"
+                    class="exp-btn exp-btn-primary exp-icon-btn"
+                    aria-label={`Play on ${webStreamingProvider.name}`}
+                    title={`Play on ${webStreamingProvider.name}`}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
-                    onclick={() => {
-                      if (webStreamingProvider.web_url) {
-                        window.open(webStreamingProvider.web_url, '_blank', 'noopener');
-                      }
-                    }}
+                    onclick={() => openWebProvider(webStreamingProvider)}
                   >
-                    ▶ Play · {webStreamingProvider.name}
+                    {#if webStreamingProvider.logo_url}
+                      <img
+                        src={tmdbImageUrl(webStreamingProvider.logo_url, 'w185', tvToken)}
+                        alt={webStreamingProvider.name}
+                        class="exp-app-icon"
+                        decoding="async"
+                      />
+                    {/if}
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
                   </button>
                 {:else if nzbCount && nzbCount > 0}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary"
+                    class="exp-btn exp-btn-primary exp-icon-btn"
+                    aria-label="Download & Play"
+                    title="Download & Play"
                     disabled={actionBusy}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
                     onclick={() => void startDownloadAndPlay()}
                   >
-                    {actionBusy ? 'Starting…' : '⬇▶ Download & Play'}
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                    <span class="exp-pipe" aria-hidden="true">|</span>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
                   </button>
                 {:else if item.tmdb_id > 0}
                   <button
                     type="button"
-                    class="exp-btn"
+                    class="exp-btn exp-icon-btn"
                     class:exp-btn-primary={!isMonitored}
                     class:exp-btn-listed={isMonitored}
+                    aria-label={isMonitored ? 'Monitoring' : 'Monitor'}
+                    title={isMonitored ? 'Monitoring' : 'Monitor'}
                     disabled={actionBusy || nzbChecking}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
                     onclick={() => void applyWatchlistAction('monitor')}
                   >
-                    {nzbChecking ? 'Checking…' : isMonitored ? '✓ Monitored' : 'Monitor'}
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
                   </button>
                 {/if}
               {/if}
 
-              <!-- Right-justified Unified Eyeball Icon (NO standalone Download icon!) -->
+              <!-- Right-justified Unified Eyeball Icon -->
               {#if item.tmdb_id > 0}
                 <button
                   type="button"
@@ -1632,7 +1704,7 @@
                   class:active={currentEyeActive}
                   disabled={actionBusy}
                   aria-label="Watchlist & Monitor"
-                  title="Watchlist & Monitor"
+                  title="Save for Later / Monitor"
                   aria-expanded={eyePopupOpen}
                   data-tv-focusable
                   data-tv-eye-btn
@@ -1648,65 +1720,145 @@
               {/if}
             </div>
 
-            <!-- Eyeball Action Popup: Save for Later | Monitor | Both -->
+            <!-- Eyeball Action Popup (Icon-first: Bookmark | Download | Bookmark | Download) -->
             {#if eyePopupOpen}
               <div class="exp-eye-popup" role="menu" data-tv-eye-popup>
                 <button
                   type="button"
                   class="exp-eye-opt"
+                  aria-label="Save for Later"
+                  title="Save for Later"
                   disabled={actionBusy}
                   data-tv-focusable
                   onclick={() => void applyWatchlistAction('save')}
                 >
-                  Save for Later
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                  </svg>
                 </button>
                 <button
                   type="button"
                   class="exp-eye-opt"
+                  aria-label="Monitor / Download"
+                  title="Monitor / Download"
                   disabled={actionBusy}
                   data-tv-focusable
                   onclick={() => void applyWatchlistAction('monitor')}
                 >
-                  Monitor
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
                 </button>
                 <button
                   type="button"
                   class="exp-eye-opt exp-eye-opt-accent"
+                  aria-label="Save for Later & Monitor"
+                  title="Save for Later & Monitor"
                   disabled={actionBusy}
                   data-tv-focusable
                   onclick={() => void applyWatchlistAction('both')}
                 >
-                  Both
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span class="exp-pipe" aria-hidden="true">|</span>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
                 </button>
                 {#if isMonitored || currentSeasonMonitored}
                   <button
                     type="button"
                     class="exp-eye-opt exp-eye-opt-danger"
+                    aria-label="Stop Monitoring"
+                    title="Stop Monitoring"
                     disabled={actionBusy}
                     data-tv-focusable
                     onclick={() => void stopMonitoring()}
                   >
-                    Stop Monitoring
+                    ✕
                   </button>
                 {/if}
               </div>
             {/if}
           {:else if !fillHeight}
-            <!-- Compact Desktop Web Preview Actions (Movie Play if owned + Eyeball + More Info; NO standalone Download!) -->
+            <!-- Compact Desktop Web Preview Actions: Play (local/app) OR Download & Play (NZB) + More Info + Eyeball -->
             <div class="preview-actions">
-              {#if !isTV && item.library_item_id && onWatch}
-                <button
-                  type="button"
-                  class="mwap-btn mwap-btn-primary"
-                  onclick={() => onWatch(item, playbackState.startFromZero)}
-                >
-                  {playbackState.label}
-                </button>
+              {#if !isTV}
+                {#if activePlayableId && (onWatch || onPlayItem)}
+                  <button
+                    type="button"
+                    class="mwap-btn mwap-btn-primary exp-icon-btn"
+                    aria-label={playbackState.label}
+                    title={playbackState.label}
+                    onclick={() => {
+                      if (onPlayItem) onPlayItem(activePlayableId, playbackState.startFromZero);
+                      else if (onWatch && item) onWatch(item, playbackState.startFromZero);
+                    }}
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                  </button>
+                {:else if webStreamingProvider}
+                  <button
+                    type="button"
+                    class="mwap-btn mwap-btn-primary exp-icon-btn"
+                    aria-label={`Play on ${webStreamingProvider.name}`}
+                    title={`Play on ${webStreamingProvider.name}`}
+                    onclick={() => openWebProvider(webStreamingProvider)}
+                  >
+                    {#if webStreamingProvider.logo_url}
+                      <img
+                        src={tmdbImageUrl(webStreamingProvider.logo_url, 'w185', tvToken)}
+                        alt={webStreamingProvider.name}
+                        class="compact-app-icon"
+                        decoding="async"
+                      />
+                    {/if}
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                  </button>
+                {:else if nzbCount && nzbCount > 0}
+                  <button
+                    type="button"
+                    class="mwap-btn mwap-btn-primary exp-icon-btn"
+                    aria-label="Download & Play"
+                    title="Download & Play"
+                    disabled={actionBusy}
+                    onclick={() => void startDownloadAndPlay()}
+                  >
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <polygon points="6 4 20 12 6 20 6 4" />
+                    </svg>
+                    <span class="exp-pipe" aria-hidden="true">|</span>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                  </button>
+                {/if}
               {/if}
 
               {#if onMoreInfo}
-                <button type="button" class="mwap-btn" onclick={() => onMoreInfo(item)}>
-                  More Info
+                <button
+                  type="button"
+                  class="mwap-btn exp-icon-btn"
+                  aria-label="More Info"
+                  title="More Info"
+                  onclick={() => onMoreInfo(item)}
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="16" x2="12" y2="12" />
+                    <line x1="12" y1="8" x2="12.01" y2="8" />
+                  </svg>
                 </button>
               {/if}
 
@@ -1717,7 +1869,7 @@
                   class:active={currentEyeActive}
                   disabled={actionBusy}
                   aria-label="Watchlist & Monitor"
-                  title="Watchlist & Monitor"
+                  title="Save for Later / Monitor"
                   aria-expanded={eyePopupOpen}
                   onclick={toggleEyePopup}
                 >
@@ -1731,14 +1883,49 @@
 
             {#if eyePopupOpen}
               <div class="exp-eye-popup" role="menu">
-                <button type="button" class="exp-eye-opt" disabled={actionBusy} onclick={() => void applyWatchlistAction('save')}>
-                  Save for Later
+                <button
+                  type="button"
+                  class="exp-eye-opt"
+                  aria-label="Save for Later"
+                  title="Save for Later"
+                  disabled={actionBusy}
+                  onclick={() => void applyWatchlistAction('save')}
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                  </svg>
                 </button>
-                <button type="button" class="exp-eye-opt" disabled={actionBusy} onclick={() => void applyWatchlistAction('monitor')}>
-                  Monitor
+                <button
+                  type="button"
+                  class="exp-eye-opt"
+                  aria-label="Monitor / Download"
+                  title="Monitor / Download"
+                  disabled={actionBusy}
+                  onclick={() => void applyWatchlistAction('monitor')}
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
                 </button>
-                <button type="button" class="exp-eye-opt exp-eye-opt-accent" disabled={actionBusy} onclick={() => void applyWatchlistAction('both')}>
-                  Both
+                <button
+                  type="button"
+                  class="exp-eye-opt exp-eye-opt-accent"
+                  aria-label="Save for Later & Monitor"
+                  title="Save for Later & Monitor"
+                  disabled={actionBusy}
+                  onclick={() => void applyWatchlistAction('both')}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+                  </svg>
+                  <span class="exp-pipe" aria-hidden="true">|</span>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
                 </button>
               </div>
             {/if}
@@ -2334,7 +2521,31 @@
   }
 
   .exp-btn-stream {
-    padding: 0.36rem 0.85rem 0.36rem 0.5rem;
+    padding: 0.36rem 0.65rem 0.36rem 0.45rem;
+  }
+
+  .exp-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    min-width: 40px;
+    min-height: 36px;
+    padding: 0.4rem 0.65rem;
+  }
+
+  .exp-pipe {
+    opacity: 0.65;
+    font-weight: 700;
+    line-height: 1;
+  }
+
+  .compact-app-icon {
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    object-fit: cover;
+    display: block;
   }
 
   .exp-app-icon {
@@ -2393,7 +2604,7 @@
   }
 
   .exp-eye-opt {
-    padding: 0.36rem 0.72rem;
+    padding: 0.38rem 0.65rem;
     border-radius: 8px;
     border: 2px solid var(--tv-card-border, #334155);
     background: var(--tv-card, #1e293b);
@@ -2402,6 +2613,12 @@
     font-size: 0.8rem;
     font-weight: 600;
     cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.3rem;
+    min-width: 38px;
+    min-height: 36px;
   }
 
   .exp-eye-opt-accent {
