@@ -9,7 +9,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,6 +36,7 @@ type ResolvedTrailerStream struct {
 type TrailerStreamResolver struct {
 	ytdlpPath  string
 	ffmpegPath string
+	tmpDir     string
 	httpClient *http.Client
 	logger     *slog.Logger
 
@@ -49,15 +52,23 @@ type trailerInflight struct {
 }
 
 // NewTrailerStreamResolver creates a new on-the-fly trailer stream resolver.
-func NewTrailerStreamResolver(logger *slog.Logger) *TrailerStreamResolver {
+func NewTrailerStreamResolver(baseTempDir string, logger *slog.Logger) *TrailerStreamResolver {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	ytdlp, _ := exec.LookPath("yt-dlp")
 	ffmpeg, _ := exec.LookPath("ffmpeg")
+	tmpDir := ""
+	if strings.TrimSpace(baseTempDir) != "" {
+		cand := filepath.Join(strings.TrimSpace(baseTempDir), "ytdlp")
+		if err := os.MkdirAll(cand, 0o755); err == nil {
+			tmpDir = cand
+		}
+	}
 	return &TrailerStreamResolver{
 		ytdlpPath:  ytdlp,
 		ffmpegPath: ffmpeg,
+		tmpDir:     tmpDir,
 		httpClient: &http.Client{Timeout: 0},
 		logger:     logger,
 		cache:      make(map[string]*ResolvedTrailerStream),
@@ -148,6 +159,10 @@ func (r *TrailerStreamResolver) resolveFresh(ctx context.Context, key string) (*
 		"https://www.youtube.com/watch?v=" + key,
 	}
 	cmd := exec.CommandContext(cCtx, r.ytdlpPath, args...)
+	if r.tmpDir != "" {
+		_ = os.MkdirAll(r.tmpDir, 0o755)
+		cmd.Env = append(os.Environ(), "TMPDIR="+r.tmpDir)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

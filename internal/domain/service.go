@@ -103,8 +103,8 @@ func NewService(opts Options) *Service {
 	crossRef := NewLibraryCrossRefIndex(store, library, acquisition, logger)
 	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
 	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
-	trailerStream := NewTrailerStreamResolver(logger)
 	tempDir := resolver.Resolve(context.Background()).TranscodeTempDir
+	trailerStream := NewTrailerStreamResolver(tempDir, logger)
 	imgCache := NewTMDBImageCache(tempDir)
 
 	audit := opts.Audit
