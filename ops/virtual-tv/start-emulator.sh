@@ -12,11 +12,11 @@ mkdir -p /root/.android/avd
 
 # Create persistent Android TV 1080p AVD if it does not yet exist
 if [ ! -d "/root/.android/avd/${AVD_NAME}.avd" ]; then
-  echo "[virtual-tv] Creating AVD ${AVD_NAME} (Android TV API 34 x86_64, ${EMU_WIDTH}x${EMU_HEIGHT}@${EMU_DPI}dpi)..."
+  echo "[virtual-tv] Creating AVD ${AVD_NAME} (Android TV API 36 x86_64, ${EMU_WIDTH}x${EMU_HEIGHT}@${EMU_DPI}dpi)..."
   echo "no" | avdmanager create avd \
     --force \
     --name "${AVD_NAME}" \
-    --package "system-images;android-34;android-tv;x86_64" \
+    --package "system-images;android-36;android-tv;x86_64" \
     --device "tv_1080p"
 
   CFG="/root/.android/avd/${AVD_NAME}.avd/config.ini"

@@ -44,8 +44,8 @@ RUN yes | sdkmanager --licenses >/dev/null || true && \
     sdkmanager --install \
       "platform-tools" \
       "emulator" \
-      "platforms;android-34" \
-      "system-images;android-34;android-tv;x86_64"
+      "platforms;android-35" \
+      "system-images;android-36;android-tv;x86_64"
 
 COPY start-emulator.sh /usr/local/bin/start-emulator.sh
 RUN chmod +x /usr/local/bin/start-emulator.sh
