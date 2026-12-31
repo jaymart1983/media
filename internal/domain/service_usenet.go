@@ -174,6 +174,8 @@ type TVEpisodeMonitorView struct {
 type TVSeasonMonitorView struct {
 	SeasonNumber  int                    `json:"season_number"`
 	Name          string                 `json:"name"`
+	Overview      string                 `json:"overview,omitempty"`
+	AirDate       string                 `json:"air_date,omitempty"`
 	PosterURL     string                 `json:"poster_url,omitempty"`
 	Monitored     bool                   `json:"monitored"`
 	OwnedCount    int                    `json:"owned_count"`
@@ -1419,6 +1421,8 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 type tmdbSeasonPayload struct {
 	SeasonNumber int    `json:"season_number"`
 	Name         string `json:"name"`
+	Overview     string `json:"overview"`
+	AirDate      string `json:"air_date"`
 	PosterPath   string `json:"poster_path"`
 	Episodes     []struct {
 		EpisodeNumber int    `json:"episode_number"`
@@ -2341,6 +2345,8 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 			sv := TVSeasonMonitorView{
 				SeasonNumber: sp.SeasonNumber,
 				Name:         sp.Name,
+				Overview:     sp.Overview,
+				AirDate:      sp.AirDate,
 				PosterURL:    posterURL,
 				Monitored:    monitored,
 				Episodes:     make([]TVEpisodeMonitorView, 0, len(sp.Episodes)),

@@ -932,6 +932,10 @@ type nzbCheckCacheEntry struct {
 }
 
 func (s *Service) checkNZBAvailability(ctx context.Context, mediaType string, tmdbID int, title string, year int) (bool, int) {
+	return s.checkNZBAvailabilityWithEpisode(ctx, mediaType, tmdbID, title, year, 0, 0)
+}
+
+func (s *Service) checkNZBAvailabilityWithEpisode(ctx context.Context, mediaType string, tmdbID int, title string, year, season, episode int) (bool, int) {
 	if s.newznab == nil || len(s.newznab.ResolveIndexers(ctx)) == 0 {
 		return false, 0
 	}
@@ -939,7 +943,7 @@ func (s *Service) checkNZBAvailability(ctx context.Context, mediaType string, tm
 	if strings.EqualFold(mediaType, "tv") {
 		mt = "tv"
 	}
-	cacheKey := mt + ":" + strconv.Itoa(tmdbID)
+	cacheKey := mt + ":" + strconv.Itoa(tmdbID) + ":" + strconv.Itoa(season) + ":" + strconv.Itoa(episode)
 	now := time.Now()
 	s.nzbCheckMu.RLock()
 	if ent, ok := s.nzbCheckCache[cacheKey]; ok && now.Before(ent.expiresAt) {
@@ -958,6 +962,8 @@ func (s *Service) checkNZBAvailability(ctx context.Context, mediaType string, tm
 		Year:      year,
 		MediaType: mt,
 		TMDBID:    tmdbID,
+		Season:    season,
+		Episode:   episode,
 	}, prof, bl, nil)
 
 	count := 0
@@ -991,12 +997,14 @@ func (s *Service) handleCheckNZBAvailability(w http.ResponseWriter, r *http.Requ
 	}
 	tmdbID, _ := strconv.Atoi(strings.TrimSpace(q.Get("tmdb_id")))
 	year, _ := strconv.Atoi(strings.TrimSpace(q.Get("year")))
+	season, _ := strconv.Atoi(strings.TrimSpace(q.Get("season")))
+	episode, _ := strconv.Atoi(strings.TrimSpace(q.Get("episode")))
 	title := strings.TrimSpace(q.Get("title"))
 	if tmdbID <= 0 && title == "" {
 		writeJSONError(w, http.StatusBadRequest, "tmdb_id or title required")
 		return
 	}
-	hasNZB, count := s.checkNZBAvailability(r.Context(), mt, tmdbID, title, year)
+	hasNZB, count := s.checkNZBAvailabilityWithEpisode(r.Context(), mt, tmdbID, title, year, season, episode)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"has_nzb":   hasNZB,
 		"nzb_count": count,

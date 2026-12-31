@@ -597,6 +597,7 @@
   let previewDebounceTimer: number | null = null;
   let lastFocusedTileEl: HTMLElement | null = null;
   let leftScrollEl = $state<HTMLElement | null>(null);
+  let previewPaneRef = $state<{ handleBack: () => boolean } | null>(null);
 
   const MOVIE_EST_ROW_PX = 152;
   const hidePreviewPane = $derived((navBarFocused || appRowFocused) && !expandedItem);
@@ -1933,7 +1934,7 @@
     if (!pane) return [];
     return Array.from(
       pane.querySelectorAll<HTMLElement>(
-        '[data-tv-expanded-top-row], [data-tv-expanded-desc-group], .expanded-section .preview-badges, .expanded-episodes, [data-tv-horiz-strip]'
+        '[data-tv-expanded-top-row], [data-tv-eye-popup], [data-tv-expanded-desc-group], [data-tv-season-grid], .expanded-episodes, [data-tv-horiz-strip]:not([data-tv-season-grid])'
       )
     ).filter((group) => getFocusableIn(group).length > 0);
   }
@@ -2033,7 +2034,14 @@
       closeSettingsDrawer();
       return 'handled';
     }
-    if (playingItemId || expandedItem) {
+    if (playingItemId) {
+      closeModalAndRestoreFocus();
+      return 'handled';
+    }
+    if (expandedItem) {
+      if (previewPaneRef?.handleBack()) {
+        return 'handled';
+      }
       closeModalAndRestoreFocus();
       return 'handled';
     }
@@ -2128,6 +2136,7 @@
 
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
+      document.querySelector('.theater-overlay') ||
       document.querySelector('.tv-inline-dropdown') ||
       document.querySelector('.tv-all-apps-modal') ||
       document.querySelector('.tv-lib-genre-modal') ||
@@ -3926,6 +3935,7 @@
           }}
         >
           <CinemaPreviewPane
+            bind:this={previewPaneRef}
             item={expandedItem || focusedItem}
             {tvToken}
             dark={true}

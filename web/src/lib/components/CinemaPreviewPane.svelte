@@ -1,9 +1,9 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
+  import DownloadAndPlayOverlay from '$lib/components/DownloadAndPlayOverlay.svelte';
   import {
     cachedImg,
     discoverCache,
-    formatBytes,
     formatDuration,
     getPlaybackButtonState,
     localStatusMeta,
@@ -18,8 +18,46 @@
     type TrailerInfo,
     type TrailerStreamMeta,
     type TVShowGroup,
+    type WatchProgress,
     type WatchProviderBadge
   } from '$lib/media.svelte';
+
+  interface TVEpisodeMonitorView {
+    season_number: number;
+    episode_number: number;
+    name: string;
+    air_date?: string;
+    overview?: string;
+    still_url?: string;
+    owned: boolean;
+    aired: boolean;
+    library_item_id?: string;
+    video_codec?: string;
+    height?: number;
+    hdr?: boolean;
+    audio_codec?: string;
+    audio_channels?: number;
+    duration_sec?: number;
+    size_bytes?: number;
+    watch_progress?: WatchProgress | null;
+  }
+
+  interface TVSeasonMonitorView {
+    season_number: number;
+    name: string;
+    overview?: string;
+    air_date?: string;
+    poster_url?: string;
+    monitored: boolean;
+    owned_count: number;
+    missing_count: number;
+    upcoming_count?: number;
+    next_air_date?: string;
+    total_count: number;
+    episodes: TVEpisodeMonitorView[];
+  }
+
+  type TVDrillLevel = 'show' | 'season' | 'episode';
 
   let {
     item = null,
@@ -32,9 +70,6 @@
     installedApps = [],
     onWatch,
     onMoreInfo,
-    onDownload,
-    onWatchlist,
-    onPickNZB,
     onPlayItem,
     onLaunchStreamingApp,
     onListChanged,
@@ -63,6 +98,7 @@
     onDismiss?: () => void;
   } = $props();
 
+  let paneScrollEl = $state<HTMLDivElement | null>(null);
   let resolvedTrailerKey = $state('');
   let trailerAvailability = $state('');
   let trailerProviders = $state<WatchProviderBadge[]>([]);
@@ -77,16 +113,37 @@
   let pageHidden = $state(false);
   let activeVideoEl: HTMLVideoElement | null = null;
 
-  // Expanded rich-details state
+  // Expanded rich-details & drill-down state
   let details = $state<TitleDetails | null>(null);
   let loadingDetails = $state(false);
   let actionBusy = $state(false);
-  let downloadBusy = $state(false);
-  let addedToList = $state(false);
-  let nzbAvailableForDownload = $state(false);
-  let startedDownload = $state(false);
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
-  let activeSeasonIdx = $state(0);
+
+  // TV Show -> Season -> Episode drill-down state
+  let tvSeasons = $state<TVSeasonMonitorView[]>([]);
+  let tvSeasonsLoading = $state(false);
+  let tvMonitorMode = $state<'all' | 'future' | 'missing' | 'none'>('none');
+  let drillLevel = $state<TVDrillLevel>('show');
+  let selectedSeasonNum = $state<number | null>(null);
+  let selectedEpisodeNum = $state<number | null>(null);
+  let focusedEpisodeOverview = $state('');
+
+  // Unified Eyeball popup (Save for Later | Monitor | Both)
+  let savedForLater = $state(false);
+  let movieMonitored = $state(false);
+  let eyePopupOpen = $state(false);
+
+  // NZB availability (per-movie or per-show/season/episode)
+  let nzbChecking = $state(false);
+  let nzbCount = $state<number | null>(null);
+
+  // Full-screen Download & Play trailer theater overlay
+  let theaterTarget = $state<{
+    title: string;
+    tmdbId: number;
+    mediaType: 'movie' | 'tv';
+    activityId: string;
+  } | null>(null);
 
   // Auto-play trailers: follows explicit override (e.g. TV session quick-toggle) or global dark/TV pref
   const trailerAutoPlayAllowed = $derived(allowTrailerAutoPlay ?? dark);
@@ -95,19 +152,33 @@
   );
   const delaySec = $derived(Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5)));
   const showGroup = $derived<TVShowGroup | undefined>(item?.show_group);
+  const isTV = $derived((details?.media_type || item?.media_type) === 'tv');
+  const showTitle = $derived(details?.title || item?.title || '');
+
+  const selectedSeason = $derived<TVSeasonMonitorView | null>(
+    selectedSeasonNum !== null
+      ? tvSeasons.find((s) => s.season_number === selectedSeasonNum) || null
+      : null
+  );
+  const selectedEpisode = $derived<TVEpisodeMonitorView | null>(
+    selectedSeason && selectedEpisodeNum !== null
+      ? selectedSeason.episodes.find((e) => e.episode_number === selectedEpisodeNum) || null
+      : null
+  );
 
   const activeTrailerKey = $derived(
     details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
   );
-  const trailerSuppressed = $derived(paused || pageHidden);
+  // Suppress show trailer while inside Season/Episode drill-down or Download & Play theater
+  const trailerSuppressed = $derived(
+    paused || pageHidden || Boolean(theaterTarget) || (expanded && isTV && drillLevel !== 'show')
+  );
 
-  // Emergency fallback embed ONLY on desktop browsers if native stream fails (NEVER on TV dark mode)
   const embedUrl = $derived(
     activeTrailerKey
       ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=${dark ? 0 : 1}&disablekb=${dark ? 1 : 0}&fs=${dark ? 0 : 1}&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
       : ''
   );
-  // Mount native <video> during TV countdown (muted pre-buffer) OR when explicitly started in Web UI
   const mountNativeVideo = $derived(
     Boolean(
       !trailerSuppressed &&
@@ -122,11 +193,63 @@
     Boolean(!dark && !trailerSuppressed && playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false))
   );
 
-  const backdropUrl = $derived(
-    tmdbImageUrl(details?.backdrop_url || item?.backdrop_url || item?.poster_url || '', 'w780', tvToken)
-  );
+  function pad2(n: number): string {
+    return String(Math.max(0, n)).padStart(2, '0');
+  }
 
-  // Dynamic natural aspect ratio matching the trailer's real resolution (clamped cleanly so nothing cuts off)
+  function formatAirDate(raw?: string): string {
+    if (!raw) return 'TBA';
+    const d = new Date(`${raw}T00:00:00`);
+    if (Number.isNaN(d.getTime())) return raw;
+    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+  }
+
+  const backdropUrl = $derived.by(() => {
+    if (expanded && isTV && drillLevel === 'episode' && selectedEpisode?.still_url) {
+      return tmdbImageUrl(selectedEpisode.still_url, 'w780', tvToken);
+    }
+    if (expanded && isTV && drillLevel === 'season' && selectedSeason?.poster_url) {
+      return tmdbImageUrl(selectedSeason.poster_url, 'w780', tvToken);
+    }
+    return tmdbImageUrl(details?.backdrop_url || item?.backdrop_url || item?.poster_url || '', 'w780', tvToken);
+  });
+
+  const activeHeading = $derived.by(() => {
+    if (expanded && isTV && drillLevel === 'episode' && selectedEpisode) {
+      return `${showTitle} · S${pad2(selectedEpisode.season_number)}E${pad2(selectedEpisode.episode_number)}`;
+    }
+    if (expanded && isTV && drillLevel === 'season' && selectedSeason) {
+      return `${showTitle}: ${selectedSeason.name || `Season ${selectedSeason.season_number}`}`;
+    }
+    return showTitle;
+  });
+
+  const activeSubtitle = $derived.by(() => {
+    if (expanded && isTV && drillLevel === 'episode' && selectedEpisode?.name) {
+      return selectedEpisode.name;
+    }
+    if (expanded && (!isTV || drillLevel === 'show') && details?.tagline) {
+      return details.tagline;
+    }
+    return '';
+  });
+
+  const activeDescription = $derived.by(() => {
+    if (expanded && isTV && drillLevel === 'episode' && selectedEpisode) {
+      return selectedEpisode.overview || selectedSeason?.overview || details?.overview || item?.overview || '';
+    }
+    if (expanded && isTV && drillLevel === 'season' && selectedSeason) {
+      return focusedEpisodeOverview || selectedSeason.overview || details?.overview || item?.overview || '';
+    }
+    return details?.overview || item?.overview || '';
+  });
+
+  const activeSeasonYear = $derived.by(() => {
+    if (!selectedSeason) return '';
+    const raw = selectedSeason.air_date || selectedSeason.episodes[0]?.air_date || '';
+    return raw ? raw.slice(0, 4) : '';
+  });
+
   const heroAspectRatio = $derived.by(() => {
     const w = videoNaturalWidth || nativeStream?.width || 0;
     const h = videoNaturalHeight || nativeStream?.height || 0;
@@ -277,37 +400,181 @@
     return out;
   });
 
-  const isOnList = $derived(Boolean(addedToList || details?.in_watchlist));
-  const isDownloadingNow = $derived(
-    Boolean(
-      startedDownload ||
-        details?.local_status === 'downloading' ||
-        item?.local_status === 'downloading'
-    )
-  );
+  // Fallback web provider if running outside Android TV APK
+  const webStreamingProvider = $derived.by<WatchProviderBadge | null>(() => {
+    for (const wp of watchProviders) {
+      if (wp.category === 'flatrate' || wp.category === 'free' || wp.category === 'ads') {
+        if (wp.android_tv_url || wp.web_url) return wp;
+      }
+    }
+    return null;
+  });
 
-  const playableId = $derived(
-    item?.watch_progress?.library_item_id ||
-      item?.library_item_id ||
-      details?.library_item_id ||
-      showGroup?.watch_progress?.library_item_id ||
-      showGroup?.seasons?.[0]?.episodes?.[0]?.id ||
-      ''
+  const tvSummary = $derived.by(() => {
+    let owned = 0;
+    let missing = 0;
+    let total = 0;
+    let nextAir = '';
+    for (const s of tvSeasons) {
+      owned += s.owned_count || 0;
+      missing += s.missing_count || 0;
+      total += s.total_count || s.episodes.length;
+      const candAir =
+        s.next_air_date ||
+        s.episodes
+          .filter((e) => !e.owned && !e.aired && Boolean(e.air_date))
+          .map((e) => e.air_date || '')
+          .sort()[0] ||
+        '';
+      if (candAir && (!nextAir || candAir < nextAir)) nextAir = candAir;
+    }
+    return { owned, missing, total, nextAir };
+  });
+
+  const isMonitored = $derived(isTV ? tvMonitorMode !== 'none' : movieMonitored);
+  const isWatchlistedOrTracked = $derived(
+    Boolean(savedForLater || details?.in_watchlist || isMonitored || tvSummary.owned > 0)
   );
-  const effectiveProgress = $derived(
-    details?.watch_progress ||
+  const currentSeasonMonitored = $derived(
+    Boolean(selectedSeason && (selectedSeason.monitored || tvMonitorMode === 'all'))
+  );
+  const currentEyeActive = $derived.by(() => {
+    if (!isTV) return Boolean(savedForLater || details?.in_watchlist || movieMonitored);
+    if (drillLevel === 'season') return Boolean(savedForLater || details?.in_watchlist || currentSeasonMonitored);
+    return Boolean(savedForLater || details?.in_watchlist || isMonitored);
+  });
+
+  // Playable library ID strictly at Movie or drilled-down Episode level (NEVER on main Show page!)
+  const activePlayableId = $derived.by(() => {
+    if (isTV) {
+      if (expanded && drillLevel === 'episode') return selectedEpisode?.library_item_id || '';
+      return '';
+    }
+    return item?.watch_progress?.library_item_id || item?.library_item_id || details?.library_item_id || '';
+  });
+
+  const effectiveProgress = $derived.by(() => {
+    if (isTV && expanded && drillLevel === 'episode') {
+      return selectedEpisode?.watch_progress || null;
+    }
+    return (
+      details?.watch_progress ||
       item?.watch_progress ||
       item?.library_item?.watch_progress ||
       showGroup?.watch_progress ||
       null
-  );
-  const effectiveDurationSec = $derived(
-    effectiveProgress?.duration_sec ||
+    );
+  });
+
+  const effectiveDurationSec = $derived.by(() => {
+    if (isTV && expanded && drillLevel === 'episode') {
+      return selectedEpisode?.watch_progress?.duration_sec || selectedEpisode?.duration_sec || 0;
+    }
+    return (
+      effectiveProgress?.duration_sec ||
       item?.duration_sec ||
       item?.library_item?.duration_sec ||
       (details?.runtime_minutes ? details.runtime_minutes * 60 : 0)
-  );
+    );
+  });
+
   const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
+
+  export function handleBack(): boolean {
+    if (theaterTarget) {
+      theaterTarget = null;
+      queueMicrotask(() => {
+        const primary =
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+        primary?.focus({ preventScroll: true });
+      });
+      return true;
+    }
+    if (eyePopupOpen) {
+      eyePopupOpen = false;
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-eye-btn]')?.focus({ preventScroll: true });
+      });
+      return true;
+    }
+    if (expanded && isTV && drillLevel === 'episode' && selectedSeasonNum !== null) {
+      drillToSeason(selectedSeasonNum);
+      return true;
+    }
+    if (expanded && isTV && drillLevel === 'season') {
+      drillToShow();
+      return true;
+    }
+    return false;
+  }
+
+  function drillToShow() {
+    eyePopupOpen = false;
+    focusedEpisodeOverview = '';
+    drillLevel = 'show';
+    selectedSeasonNum = null;
+    selectedEpisodeNum = null;
+    paneScrollEl?.scrollTo({ top: 0 });
+    if (item && item.tmdb_id > 0) {
+      void checkNZBForTarget(item, item.key, 0, 0);
+    }
+    queueMicrotask(() => {
+      const target =
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-season-grid] [data-tv-focusable]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  function drillToSeason(seasonNum: number) {
+    eyePopupOpen = false;
+    focusedEpisodeOverview = '';
+    selectedSeasonNum = seasonNum;
+    selectedEpisodeNum = null;
+    drillLevel = 'season';
+    paneScrollEl?.scrollTo({ top: 0 });
+    if (item && item.tmdb_id > 0) {
+      void checkNZBForTarget(item, item.key, seasonNum, 0);
+    }
+    queueMicrotask(() => {
+      const target =
+        document.querySelector<HTMLElement>('.tv-right-pane .expanded-episodes [data-tv-focusable]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  function drillToEpisode(seasonNum: number, episodeNum: number) {
+    eyePopupOpen = false;
+    focusedEpisodeOverview = '';
+    selectedSeasonNum = seasonNum;
+    selectedEpisodeNum = episodeNum;
+    drillLevel = 'episode';
+    paneScrollEl?.scrollTo({ top: 0 });
+    if (item && item.tmdb_id > 0) {
+      void checkNZBForTarget(item, item.key, seasonNum, episodeNum);
+    }
+    queueMicrotask(() => {
+      const target =
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  function toggleEyePopup() {
+    eyePopupOpen = !eyePopupOpen;
+    if (eyePopupOpen && dark) {
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-eye-popup] [data-tv-focusable]')?.focus({
+          preventScroll: true
+        });
+      });
+    }
+  }
 
   async function reqJSON<T>(url: string, init?: globalThis.RequestInit): Promise<T> {
     if (!tvToken) return apiFetch<T>(url, init);
@@ -367,9 +634,66 @@
     }
   }
 
+  function fallbackSeasonsFromGroup(group?: TVShowGroup): TVSeasonMonitorView[] {
+    if (!group || !group.seasons || group.seasons.length === 0) return [];
+    return group.seasons.map((s) => ({
+      season_number: s.season_number,
+      name: `Season ${s.season_number}`,
+      poster_url: group.poster_url || '',
+      monitored: false,
+      owned_count: s.episodes.length,
+      missing_count: 0,
+      upcoming_count: 0,
+      total_count: s.episodes.length,
+      episodes: s.episodes.map((e) => ({
+        season_number: s.season_number,
+        episode_number: e.episode_number || 0,
+        name: e.episode_title || `Episode ${e.episode_number}`,
+        owned: true,
+        aired: true,
+        library_item_id: e.id,
+        video_codec: e.video_codec,
+        height: e.height,
+        hdr: e.hdr,
+        audio_codec: e.audio_codec,
+        audio_channels: e.audio_channels,
+        duration_sec: e.duration_sec,
+        size_bytes: e.size_bytes,
+        watch_progress: e.watch_progress || null
+      }))
+    }));
+  }
+
+  async function loadTVSeasonsAndMonitor(target: PreviewCandidate, currentKey: string) {
+    if (target.media_type !== 'tv') {
+      tvSeasons = [];
+      tvMonitorMode = 'none';
+      return;
+    }
+    if (!target.tmdb_id || target.tmdb_id <= 0) {
+      tvSeasons = fallbackSeasonsFromGroup(target.show_group);
+      return;
+    }
+    tvSeasonsLoading = true;
+    try {
+      const res = await reqJSON<{
+        monitor: { monitor_mode?: 'all' | 'future' | 'missing' | 'none' };
+        seasons: TVSeasonMonitorView[];
+      }>(`/api/tv/${target.tmdb_id}/monitor`);
+      if (lastItemKey !== currentKey) return;
+      tvMonitorMode = res.monitor?.monitor_mode || 'none';
+      tvSeasons = res.seasons && res.seasons.length > 0 ? res.seasons : fallbackSeasonsFromGroup(target.show_group);
+    } catch {
+      if (lastItemKey === currentKey) {
+        tvSeasons = fallbackSeasonsFromGroup(target.show_group);
+      }
+    } finally {
+      if (lastItemKey === currentKey) tvSeasonsLoading = false;
+    }
+  }
+
   async function loadRichDetails(target: PreviewCandidate) {
     feedback = null;
-    activeSeasonIdx = 0;
     if (!target.tmdb_id || target.tmdb_id <= 0) {
       details = null;
       return;
@@ -378,6 +702,7 @@
     const cached = discoverCache.getDetails(key);
     if (cached) {
       details = cached.data;
+      savedForLater = Boolean(cached.data.in_watchlist);
       if (!cached.stale) return;
     }
     loadingDetails = !cached;
@@ -386,7 +711,10 @@
         `/api/discover/${encodeURIComponent(target.media_type)}/${target.tmdb_id}`
       );
       discoverCache.setDetails(key, fresh);
-      details = fresh;
+      if (lastItemKey === target.key) {
+        details = fresh;
+        savedForLater = Boolean(fresh.in_watchlist);
+      }
     } catch {
       // keep candidate fallback metadata
     } finally {
@@ -394,98 +722,16 @@
     }
   }
 
-  async function startExpandedDownload() {
-    if (!item || downloadBusy) return;
-    const tmdbID = details?.tmdb_id || item.tmdb_id;
-    const mediaType = details?.media_type || item.media_type;
-    const title = details?.title || item.title;
-    if (!tmdbID) return;
-    downloadBusy = true;
-    feedback = null;
-    try {
-      await reqJSON('/api/downloads', {
-        method: 'POST',
-        body: JSON.stringify({
-          tmdb_id: tmdbID,
-          media_type: mediaType,
-          title,
-          year: details?.year || item.year || 0,
-          poster_url: details?.poster_url || item.poster_url || '',
-          search_now: true
-        })
-      });
-      startedDownload = true;
-      if (details) details = { ...details, local_status: 'downloading' };
-      feedback = { tone: 'ok', text: `Started download pipeline for ${title}!` };
-      if (!tvToken) void mediaStore.refreshActivities();
-    } catch (e) {
-      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Download failed' };
-    } finally {
-      downloadBusy = false;
+  let lastNzbCheckTag = '';
+  async function checkNZBForTarget(target: PreviewCandidate, currentKey: string, season = 0, episode = 0) {
+    if (!target.tmdb_id || target.tmdb_id <= 0) {
+      nzbCount = 0;
+      return;
     }
-  }
-
-  async function addExpandedToList() {
-    if (!item || actionBusy) return;
-    const tmdbID = details?.tmdb_id || item.tmdb_id;
-    const mediaType = details?.media_type || item.media_type;
-    const title = details?.title || item.title;
-    if (!tmdbID) return;
-    const onInstalledApp = matchedStreamingApps.length > 0;
-    const primaryApp = matchedStreamingApps[0]?.appLabel || '';
-    actionBusy = true;
-    feedback = null;
-    try {
-      const res = await reqJSON<{
-        in_list: boolean;
-        downloaded: boolean;
-        has_nzb: boolean;
-        nzb_count: number;
-        show_download_button: boolean;
-        message?: string;
-      }>('/api/list/add', {
-        method: 'POST',
-        body: JSON.stringify({
-          tmdb_id: tmdbID,
-          media_type: mediaType,
-          title,
-          year: details?.year || item.year || 0,
-          release_date: details?.release_date || item.release_date || '',
-          poster_url: details?.poster_url || item.poster_url || '',
-          backdrop_url: details?.backdrop_url || item.backdrop_url || '',
-          on_installed_app: onInstalledApp,
-          installed_app_name: primaryApp
-        })
-      });
-      addedToList = true;
-      if (details) {
-        details = {
-          ...details,
-          in_watchlist: true,
-          local_status: res.downloaded ? 'downloading' : details.local_status
-        };
-      }
-      if (res.downloaded) {
-        startedDownload = true;
-        nzbAvailableForDownload = false;
-      } else if (res.show_download_button) {
-        nzbAvailableForDownload = true;
-      }
-      feedback = {
-        tone: 'ok',
-        text: res.message || `Added ${title} to your List!`
-      };
-      onListChanged?.();
-      if (!tvToken && res.downloaded) void mediaStore.refreshActivities();
-    } catch (e) {
-      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Unable to add to List' };
-    } finally {
-      actionBusy = false;
-    }
-  }
-
-  async function checkNZBForListedStreamingItem(target: PreviewCandidate, currentKey: string) {
-    if (!target.tmdb_id || target.tmdb_id <= 0) return;
+    const tag = `${currentKey}:${season}:${episode}`;
+    if (tag === lastNzbCheckTag && nzbCount !== null) return;
+    lastNzbCheckTag = tag;
+    nzbChecking = true;
     try {
       const qs = new URLSearchParams({
         media_type: target.media_type,
@@ -493,12 +739,241 @@
         title: details?.title || target.title || '',
         year: String(details?.year || target.year || 0)
       });
+      if (season > 0) qs.set('season', String(season));
+      if (episode > 0) qs.set('episode', String(episode));
       const res = await reqJSON<{ has_nzb: boolean; nzb_count: number }>(`/api/media/nzb-check?${qs.toString()}`);
-      if (lastItemKey === currentKey && res.has_nzb) {
-        nzbAvailableForDownload = true;
+      if (lastItemKey === currentKey && lastNzbCheckTag === tag) {
+        nzbCount = res.has_nzb ? Math.max(1, res.nzb_count || 1) : 0;
       }
     } catch {
-      // ignore transient check failures
+      if (lastItemKey === currentKey && lastNzbCheckTag === tag) {
+        nzbCount = 0;
+      }
+    } finally {
+      if (lastItemKey === currentKey && lastNzbCheckTag === tag) {
+        nzbChecking = false;
+      }
+    }
+  }
+
+  async function applyWatchlistAction(action: 'save' | 'monitor' | 'both') {
+    if (!item || actionBusy) return;
+    const tmdbID = details?.tmdb_id || item.tmdb_id;
+    if (!tmdbID) return;
+    actionBusy = true;
+    eyePopupOpen = false;
+    feedback = null;
+
+    const doSave = action === 'save' || action === 'both';
+    const doMonitor = action === 'monitor' || action === 'both';
+
+    try {
+      if (!isTV) {
+        await reqJSON('/api/watchlist', {
+          method: 'POST',
+          body: JSON.stringify({
+            tmdb_id: tmdbID,
+            media_type: 'movie',
+            title: showTitle,
+            year: details?.year || item.year || 0,
+            release_date: details?.release_date || item.release_date || '',
+            poster_url: details?.poster_url || item.poster_url || '',
+            backdrop_url: details?.backdrop_url || item.backdrop_url || '',
+            auto_download: doMonitor
+          })
+        });
+        if (doSave) savedForLater = true;
+        if (doMonitor) {
+          movieMonitored = true;
+          if (nzbCount && nzbCount > 0) {
+            await reqJSON('/api/downloads', {
+              method: 'POST',
+              body: JSON.stringify({
+                tmdb_id: tmdbID,
+                media_type: 'movie',
+                title: showTitle,
+                year: details?.year || item.year || 0,
+                poster_url: details?.poster_url || item.poster_url || '',
+                search_now: true
+              })
+            });
+          }
+        }
+        if (details) details = { ...details, in_watchlist: true };
+        feedback = {
+          tone: 'ok',
+          text: action === 'save' ? 'Saved' : action === 'monitor' ? 'Monitoring' : 'Saved & Monitoring'
+        };
+      } else {
+        if (doSave) {
+          await reqJSON('/api/watchlist', {
+            method: 'POST',
+            body: JSON.stringify({
+              tmdb_id: tmdbID,
+              media_type: 'tv',
+              title: showTitle,
+              year: details?.year || item.year || 0,
+              release_date: details?.release_date || item.release_date || '',
+              poster_url: details?.poster_url || item.poster_url || '',
+              backdrop_url: details?.backdrop_url || item.backdrop_url || '',
+              auto_download: false
+            })
+          });
+          savedForLater = true;
+          if (details) details = { ...details, in_watchlist: true };
+        }
+        if (doMonitor) {
+          const scopeSeason =
+            drillLevel === 'season' && selectedSeason
+              ? selectedSeason.season_number
+              : drillLevel === 'episode' && selectedEpisode
+                ? selectedEpisode.season_number
+                : 0;
+          const nextSeasons = tvSeasons.map((s) => ({
+            season_number: s.season_number,
+            monitored: scopeSeason > 0 ? (s.season_number === scopeSeason ? true : s.monitored) : true
+          }));
+          await reqJSON(`/api/tv/${tmdbID}/monitor`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              title: showTitle,
+              poster_url: details?.poster_url || item.poster_url || '',
+              monitor_mode: 'all',
+              seasons: nextSeasons
+            })
+          });
+          tvMonitorMode = 'all';
+          tvSeasons = tvSeasons.map((s) => ({
+            ...s,
+            monitored: scopeSeason > 0 ? (s.season_number === scopeSeason ? true : s.monitored) : true
+          }));
+          if (drillLevel === 'episode' && selectedEpisode && !selectedEpisode.owned) {
+            await reqJSON('/api/downloads', {
+              method: 'POST',
+              body: JSON.stringify({
+                tmdb_id: tmdbID,
+                media_type: 'tv',
+                title: showTitle,
+                year: details?.year || item.year || 0,
+                poster_url: details?.poster_url || item.poster_url || '',
+                season_number: selectedEpisode.season_number,
+                episode_number: selectedEpisode.episode_number,
+                search_now: true
+              })
+            }).catch(() => {});
+          }
+        }
+        feedback = {
+          tone: 'ok',
+          text: action === 'save' ? 'Saved' : action === 'monitor' ? 'Monitoring' : 'Saved & Monitoring'
+        };
+      }
+      onListChanged?.();
+      if (!tvToken) void mediaStore.refreshActivities();
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Action failed' };
+    } finally {
+      actionBusy = false;
+      if (dark) {
+        queueMicrotask(() => {
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-eye-btn]')?.focus({ preventScroll: true });
+        });
+      }
+    }
+  }
+
+  async function stopMonitoring() {
+    if (!item || actionBusy) return;
+    const tmdbID = details?.tmdb_id || item.tmdb_id;
+    if (!tmdbID) return;
+    actionBusy = true;
+    eyePopupOpen = false;
+    try {
+      if (isTV) {
+        const scopeSeason = drillLevel === 'season' && selectedSeason ? selectedSeason.season_number : 0;
+        const nextSeasons = tvSeasons.map((s) => ({
+          season_number: s.season_number,
+          monitored: scopeSeason > 0 ? (s.season_number === scopeSeason ? false : s.monitored) : false
+        }));
+        const anyLeft = nextSeasons.some((s) => s.monitored);
+        await reqJSON(`/api/tv/${tmdbID}/monitor`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: showTitle,
+            poster_url: details?.poster_url || item.poster_url || '',
+            monitor_mode: anyLeft ? 'all' : 'none',
+            seasons: nextSeasons
+          })
+        });
+        tvMonitorMode = anyLeft ? 'all' : 'none';
+        tvSeasons = tvSeasons.map((s) => ({
+          ...s,
+          monitored: scopeSeason > 0 ? (s.season_number === scopeSeason ? false : s.monitored) : false
+        }));
+      } else {
+        await reqJSON('/api/watchlist', {
+          method: 'POST',
+          body: JSON.stringify({
+            tmdb_id: tmdbID,
+            media_type: 'movie',
+            title: showTitle,
+            year: details?.year || item.year || 0,
+            poster_url: details?.poster_url || item.poster_url || '',
+            auto_download: false
+          })
+        });
+        movieMonitored = false;
+      }
+      feedback = { tone: 'ok', text: 'Monitoring off' };
+      onListChanged?.();
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Unable to update' };
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  async function startDownloadAndPlay() {
+    if (!item || actionBusy) return;
+    const tmdbID = details?.tmdb_id || item.tmdb_id;
+    const mediaType = (details?.media_type || item.media_type) === 'tv' ? 'tv' : 'movie';
+    if (!tmdbID) return;
+
+    const seasonNum = isTV && drillLevel === 'episode' && selectedEpisode ? selectedEpisode.season_number : 0;
+    const episodeNum = isTV && drillLevel === 'episode' && selectedEpisode ? selectedEpisode.episode_number : 0;
+    const displayLabel =
+      isTV && selectedEpisode
+        ? `${showTitle} S${pad2(selectedEpisode.season_number)}E${pad2(selectedEpisode.episode_number)}`
+        : showTitle;
+
+    actionBusy = true;
+    feedback = null;
+    try {
+      const res = await reqJSON<{ activity?: { id?: string } }>('/api/downloads', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: tmdbID,
+          media_type: mediaType,
+          title: showTitle,
+          year: details?.year || item.year || 0,
+          poster_url: details?.poster_url || item.poster_url || '',
+          season_number: seasonNum,
+          episode_number: episodeNum,
+          search_now: true
+        })
+      });
+      if (details) details = { ...details, local_status: 'downloading' };
+      if (!tvToken) void mediaStore.refreshActivities();
+      theaterTarget = {
+        title: displayLabel,
+        tmdbId: tmdbID,
+        mediaType,
+        activityId: res?.activity?.id || ''
+      };
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Download failed' };
+    } finally {
+      actionBusy = false;
     }
   }
 
@@ -531,7 +1006,6 @@
     }
   }
 
-  /** Guarantees Chromium/Android WebView releases native AudioTrack/MediaCodec immediately on unmount. */
   function managedTrailerVideo(node: HTMLVideoElement) {
     activeVideoEl = node;
     node.muted = !playingTrailer || trailerSuppressed;
@@ -605,7 +1079,6 @@
       return;
     }
     if (!playingTrailer) {
-      // Pre-buffered muted behind cover art during countdown — pause cleanly so GPU/CPU stays idle until 0
       vid.muted = true;
       vid.pause();
       if (vid.currentTime > 0.25) {
@@ -621,7 +1094,6 @@
     }
   }
 
-  // Sync play/pause/mute cleanly whenever countdown ends or paused/hidden toggles
   $effect(() => {
     const suppressed = trailerSuppressed;
     const shouldPlay = playingTrailer && !suppressed;
@@ -645,7 +1117,6 @@
     }
   });
 
-  // Kill trailer audio instantly when Android launches PlayerActivity over MainActivity or tab hides
   $effect(() => {
     if (typeof document === 'undefined') return;
     const onVis = () => {
@@ -663,7 +1134,6 @@
     };
   });
 
-  // Track item identity ONLY (never restarts when expanding/collapsing the same item!)
   let lastItemKey = '';
   let countdownInterval: number | null = null;
 
@@ -725,19 +1195,25 @@
     videoNaturalHeight = 0;
     details = null;
     feedback = null;
-    addedToList = false;
-    nzbAvailableForDownload = false;
-    startedDownload = false;
-    activeSeasonIdx = 0;
+    tvSeasons = [];
+    tvMonitorMode = 'none';
+    drillLevel = 'show';
+    selectedSeasonNum = null;
+    selectedEpisodeNum = null;
+    focusedEpisodeOverview = '';
+    savedForLater = false;
+    movieMonitored = false;
+    eyePopupOpen = false;
+    nzbCount = null;
+    lastNzbCheckTag = '';
+    theaterTarget = null;
 
     if (!current) return;
 
-    // If item already carries trailer_key, kick off countdown & muted pre-buffer immediately
     if (current.trailer_key) {
       startCountdownAndPrebuffer(current.trailer_key, key);
     }
 
-    // Fetch cached trailer + streaming service / Cinema Only availability metadata
     void fetchTrailerMeta(current).then((info) => {
       if (lastItemKey !== key || !info) return;
       trailerAvailability = info.availability_label || '';
@@ -752,7 +1228,6 @@
     });
   });
 
-  // If rich details arrives with a trailer_key when initial lookup hadn't started one yet, start cleanly
   $effect(() => {
     const dKey = details?.trailer_key || '';
     if (dKey && lastItemKey && !playingTrailer && countdownInterval === null && autoplayEnabled) {
@@ -761,37 +1236,26 @@
     }
   });
 
-  // Load rich TMDB details whenever expanded
+  // Load rich TMDB details, TV seasons/monitor state, and NZB availability whenever expanded
   $effect(() => {
     const current = item;
     if (expanded && current) {
       void loadRichDetails(current);
-    }
-  });
-
-  // If an item is already on the user's List AND available on an installed streaming app, check NZB availability
-  // so the optional "Download" button appears cleanly in the details pane.
-  let lastNzbCheckKey = '';
-  $effect(() => {
-    const current = item;
-    if (
-      expanded &&
-      current &&
-      !playableId &&
-      !isDownloadingNow &&
-      isOnList &&
-      matchedStreamingApps.length > 0 &&
-      !nzbAvailableForDownload
-    ) {
-      const ck = `${current.key}:${matchedStreamingApps[0].packageName}`;
-      if (ck !== lastNzbCheckKey) {
-        lastNzbCheckKey = ck;
-        void checkNZBForListedStreamingItem(current, current.key);
+      if (current.media_type === 'tv') {
+        void loadTVSeasonsAndMonitor(current, current.key);
       }
+      if (current.tmdb_id > 0) {
+        void checkNZBForTarget(current, current.key, 0, 0);
+      }
+    } else if (!expanded) {
+      drillLevel = 'show';
+      selectedSeasonNum = null;
+      selectedEpisodeNum = null;
+      focusedEpisodeOverview = '';
+      eyePopupOpen = false;
     }
   });
 
-  // Kill countdown & trailer instantly if TV user toggles session Auto-Play OFF
   $effect(() => {
     if (dark && !autoplayEnabled) {
       clearCountdown();
@@ -804,7 +1268,6 @@
     }
   });
 
-  // Cleanup timer if component unmounts
   $effect(() => {
     return () => {
       clearCountdown();
@@ -818,23 +1281,15 @@
   class:preview-dark={dark}
   class:preview-fill={fillHeight}
   class:preview-expanded={expanded}
-  aria-label={expanded && item ? `${item.title} details` : 'Selected title preview'}
+  aria-label={expanded && item ? `${activeHeading} details` : 'Selected title preview'}
 >
   {#if !item}
-    <div class="preview-empty">
-      <p style="margin:0;opacity:0.75;font-size:0.9rem;">
-        {#if dark}
-          Focus any movie or TV show to preview artwork, synopsis, streaming availability, and trailers.
-        {:else}
-          Select a movie or show to see details, trailers &amp; NZB availability.
-        {/if}
-      </p>
-    </div>
+    <div class="preview-empty"></div>
   {:else}
     {@const st = (details?.local_status || item.local_status)
       ? localStatusMeta(details?.local_status || item.local_status || '')
       : null}
-    <div class="pane-scroll" data-tv-expanded-scroll>
+    <div class="pane-scroll" data-tv-expanded-scroll bind:this={paneScrollEl}>
       <!-- Single unified grid stage: hero <video> NEVER unmounts when expanding 1/3 -> full-width! -->
       <div class="pane-stage">
         <!-- HERO / TRAILER (Compact: top full width | Expanded: Right 2/3 & Upper 2/3 quadrant) -->
@@ -842,12 +1297,12 @@
           {#if backdropUrl}
             <img
               use:cachedImg={backdropUrl}
-              alt={item.title}
+              alt={activeHeading}
               class="preview-backdrop"
               decoding="async"
             />
           {:else}
-            <div class="preview-fallback">{item.title}</div>
+            <div class="preview-fallback">{activeHeading}</div>
           {/if}
 
           {#if mountNativeVideo && nativeStream?.stream_url}
@@ -876,7 +1331,7 @@
           {:else if allowIframeFallback}
             <iframe
               src={embedUrl}
-              title="{item.title} Trailer"
+              title="{activeHeading} Trailer"
               class="preview-trailer-iframe"
               allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
               referrerpolicy="strict-origin-when-cross-origin"
@@ -893,7 +1348,7 @@
               class="watch-trailer-btn"
               onclick={() => void startManualTrailer()}
             >
-              ▶ Watch Trailer
+              ▶ Trailer
             </button>
           {:else if !trailerAutoPlayAllowed && playingTrailer}
             <button
@@ -903,7 +1358,7 @@
               onclick={stopManualTrailer}
               aria-label="Close trailer"
             >
-              {manualTrailerLoading ? 'Loading…' : '✕ Close Trailer'}
+              {manualTrailerLoading ? 'Loading…' : '✕'}
             </button>
           {/if}
 
@@ -913,47 +1368,113 @@
               class="preview-dismiss-btn"
               onclick={onDismiss}
               aria-label="Close preview"
-              title="Close preview (Esc)"
+              title="Close"
             >
               ✕
             </button>
           {/if}
         </div>
 
-        <!-- TITLE, INFO PILLS, STREAMING AVAILABILITY & ACTIONS (Compact: middle | Expanded: Left 1/3 & Upper 2/3 quadrant) -->
+        <!-- TITLE, INFO PILLS, STREAMING AVAILABILITY & ACTIONS (Expanded: Left 1/3 & Upper 2/3 quadrant) -->
         <div class="pane-meta">
           <div>
-            <h2 class="pane-title">{details?.title || item.title}</h2>
-            {#if expanded && details?.tagline}
-              <p class="expanded-tagline">{details.tagline}</p>
+            <h2 class="pane-title" title={activeHeading}>{activeHeading}</h2>
+            {#if activeSubtitle}
+              <p class="expanded-tagline" title={activeSubtitle}>{activeSubtitle}</p>
             {/if}
           </div>
 
+          <!-- Context-aware Info Pills -->
           <div class="preview-badges">
-            {#if st}<span class="status-pill {st.tone}">{st.label}</span>{/if}
-            {#if details?.year || item.year}<span class="status-pill muted">{details?.year || item.year}</span>{/if}
-            {#if (details?.vote_average || item.vote_average || 0) > 0}
-              <span class="status-pill warn">★ {(details?.vote_average || item.vote_average || 0).toFixed(1)}</span>
-            {/if}
-            {#if details?.runtime_minutes}<span class="status-pill muted">{details.runtime_minutes} min</span>{/if}
-            {#if item.height}<span class="status-pill info">{item.height >= 2000 ? '4K UHD' : `${item.height}p`}</span>{/if}
-            {#if item.hdr}<span class="status-pill warn">HDR</span>{/if}
-            {#if item.audio_channels && item.audio_channels >= 6}
-              <span class="status-pill ok">{expanded ? '5.1 Surround' : '5.1'}</span>
-            {:else if !expanded && item.video_codec}
-              <span class="status-pill muted">{item.video_codec.toUpperCase()}</span>
-            {/if}
-            {#if item.duration_sec && item.duration_sec > 0 && !details?.runtime_minutes}
-              <span class="status-pill muted">{formatDuration(item.duration_sec)}</span>
-            {/if}
-            {#if item.season_count}
-              <span class="status-pill info">{item.season_count}S · {item.episode_count || 0}E</span>
-            {/if}
-            {#if expanded && directorName}
-              <span class="status-pill muted">{item.media_type === 'tv' ? 'Creator' : 'Director'}: {directorName}</span>
+            {#if expanded && isTV && drillLevel === 'episode' && selectedEpisode}
+              {#if selectedEpisode.owned}
+                <span class="status-pill ok">In Library</span>
+              {:else if selectedEpisode.aired}
+                <span class="status-pill muted">Not in Library</span>
+              {:else}
+                <span class="status-pill info">Upcoming</span>
+              {/if}
+              {#if selectedEpisode.air_date}
+                <span class="status-pill muted">{formatAirDate(selectedEpisode.air_date)}</span>
+              {/if}
+              {#if selectedEpisode.height}
+                <span class="status-pill info">{selectedEpisode.height >= 2000 ? '4K' : `${selectedEpisode.height}p`}</span>
+              {/if}
+              {#if selectedEpisode.hdr}<span class="status-pill warn">HDR</span>{/if}
+              {#if selectedEpisode.audio_channels && selectedEpisode.audio_channels >= 6}
+                <span class="status-pill ok">5.1</span>
+              {/if}
+              {#if selectedEpisode.duration_sec}
+                <span class="status-pill muted">{formatDuration(selectedEpisode.duration_sec)}</span>
+              {/if}
+              {#if nzbCount && nzbCount > 0}
+                <span class="status-pill ok">{nzbCount} NZBs</span>
+              {/if}
+            {:else if expanded && isTV && drillLevel === 'season' && selectedSeason}
+              {#if selectedSeason.owned_count > 0 && selectedSeason.missing_count === 0}
+                <span class="status-pill ok">In Library</span>
+              {:else if selectedSeason.owned_count > 0}
+                <span class="status-pill info">{selectedSeason.owned_count}/{selectedSeason.total_count} In Library</span>
+              {:else}
+                <span class="status-pill muted">Not in Library</span>
+              {/if}
+              {#if activeSeasonYear}
+                <span class="status-pill muted">{activeSeasonYear}</span>
+              {/if}
+              <span class="status-pill info">
+                {selectedSeason.total_count}
+                {#if isWatchlistedOrTracked}
+                  {' | '}
+                  <span class:count-red={selectedSeason.missing_count > 0 && Boolean(nzbCount && nzbCount > 0)}>
+                    {selectedSeason.owned_count}
+                  </span>
+                {/if}
+              </span>
+              {#if selectedSeason.next_air_date}
+                <span class="status-pill info">Next: {formatAirDate(selectedSeason.next_air_date)}</span>
+              {/if}
+              {#if nzbCount && nzbCount > 0}
+                <span class="status-pill ok">{nzbCount} NZBs</span>
+              {/if}
+            {:else}
+              {#if st}<span class="status-pill {st.tone}">{st.label}</span>{/if}
+              {#if details?.year || item.year}<span class="status-pill muted">{details?.year || item.year}</span>{/if}
+              {#if (details?.vote_average || item.vote_average || 0) > 0}
+                <span class="status-pill warn">★ {(details?.vote_average || item.vote_average || 0).toFixed(1)}</span>
+              {/if}
+              {#if details?.runtime_minutes}<span class="status-pill muted">{details.runtime_minutes} min</span>{/if}
+              {#if !isTV && item.height}
+                <span class="status-pill info">{item.height >= 2000 ? '4K UHD' : `${item.height}p`}</span>
+              {/if}
+              {#if !isTV && item.hdr}<span class="status-pill warn">HDR</span>{/if}
+              {#if !isTV && item.audio_channels && item.audio_channels >= 6}
+                <span class="status-pill ok">{expanded ? '5.1 Surround' : '5.1'}</span>
+              {/if}
+              {#if !isTV && item.duration_sec && item.duration_sec > 0 && !details?.runtime_minutes}
+                <span class="status-pill muted">{formatDuration(item.duration_sec)}</span>
+              {/if}
+              {#if isTV && tvSeasons.length > 0}
+                <span class="status-pill info">
+                  {tvSeasons.length}S · {tvSummary.total}
+                  {#if isWatchlistedOrTracked}
+                    {' | '}
+                    <span class:count-red={tvSummary.missing > 0 && Boolean(nzbCount && nzbCount > 0)}>
+                      {tvSummary.owned}
+                    </span>
+                  {/if}
+                </span>
+              {:else if item.season_count}
+                <span class="status-pill info">{item.season_count}S · {item.episode_count || 0}E</span>
+              {/if}
+              {#if expanded && nzbCount && nzbCount > 0}
+                <span class="status-pill ok">{nzbCount} NZBs</span>
+              {/if}
+              {#if expanded && directorName}
+                <span class="status-pill muted">{isTV ? 'Creator' : 'Director'}: {directorName}</span>
+              {/if}
             {/if}
 
-            <!-- Streaming Service or Cinema Only / Release Availability Pill -->
+            <!-- Streaming Service or Cinema Only pill -->
             {#if flatStreamingProviders.length > 0}
               {#each flatStreamingProviders.slice(0, expanded ? 4 : 2) as svc (svc)}
                 <span class="status-pill stream-pill">{svc}</span>
@@ -988,128 +1509,198 @@
 
           {#if expanded}
             <div class="preview-actions" data-tv-expanded-top-row>
-              {#if playableId && (onPlayItem || onWatch)}
+              <!-- Drill-down back button for Season / Episode -->
+              {#if isTV && drillLevel === 'season'}
                 <button
                   type="button"
-                  class="exp-btn exp-btn-primary"
+                  class="exp-btn"
                   data-tv-focusable
                   data-tv-expanded-primary
                   data-tv-expanded-top-action
-                  onclick={() => {
-                    if (onPlayItem) onPlayItem(playableId, playbackState.startFromZero);
-                    else if (onWatch && item) onWatch(item, playbackState.startFromZero);
-                  }}
+                  onclick={drillToShow}
                 >
-                  {playbackState.label}
+                  ← {showTitle}
                 </button>
-              {:else}
-                <!-- Streaming App Watch Buttons (with real app icon & deep-link right to the title!) -->
-                {#each matchedStreamingApps.slice(0, 2) as app, idx (app.packageName)}
+              {:else if isTV && drillLevel === 'episode' && selectedSeason}
+                <button
+                  type="button"
+                  class="exp-btn"
+                  data-tv-focusable
+                  data-tv-expanded-top-action
+                  onclick={() => drillToSeason(selectedSeason.season_number)}
+                >
+                  ← Season {selectedSeason.season_number}
+                </button>
+              {/if}
+
+              <!-- Primary Action Button ONLY on Movie or drilled-down Episode (NEVER on Show or Season!) -->
+              {#if !isTV || drillLevel === 'episode'}
+                {#if activePlayableId && (onPlayItem || onWatch)}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-stream"
-                    class:exp-btn-primary={idx === 0}
+                    class="exp-btn exp-btn-primary"
                     data-tv-focusable
-                    data-tv-expanded-primary={idx === 0 ? '' : undefined}
+                    data-tv-expanded-primary
+                    data-tv-expanded-top-action
+                    onclick={() => {
+                      if (onPlayItem) onPlayItem(activePlayableId, playbackState.startFromZero);
+                      else if (onWatch && item) onWatch(item, playbackState.startFromZero);
+                    }}
+                  >
+                    {playbackState.label}
+                  </button>
+                {:else if matchedStreamingApps.length > 0}
+                  {@const primaryApp = matchedStreamingApps[0]}
+                  <button
+                    type="button"
+                    class="exp-btn exp-btn-primary exp-btn-stream"
+                    data-tv-focusable
+                    data-tv-expanded-primary
                     data-tv-expanded-top-action
                     onclick={() => {
                       if (!item) return;
                       onLaunchStreamingApp?.({
-                        packageName: app.packageName,
-                        appLabel: app.appLabel,
-                        providerName: app.providerName,
-                        androidTVUrl: app.androidTVUrl,
-                        webUrl: app.webUrl,
-                        title: details?.title || item.title
+                        packageName: primaryApp.packageName,
+                        appLabel: primaryApp.appLabel,
+                        providerName: primaryApp.providerName,
+                        androidTVUrl: primaryApp.androidTVUrl,
+                        webUrl: primaryApp.webUrl,
+                        title: activeHeading
                       });
                     }}
                   >
-                    {#if app.iconUrl}
+                    {#if primaryApp.iconUrl}
                       <img
-                        src={app.iconUrl}
-                        alt={app.appLabel}
+                        src={primaryApp.iconUrl}
+                        alt={primaryApp.appLabel}
                         class="exp-app-icon"
-                        class:exp-app-banner={app.isBanner}
+                        class:exp-app-banner={primaryApp.isBanner}
                         decoding="async"
                       />
                     {/if}
-                    <span>{app.isBanner ? 'Watch' : `Watch · ${app.appLabel}`}</span>
+                    <span>{primaryApp.isBanner ? '▶ Play' : `▶ Play · ${primaryApp.appLabel}`}</span>
                   </button>
-                {/each}
-
-                <!-- Combined Add to List button (replaces separate Download + Watchlist) -->
-                {#if item.tmdb_id > 0}
+                {:else if !dark && webStreamingProvider}
                   <button
                     type="button"
-                    class="exp-btn"
-                    class:exp-btn-primary={matchedStreamingApps.length === 0 && !isOnList && !isDownloadingNow}
-                    class:exp-btn-listed={isOnList || isDownloadingNow}
+                    class="exp-btn exp-btn-primary"
+                    data-tv-focusable
+                    data-tv-expanded-primary
+                    data-tv-expanded-top-action
+                    onclick={() => {
+                      if (webStreamingProvider.web_url) {
+                        window.open(webStreamingProvider.web_url, '_blank', 'noopener');
+                      }
+                    }}
+                  >
+                    ▶ Play · {webStreamingProvider.name}
+                  </button>
+                {:else if nzbCount && nzbCount > 0}
+                  <button
+                    type="button"
+                    class="exp-btn exp-btn-primary"
                     disabled={actionBusy}
                     data-tv-focusable
-                    data-tv-expanded-primary={matchedStreamingApps.length === 0 ? '' : undefined}
+                    data-tv-expanded-primary
                     data-tv-expanded-top-action
-                    onclick={() => void addExpandedToList()}
+                    onclick={() => void startDownloadAndPlay()}
                   >
-                    {#if actionBusy}
-                      Checking…
-                    {:else if isDownloadingNow}
-                      ⬇ Downloading…
-                    {:else if isOnList}
-                      ✓ On List
-                    {:else}
-                      + Add to List
-                    {/if}
+                    {actionBusy ? 'Starting…' : '⬇▶ Download & Play'}
                   </button>
-                {/if}
-
-                <!-- Optional Download Anyway button: shown ONLY when on an installed app, added to List, AND an NZB is available -->
-                {#if matchedStreamingApps.length > 0 && isOnList && nzbAvailableForDownload && !isDownloadingNow && item.tmdb_id > 0}
+                {:else if item.tmdb_id > 0}
                   <button
                     type="button"
                     class="exp-btn"
-                    disabled={downloadBusy}
+                    class:exp-btn-primary={!isMonitored}
+                    class:exp-btn-listed={isMonitored}
+                    disabled={actionBusy || nzbChecking}
                     data-tv-focusable
+                    data-tv-expanded-primary
                     data-tv-expanded-top-action
-                    onclick={() => void startExpandedDownload()}
+                    onclick={() => void applyWatchlistAction('monitor')}
                   >
-                    {downloadBusy ? 'Starting…' : '⬇ Download'}
+                    {nzbChecking ? 'Checking…' : isMonitored ? '✓ Monitored' : 'Monitor'}
                   </button>
                 {/if}
               {/if}
+
+              <!-- Right-justified Unified Eyeball Icon (NO standalone Download icon!) -->
+              {#if item.tmdb_id > 0}
+                <button
+                  type="button"
+                  class="exp-eye-btn"
+                  class:active={currentEyeActive}
+                  disabled={actionBusy}
+                  aria-label="Watchlist & Monitor"
+                  title="Watchlist & Monitor"
+                  aria-expanded={eyePopupOpen}
+                  data-tv-focusable
+                  data-tv-eye-btn
+                  data-tv-expanded-primary={isTV && drillLevel === 'show' ? '' : undefined}
+                  data-tv-expanded-top-action
+                  onclick={toggleEyePopup}
+                >
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                </button>
+              {/if}
             </div>
+
+            <!-- Eyeball Action Popup: Save for Later | Monitor | Both -->
+            {#if eyePopupOpen}
+              <div class="exp-eye-popup" role="menu" data-tv-eye-popup>
+                <button
+                  type="button"
+                  class="exp-eye-opt"
+                  disabled={actionBusy}
+                  data-tv-focusable
+                  onclick={() => void applyWatchlistAction('save')}
+                >
+                  Save for Later
+                </button>
+                <button
+                  type="button"
+                  class="exp-eye-opt"
+                  disabled={actionBusy}
+                  data-tv-focusable
+                  onclick={() => void applyWatchlistAction('monitor')}
+                >
+                  Monitor
+                </button>
+                <button
+                  type="button"
+                  class="exp-eye-opt exp-eye-opt-accent"
+                  disabled={actionBusy}
+                  data-tv-focusable
+                  onclick={() => void applyWatchlistAction('both')}
+                >
+                  Both
+                </button>
+                {#if isMonitored || currentSeasonMonitored}
+                  <button
+                    type="button"
+                    class="exp-eye-opt exp-eye-opt-danger"
+                    disabled={actionBusy}
+                    data-tv-focusable
+                    onclick={() => void stopMonitoring()}
+                  >
+                    Stop Monitoring
+                  </button>
+                {/if}
+              </div>
+            {/if}
           {:else if !fillHeight}
+            <!-- Compact Desktop Web Preview Actions (Movie Play if owned + Eyeball + More Info; NO standalone Download!) -->
             <div class="preview-actions">
-              {#if (item.library_item_id || item.show_group) && onWatch}
+              {#if !isTV && item.library_item_id && onWatch}
                 <button
                   type="button"
                   class="mwap-btn mwap-btn-primary"
                   onclick={() => onWatch(item, playbackState.startFromZero)}
                 >
                   {playbackState.label}
-                </button>
-              {:else if onDownload && item.local_status !== 'in_library'}
-                <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => onDownload(item)}>
-                  ⬇ Download
-                </button>
-              {/if}
-
-              {#if onWatchlist && !item.library_item_id && !item.show_group}
-                <button type="button" class="mwap-btn" onclick={() => onWatchlist(item)}>
-                  + Watchlist
-                </button>
-              {/if}
-
-              {#if onPickNZB && !dark && !tvToken && item.tmdb_id > 0}
-                {@const cachedNzbs = discoverCache.getNZBReleases(`${item.media_type}:${item.tmdb_id}`)}
-                {@const cachedCount = cachedNzbs ? cachedNzbs.filter((r) => !r.rejected && !r.is_blocklisted).length : null}
-                <button
-                  type="button"
-                  class="mwap-btn"
-                  style={cachedCount && cachedCount > 0 ? 'border-color:#10b981;color:#10b981;' : ''}
-                  onclick={() => onPickNZB(item)}
-                  title="View & pick available Usenet NZB releases"
-                >
-                  {cachedCount !== null ? (cachedCount > 0 ? `NZB · ${cachedCount}` : 'No NZBs') : 'NZB Releases'}
                 </button>
               {/if}
 
@@ -1118,12 +1709,44 @@
                   More Info
                 </button>
               {/if}
+
+              {#if item.tmdb_id > 0}
+                <button
+                  type="button"
+                  class="exp-eye-btn compact-eye-btn"
+                  class:active={currentEyeActive}
+                  disabled={actionBusy}
+                  aria-label="Watchlist & Monitor"
+                  title="Watchlist & Monitor"
+                  aria-expanded={eyePopupOpen}
+                  onclick={toggleEyePopup}
+                >
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                </button>
+              {/if}
             </div>
+
+            {#if eyePopupOpen}
+              <div class="exp-eye-popup" role="menu">
+                <button type="button" class="exp-eye-opt" disabled={actionBusy} onclick={() => void applyWatchlistAction('save')}>
+                  Save for Later
+                </button>
+                <button type="button" class="exp-eye-opt" disabled={actionBusy} onclick={() => void applyWatchlistAction('monitor')}>
+                  Monitor
+                </button>
+                <button type="button" class="exp-eye-opt exp-eye-opt-accent" disabled={actionBusy} onclick={() => void applyWatchlistAction('both')}>
+                  Both
+                </button>
+              </div>
+            {/if}
           {/if}
         </div>
 
-        <!-- DESCRIPTION (Compact: clamped preview | Expanded: Lower 1/3 full-width, focusable D-pad stop between Actions and Cast) -->
-        {#if details?.overview || item.overview}
+        <!-- DESCRIPTION (Expanded: Lower 1/3 full-width, focusable D-pad stop between Actions and Seasons/Episodes/Cast) -->
+        {#if activeDescription}
           <div class="pane-desc" data-tv-expanded-desc-group={expanded ? '' : undefined}>
             {#if expanded}
               <button
@@ -1132,64 +1755,109 @@
                 data-tv-focusable
                 data-tv-expanded-desc
                 aria-label="Description"
+                title={activeDescription}
                 onclick={() => {}}
               >
-                <p class="pane-overview">{details?.overview || item.overview}</p>
+                <p class="pane-overview">{activeDescription}</p>
               </button>
             {:else}
-              <p class="pane-overview">{details?.overview || item.overview}</p>
+              <p class="pane-overview" title={activeDescription}>{activeDescription}</p>
             {/if}
           </div>
         {/if}
       </div>
 
-      <!-- BELOW THE FOLD IN EXPANDED MODE (Arrow down to explore Seasons, Cast/Actors, Related & Extras) -->
+      <!-- BELOW THE FOLD IN EXPANDED MODE: Borderless Seasons OR Horizontal Episodes -> Cast & Actors -> Similar -->
       {#if expanded}
         <div class="expanded-below">
-          {#if showGroup && showGroup.seasons.length > 0}
-            <section class="expanded-section">
-              <h3>Seasons &amp; Episodes</h3>
-              <div class="preview-badges">
-                {#each showGroup.seasons as sea, idx (sea.season_number)}
+          {#if isTV && drillLevel === 'show'}
+            {#if tvSeasonsLoading && tvSeasons.length === 0}
+              <p style="margin:0;font-size:0.82rem;color:#94a3b8;">Loading…</p>
+            {:else if tvSeasons.length > 0}
+              <!-- Borderless Season Cover Art Tiles (NO header, NO border, NO instructions) -->
+              <div class="exp-season-strip" data-tv-horiz-strip data-tv-season-grid>
+                {#each tvSeasons as sea (sea.season_number)}
+                  {@const sPoster = sea.poster_url || details?.poster_url || item.poster_url || ''}
+                  {@const missingHasNzb = sea.missing_count > 0 && Boolean(nzbCount && nzbCount > 0)}
                   <button
                     type="button"
-                    class="exp-chip"
-                    class:active={activeSeasonIdx === idx}
+                    class="exp-season-tile"
                     data-tv-focusable
-                    onclick={() => (activeSeasonIdx = idx)}
+                    data-tv-horiz-item
+                    title={sea.name || `Season ${sea.season_number}`}
+                    onclick={() => drillToSeason(sea.season_number)}
                   >
-                    Season {sea.season_number} ({sea.episodes.length})
+                    <div class="exp-season-poster">
+                      {#if sPoster}
+                        <img
+                          use:cachedImg={tmdbImageUrl(sPoster, 'w185', tvToken)}
+                          alt={sea.name || `Season ${sea.season_number}`}
+                          decoding="async"
+                        />
+                      {:else}
+                        <div class="preview-fallback" style="font-size:0.78rem;">S{sea.season_number}</div>
+                      {/if}
+                      <span class="exp-season-badge">
+                        {sea.total_count}
+                        {#if isWatchlistedOrTracked}
+                          {' | '}
+                          <span class:count-red={missingHasNzb}>{sea.owned_count}</span>
+                        {/if}
+                      </span>
+                    </div>
+                    <span class="exp-season-name">{sea.name || `Season ${sea.season_number}`}</span>
                   </button>
                 {/each}
               </div>
-              {#if showGroup.seasons[activeSeasonIdx]}
-                <div class="expanded-episodes">
-                  {#each showGroup.seasons[activeSeasonIdx].episodes as ep (ep.id)}
-                    {@const epPlay = getPlaybackButtonState(ep.watch_progress, ep.duration_sec)}
-                    <button
-                      type="button"
-                      class="exp-ep-row"
-                      data-tv-focusable
-                      onclick={() => onPlayItem?.(ep.id, epPlay.startFromZero)}
-                    >
-                      <div>
-                        <strong>
-                          S{String(ep.season_number || 1).padStart(2, '0')}E{String(ep.episode_number || 1).padStart(2, '0')}
-                          {ep.episode_title ? ` — ${ep.episode_title}` : ''}
-                        </strong>
-                        <div style="font-size:0.74rem;color:#94a3b8;">
-                          {ep.height && ep.height >= 2000 ? '4K' : ep.height ? `${ep.height}p` : 'HD'}
-                          {ep.hdr ? ' · HDR' : ''}
-                          {ep.audio_channels && ep.audio_channels >= 6 ? ' · 5.1' : ''}
-                          · {formatDuration(ep.duration_sec)} · {formatBytes(ep.size_bytes)}
-                        </div>
-                      </div>
-                      <span style="color:#a78bfa;font-weight:700;white-space:nowrap;">{epPlay.label}</span>
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-            </section>
+            {/if}
+          {:else if isTV && drillLevel === 'season' && selectedSeason}
+            <!-- Horizontal Episode Rows (1..N): Row 1 Title, Row 2 2-line Description, Row 3 Info Pills -->
+            <div class="expanded-episodes">
+              {#each selectedSeason.episodes as ep (ep.episode_number)}
+                <button
+                  type="button"
+                  class="exp-ep-row"
+                  data-tv-focusable
+                  onfocus={() => {
+                    focusedEpisodeOverview = ep.overview || '';
+                  }}
+                  onmouseenter={() => {
+                    if (ep.overview) focusedEpisodeOverview = ep.overview;
+                  }}
+                  onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
+                >
+                  <div class="exp-ep-title" title={`S${pad2(ep.season_number)}E${pad2(ep.episode_number)} — ${ep.name || `Episode ${ep.episode_number}`}`}>
+                    <strong>S{pad2(ep.season_number)}E{pad2(ep.episode_number)}</strong>
+                    <span>{ep.name || `Episode ${ep.episode_number}`}</span>
+                  </div>
+                  {#if ep.overview}
+                    <p class="exp-ep-desc" title={ep.overview}>{ep.overview}</p>
+                  {/if}
+                  <div class="exp-ep-pills">
+                    {#if ep.owned}
+                      <span class="status-pill ok">In Library</span>
+                    {:else if ep.aired}
+                      <span class="status-pill muted">Not in Library</span>
+                    {:else}
+                      <span class="status-pill info">Upcoming</span>
+                    {/if}
+                    {#if ep.air_date}
+                      <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
+                    {/if}
+                    {#if ep.height}
+                      <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
+                    {/if}
+                    {#if ep.hdr}<span class="status-pill warn">HDR</span>{/if}
+                    {#if ep.audio_channels && ep.audio_channels >= 6}
+                      <span class="status-pill ok">5.1</span>
+                    {/if}
+                    {#if ep.duration_sec}
+                      <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
+                    {/if}
+                  </div>
+                </button>
+              {/each}
+            </div>
           {/if}
 
           {#if castList.length > 0}
@@ -1202,6 +1870,7 @@
                     class="exp-cast-card"
                     data-tv-focusable
                     data-tv-horiz-item
+                    title={actor.character ? `${actor.name} — ${actor.character}` : actor.name}
                     onclick={() => onSelectActor?.(actor)}
                   >
                     {#if actor.profile_url}
@@ -1209,9 +1878,9 @@
                     {:else}
                       <div class="exp-cast-fallback">{actor.name.slice(0, 2).toUpperCase()}</div>
                     {/if}
-                    <strong style="font-size:0.76rem;line-height:1.18;">{actor.name}</strong>
+                    <strong class="exp-cast-name">{actor.name}</strong>
                     {#if actor.character}
-                      <span style="font-size:0.68rem;color:#94a3b8;line-height:1.12;">{actor.character}</span>
+                      <span class="exp-cast-char">{actor.character}</span>
                     {/if}
                   </button>
                 {/each}
@@ -1221,7 +1890,7 @@
 
           {#if similarList.length > 0}
             <section class="expanded-section">
-              <h3>Similar &amp; Recommended</h3>
+              <h3>Similar {isTV ? 'Shows' : 'Movies'}</h3>
               <div class="exp-horiz-strip" data-tv-horiz-strip>
                 {#each similarList as sim (`${sim.media_type}-${sim.tmdb_id}`)}
                   <button
@@ -1229,6 +1898,7 @@
                     class="exp-similar-card"
                     data-tv-focusable
                     data-tv-horiz-item
+                    title={sim.title}
                     onclick={() => handleSelectSimilarCard(sim)}
                   >
                     <div class="exp-similar-poster">
@@ -1244,24 +1914,31 @@
               </div>
             </section>
           {:else if loadingDetails}
-            <p style="margin:0;font-size:0.82rem;color:#94a3b8;">Loading cast &amp; similar titles…</p>
-          {/if}
-
-          {#if watchProviders.length > 0}
-            <section class="expanded-section">
-              <h3>Where to Watch &amp; Extras</h3>
-              <div class="preview-badges">
-                {#each watchProviders.slice(0, 8) as wp (`${wp.category}-${wp.id}`)}
-                  <span class="status-pill muted">{wp.name} · {wp.category}</span>
-                {/each}
-              </div>
-            </section>
+            <p style="margin:0;font-size:0.82rem;color:#94a3b8;">Loading…</p>
           {/if}
         </div>
       {/if}
     </div>
   {/if}
 </aside>
+
+{#if theaterTarget}
+  <DownloadAndPlayOverlay
+    targetTitle={theaterTarget.title}
+    tmdbId={theaterTarget.tmdbId}
+    mediaType={theaterTarget.mediaType}
+    activityId={theaterTarget.activityId}
+    similarItems={similarList}
+    {tvToken}
+    onReadyToPlay={(libId) => {
+      theaterTarget = null;
+      onPlayItem?.(libId, false);
+    }}
+    onClose={() => {
+      theaterTarget = null;
+    }}
+  />
+{/if}
 
 <style>
   .preview-pane {
@@ -1309,7 +1986,6 @@
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
 
-  /* Compact 1/3 layout: stacked Hero -> Meta -> Desc */
   .pane-stage {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
@@ -1322,7 +1998,6 @@
     align-content: start;
   }
 
-  /* Expanded full-width layout: Left 1/3 Upper 2/3 = Title/Pills, Right 2/3 Upper 2/3 = Large Trailer, Lower 1/3 = Description */
   .preview-expanded .pane-stage {
     grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
     grid-template-rows: auto auto;
@@ -1376,7 +2051,6 @@
     display: block;
   }
 
-  /* Video stays invisible (opacity: 0) over cover art while pre-buffering so WebView NEVER shows a stretched play icon */
   .preview-trailer-video {
     position: absolute;
     inset: 0;
@@ -1429,14 +2103,12 @@
     font-weight: 600;
     cursor: pointer;
     backdrop-filter: blur(6px);
-    transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
   }
 
   .watch-trailer-btn:hover,
   .watch-trailer-btn:focus-visible {
     background: rgba(124, 58, 237, 0.92);
     border-color: rgba(196, 181, 253, 0.7);
-    transform: translateY(-1px);
     outline: none;
   }
 
@@ -1447,7 +2119,6 @@
     z-index: 3;
     display: inline-flex;
     align-items: center;
-    gap: 0.25rem;
     padding: 0.28rem 0.62rem;
     border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.25);
@@ -1457,14 +2128,6 @@
     font-size: 0.74rem;
     font-weight: 600;
     cursor: pointer;
-    backdrop-filter: blur(6px);
-  }
-
-  .stop-trailer-btn:hover,
-  .stop-trailer-btn:focus-visible {
-    background: rgba(220, 38, 38, 0.88);
-    border-color: rgba(252, 165, 165, 0.7);
-    outline: none;
   }
 
   .stop-trailer-btn.stop-trailer-left {
@@ -1487,19 +2150,9 @@
     font: inherit;
     font-size: 0.8rem;
     font-weight: 600;
-    line-height: 1;
     display: grid;
     place-items: center;
     cursor: pointer;
-    backdrop-filter: blur(6px);
-    transition: background 140ms ease, border-color 140ms ease;
-  }
-
-  .preview-dismiss-btn:hover,
-  .preview-dismiss-btn:focus-visible {
-    background: rgba(15, 23, 42, 0.94);
-    border-color: rgba(255, 255, 255, 0.55);
-    outline: none;
   }
 
   .preview-fallback {
@@ -1514,7 +2167,6 @@
     text-align: center;
   }
 
-  /* Minimal numeric countdown badge (number only) */
   .preview-countdown-pill {
     position: absolute;
     right: 0.5rem;
@@ -1548,8 +2200,15 @@
     overflow: hidden;
   }
 
+  .pane-title:hover {
+    display: block;
+    line-clamp: unset;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+
   .preview-expanded .pane-title {
-    font-size: 1.45rem;
+    font-size: 1.4rem;
     line-clamp: 3;
     -webkit-line-clamp: 3;
   }
@@ -1575,6 +2234,11 @@
   .cinema-pill {
     background: #3b1d0a;
     color: #fcd34d;
+  }
+
+  .count-red {
+    color: #f87171;
+    font-weight: 800;
   }
 
   .preview-genres {
@@ -1604,6 +2268,13 @@
     overflow: hidden;
   }
 
+  .pane-overview:hover {
+    display: block;
+    line-clamp: unset;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+
   .preview-expanded .pane-overview {
     font-size: 0.9rem;
     line-height: 1.5;
@@ -1616,6 +2287,7 @@
   .preview-actions {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 0.45rem;
     padding-top: 0.25rem;
   }
@@ -1628,7 +2300,7 @@
   }
 
   .expanded-feedback {
-    padding: 0.45rem 0.7rem;
+    padding: 0.4rem 0.65rem;
     border-radius: 8px;
     border: 1px solid var(--tv-accent, #7c3aed);
     background: #0f172a;
@@ -1640,7 +2312,7 @@
     color: #f8fafc;
     border: 2px solid var(--tv-card-border, #334155);
     border-radius: 8px;
-    padding: 0.46rem 0.9rem;
+    padding: 0.46rem 0.88rem;
     font: inherit;
     font-size: 0.86rem;
     font-weight: 600;
@@ -1682,6 +2354,67 @@
     border-radius: 4px;
   }
 
+  .exp-eye-btn {
+    margin-left: auto;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    border-radius: 10px;
+    border: 2px solid var(--tv-card-border, #334155);
+    background: var(--tv-card, #1e293b);
+    color: #e2e8f0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .exp-eye-btn.active {
+    background: var(--tv-accent-soft, #2e1065);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #c4b5fd;
+  }
+
+  .compact-eye-btn {
+    width: 34px;
+    height: 34px;
+    border-width: 1px;
+  }
+
+  .exp-eye-popup {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.38rem;
+    padding: 0.45rem;
+    border-radius: 10px;
+    border: 1px solid var(--tv-card-border, #334155);
+    background: var(--tv-topbar, #050812);
+  }
+
+  .exp-eye-opt {
+    padding: 0.36rem 0.72rem;
+    border-radius: 8px;
+    border: 2px solid var(--tv-card-border, #334155);
+    background: var(--tv-card, #1e293b);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .exp-eye-opt-accent {
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+  }
+
+  .exp-eye-opt-danger {
+    border-color: #ef4444;
+    color: #fca5a5;
+  }
+
   .pane-desc-btn {
     width: 100%;
     text-align: left;
@@ -1703,32 +2436,153 @@
     background: var(--tv-card-focus-bg, #131c31);
   }
 
-  .exp-chip {
-    background: var(--tv-card, #1e293b);
-    color: #e2e8f0;
-    border: 2px solid var(--tv-card-border, #334155);
-    border-radius: 999px;
-    padding: 0.26rem 0.72rem;
-    font: inherit;
-    font-size: 0.78rem;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .exp-chip.active {
-    background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
-    color: #ffffff;
-  }
-
   .exp-btn:focus-visible,
-  .exp-chip:focus-visible,
+  .exp-eye-btn:focus-visible,
+  .exp-eye-opt:focus-visible,
+  .exp-season-tile:focus-visible,
   .exp-ep-row:focus-visible,
   .exp-cast-card:focus-visible,
   .exp-similar-card:focus-visible {
     outline: none;
     border-color: var(--tv-focus, #38bdf8);
     background: var(--tv-card-focus-bg, #1e293b);
+  }
+
+  /* Borderless Season Cover Art Tiles */
+  .exp-season-strip {
+    display: flex;
+    gap: 0.65rem;
+    overflow-x: auto;
+    padding: 0.15rem 0.15rem 0.35rem;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  }
+
+  .exp-season-tile {
+    flex: 0 0 112px;
+    padding: 0.18rem;
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+
+  .exp-season-poster {
+    position: relative;
+    width: 106px;
+    aspect-ratio: 2 / 3;
+    border-radius: 8px;
+    overflow: hidden;
+    background: #17192f;
+  }
+
+  .exp-season-poster img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .exp-season-badge {
+    position: absolute;
+    right: 5px;
+    bottom: 5px;
+    padding: 0.12rem 0.4rem;
+    border-radius: 6px;
+    background: rgba(5, 8, 18, 0.88);
+    color: #f8fafc;
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+
+  .exp-season-name {
+    font-size: 0.78rem;
+    font-weight: 600;
+    line-height: 1.18;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Horizontal Episode Rows (1..N): Title, 2-line Description, Info Pills */
+  .expanded-episodes {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .exp-ep-row {
+    width: 100%;
+    background: var(--tv-card, #111827);
+    color: #f8fafc;
+    border: 2px solid var(--tv-card-border, #1e293b);
+    border-radius: 10px;
+    padding: 0.6rem 0.85rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    text-align: left;
+    font: inherit;
+    font-size: 0.84rem;
+    cursor: pointer;
+  }
+
+  .exp-ep-title {
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    font-size: 0.88rem;
+    font-weight: 600;
+    min-width: 0;
+  }
+
+  .exp-ep-title strong {
+    color: #c4b5fd;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+  }
+
+  .exp-ep-title span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .exp-ep-row:hover .exp-ep-title span,
+  .exp-ep-row:focus-visible .exp-ep-title span {
+    white-space: normal;
+  }
+
+  .exp-ep-desc {
+    margin: 0;
+    font-size: 0.78rem;
+    line-height: 1.38;
+    color: #cbd5e1;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .exp-ep-row:hover .exp-ep-desc {
+    display: block;
+    line-clamp: unset;
+    -webkit-line-clamp: unset;
+    overflow: visible;
+  }
+
+  .exp-ep-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.28rem;
   }
 
   .expanded-section {
@@ -1741,29 +2595,6 @@
     margin: 0;
     font-size: 0.92rem;
     color: #e2e8f0;
-  }
-
-  .expanded-episodes {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
-    gap: 0.45rem;
-  }
-
-  .exp-ep-row {
-    width: 100%;
-    background: var(--tv-card, #111827);
-    color: #f8fafc;
-    border: 2px solid var(--tv-card-border, #1e293b);
-    border-radius: 8px;
-    padding: 0.5rem 0.75rem;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.65rem;
-    text-align: left;
-    font: inherit;
-    font-size: 0.82rem;
-    cursor: pointer;
   }
 
   .exp-horiz-strip {
@@ -1806,6 +2637,27 @@
     color: #cbd5e1;
   }
 
+  .exp-cast-name {
+    font-size: 0.76rem;
+    line-height: 1.18;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
+  .exp-cast-char {
+    font-size: 0.68rem;
+    color: #94a3b8;
+    line-height: 1.12;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+
   .exp-similar-card {
     flex: 0 0 108px;
     padding: 0.15rem;
@@ -1846,5 +2698,12 @@
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+
+  .exp-similar-card:hover .exp-similar-title {
+    display: block;
+    line-clamp: unset;
+    -webkit-line-clamp: unset;
+    overflow: visible;
   }
 </style>

@@ -253,16 +253,16 @@
       {/if}
     </div>
     <div class="theater-controls">
-      <button type="button" class="theater-btn" onclick={prevTrailer} disabled={queue.length < 2}>
+      <button type="button" class="theater-btn" data-tv-focusable onclick={prevTrailer} disabled={queue.length < 2}>
         ⏮ Prev
       </button>
-      <button type="button" class="theater-btn" onclick={nextTrailer} disabled={queue.length < 2}>
+      <button type="button" class="theater-btn" data-tv-focusable onclick={nextTrailer} disabled={queue.length < 2}>
         Next ⏭
       </button>
-      <button type="button" class="theater-btn" onclick={() => (muted = !muted)}>
+      <button type="button" class="theater-btn" data-tv-focusable onclick={() => (muted = !muted)}>
         {muted ? '🔇 Unmute' : '🔊 Mute'}
       </button>
-      <button type="button" class="theater-btn theater-btn-close" onclick={onClose} aria-label="Close theater">
+      <button type="button" class="theater-btn theater-btn-close" data-tv-focusable onclick={onClose} aria-label="Close theater">
         ✕ Close
       </button>
     </div>
@@ -283,7 +283,7 @@
           autoplay
           {muted}
           playsinline
-          controls
+          controls={!tvToken}
           onended={nextTrailer}
           onerror={() => (nativeFailed = true)}
         ></video>
@@ -330,12 +330,13 @@
           <button
             type="button"
             class="mwap-btn mwap-btn-primary"
+            data-tv-focusable
             onclick={() => onReadyToPlay(readyItemId)}
           >
             ▶ Watch Now{autoLaunchSec > 0 ? ` (${autoLaunchSec}s)` : ''}
           </button>
           {#if autoLaunchSec > 0}
-            <button type="button" class="theater-btn" onclick={() => (autoLaunchSec = 0)}>
+            <button type="button" class="theater-btn" data-tv-focusable onclick={() => (autoLaunchSec = 0)}>
               Stay on Trailers
             </button>
           {/if}
@@ -408,9 +409,11 @@
     cursor: pointer;
   }
 
-  .theater-btn:hover:not(:disabled) {
-    border-color: #7c3aed;
-    background: rgba(124, 58, 237, 0.3);
+  .theater-btn:hover:not(:disabled),
+  .theater-btn:focus-visible {
+    border-color: #38bdf8;
+    background: rgba(124, 58, 237, 0.35);
+    outline: none;
   }
 
   .theater-btn:disabled {
