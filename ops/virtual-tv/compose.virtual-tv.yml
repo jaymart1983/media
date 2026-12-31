@@ -1,0 +1,107 @@
+# Staging Media Server + Hardware-Accelerated KVM Virtual Android TV
+# Runs completely isolated from production `media-app-1` and your living-room Chromecast.
+#
+# Usage on Unraid:
+#   docker compose -p media-staging \
+#     -f /mnt/user/appdata/media/src/ops/virtual-tv/compose.virtual-tv.yml \
+#     --env-file /mnt/user/appdata/homelab-google-oauth.env \
+#     --env-file /mnt/user/appdata/media/env/media.env \
+#     up -d
+
+name: media-staging
+
+services:
+  staging-app:
+    container_name: media-staging
+    image: ghcr.io/jaymart1983/media:staging
+    restart: unless-stopped
+    user: "99:100"
+    read_only: true
+    tmpfs:
+      - /tmp
+    devices:
+      - /dev/dri:/dev/dri
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "8099:8080"
+    networks:
+      homelab-db: {}
+      homelab-ingress:
+        aliases:
+          - media-staging
+    environment:
+      HOME: /tmp
+      APP_SLUG: media
+      APP_NAME: "Media (Staging)"
+      APP_PUBLIC_ORIGIN: ${MEDIA_STAGING_ORIGIN:-http://192.168.10.211:8099}
+      APP_SESSION_KEY: ${APP_SESSION_KEY:-${SESSION_SECRET:-${MEDIA_SESSION_SECRET:?}}}
+      MEDIA_TOKEN_ENCRYPTION_KEY: ${MEDIA_TOKEN_ENCRYPTION_KEY:-${APP_ENCRYPTION_KEY:-}}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-${HOMELAB_GOOGLE_CLIENT_ID:?}}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-${HOMELAB_GOOGLE_CLIENT_SECRET:?}}
+      AUTH_ALLOWED_EMAILS: ${AUTH_ALLOWED_EMAILS:-${MEDIA_AUTH_ALLOWED_EMAILS:?}}
+      AUTH_ADMIN_EMAILS: ${AUTH_ADMIN_EMAILS:-${MEDIA_AUTH_ADMIN_EMAILS:?}}
+      AUTH_PASSKEY_ENABLED: ${AUTH_PASSKEY_ENABLED:-${MEDIA_AUTH_PASSKEY_ENABLED:-true}}
+      AUTH_EMAIL_OTP_ENABLED: ${AUTH_EMAIL_OTP_ENABLED:-${MEDIA_AUTH_EMAIL_OTP_ENABLED:-true}}
+      AUTH_SMS_OTP_ENABLED: ${AUTH_SMS_OTP_ENABLED:-${MEDIA_AUTH_SMS_OTP_ENABLED:-false}}
+      AUTH_TOTP_ENABLED: ${AUTH_TOTP_ENABLED:-${MEDIA_AUTH_TOTP_ENABLED:-true}}
+      AUTH_PASSWORD_ENABLED: ${AUTH_PASSWORD_ENABLED:-${MEDIA_AUTH_PASSWORD_ENABLED:-false}}
+      AUTH_ALLOW_PUBLIC_SIGNUP: ${AUTH_ALLOW_PUBLIC_SIGNUP:-${MEDIA_AUTH_ALLOW_PUBLIC_SIGNUP:-false}}
+      AUTH_DEFAULT_ROLE: ${AUTH_DEFAULT_ROLE:-${MEDIA_AUTH_DEFAULT_ROLE:-member}}
+      AUTH_SESSION_DAYS: ${AUTH_SESSION_DAYS:-${MEDIA_AUTH_SESSION_DAYS:-60}}
+      AUTH_SSO_TRUSTED_ISSUERS: ${AUTH_SSO_TRUSTED_ISSUERS:-${MEDIA_AUTH_SSO_TRUSTED_ISSUERS:-}}
+      AUTH_SSO_APPS: ${AUTH_SSO_APPS:-}
+      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-${MEDIA_TURNSTILE_SITE_KEY:-}}
+      TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-${MEDIA_TURNSTILE_SECRET_KEY:-}}
+      DATABASE_URL: ${DATABASE_URL:-postgres://media_app:${MEDIA_DB_APP_PASSWORD:-}@${MEDIA_DB_HOST:-homelab-postgres}:5432/media?sslmode=disable}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-${MEDIA_GEMINI_API_KEY:-}}
+      GEMINI_MODEL: ${GEMINI_MODEL:-${MEDIA_GEMINI_MODEL:-gemini-2.5-flash}}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      TMDB_REGION: ${TMDB_REGION:-US}
+      MEDIA_ROOT: ${MEDIA_ROOT:-/media}
+      MEDIA_SUBFOLDERS: ${MEDIA_SUBFOLDERS:-}
+      DOWNLOADS_ROOT: /downloads
+      TRANSCODE_TEMP_DIR: /temp
+      MEDIA_ADB_KEY_DIR: /data/adb
+      TRANSCODE_CONCURRENCY: "1"
+      TRANSCODE_KEEP_BACKUP: "false"
+      MEDIA_NEWZNAB_INDEXERS_JSON: ${MEDIA_NEWZNAB_INDEXERS_JSON:-}
+      MEDIA_USENET_SERVERS_JSON: ${MEDIA_USENET_SERVERS_JSON:-}
+    volumes:
+      - ${MEDIA_HOST_PATH:-/mnt/main/data/media}:/media:ro
+      - ${DOWNLOADS_HOST_PATH:-/mnt/main/data/downloads}:/downloads:ro
+      - ${TRANSCODE_TEMP_HOST_PATH:-/mnt/user/appdata/media/temp}:/temp
+      - /mnt/user/appdata/media/virtual-tv/adb:/data/adb
+
+  android-tv-emu:
+    container_name: media-android-tv-emu
+    image: media-android-tv-emu:local
+    build:
+      context: .
+      dockerfile: Dockerfile.android-tv
+    restart: unless-stopped
+    privileged: false
+    devices:
+      - /dev/kvm:/dev/kvm
+    shm_size: "1g"
+    ports:
+      - "6080:6080"
+      - "127.0.0.1:5556:5555"
+    networks:
+      homelab-ingress:
+        aliases:
+          - media-android-tv-emu
+    environment:
+      EMU_MEMORY_MB: "2048"
+      EMU_CORES: "2"
+      EMU_WIDTH: "1920"
+      EMU_HEIGHT: "1080"
+      EMU_DPI: "320"
+    volumes:
+      - /mnt/user/appdata/media/virtual-tv/avd:/root/.android/avd
+
+networks:
+  homelab-db:
+    external: true
+  homelab-ingress:
+    external: true
