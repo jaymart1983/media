@@ -14,9 +14,7 @@ COPY --from=web /src/web/build ./web/build
 RUN CGO_ENABLED=0 GOOS=linux go build -mod=vendor -trimpath -ldflags="-s -w" -o /out/app ./cmd/media
 
 FROM debian:bookworm-slim
-ARG APP_COMMIT=""
-ENV APP_COMMIT=${APP_COMMIT} \
-    MEDIA_ROOT=/media \
+ENV MEDIA_ROOT=/media \
     TRANSCODE_TEMP_DIR=/temp \
     MEDIA_ADB_KEY_DIR=/data/adb \
     LIBVA_DRIVER_NAME=iHD
@@ -48,6 +46,9 @@ RUN set -eux; \
     groupadd -g 10001 media || true; \
     useradd -u 10001 -g 10001 -m -s /usr/sbin/nologin media || true; \
     chown -R 10001:10001 /media /temp /data/adb
+
+ARG APP_COMMIT=""
+ENV APP_COMMIT=${APP_COMMIT}
 
 COPY --from=builder /out/app /app
 EXPOSE 8080

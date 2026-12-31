@@ -255,55 +255,120 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 	params.Set("page", strconv.Itoa(page))
 	params.Set("language", "en-US")
 
-	// Current vs Future release filter (Discover tab toggle)
+	// Current vs Future release filter (Discover tab toggle — supports all, movie, and tv)
 	releaseFilter := strings.ToLower(strings.TrimSpace(req.ReleaseFilter))
 	if releaseFilter == "current" || releaseFilter == "future" {
-		mediaType := "movie"
-		if section == "tv" || req.MediaType == "tv" {
-			mediaType = "tv"
-		}
 		now := time.Now().UTC()
 		today := now.Format("2006-01-02")
 		tomorrow := now.AddDate(0, 0, 1).Format("2006-01-02")
 		futureHorizon := now.AddDate(1, 0, 0).Format("2006-01-02")
 
-		if req.ProviderID > 0 {
-			params.Set("watch_region", region)
-			params.Set("with_watch_providers", strconv.Itoa(req.ProviderID))
-			params.Set("with_watch_monetization_types", "flatrate")
-		}
-		if req.GenreID > 0 {
-			params.Set("with_genres", strconv.Itoa(req.GenreID))
-		}
-		params.Set("sort_by", "popularity.desc")
-		if releaseFilter == "current" {
-			if mediaType == "movie" {
-				params.Set("primary_release_date.lte", today)
-				params.Set("vote_count.gte", "15")
-			} else {
-				params.Set("first_air_date.lte", today)
-				params.Set("vote_count.gte", "10")
+		fetchKind := func(mt string) (*tmdbListResponse, []DiscoverItem, error) {
+			qp := url.Values{}
+			qp.Set("page", strconv.Itoa(page))
+			qp.Set("language", "en-US")
+			if req.ProviderID > 0 {
+				qp.Set("watch_region", region)
+				qp.Set("with_watch_providers", strconv.Itoa(req.ProviderID))
+				qp.Set("with_watch_monetization_types", "flatrate")
 			}
-		} else {
-			if mediaType == "movie" {
-				params.Set("primary_release_date.gte", tomorrow)
-				params.Set("primary_release_date.lte", futureHorizon)
-			} else {
-				params.Set("first_air_date.gte", tomorrow)
-				params.Set("first_air_date.lte", futureHorizon)
+			if req.GenreID > 0 {
+				qp.Set("with_genres", strconv.Itoa(req.GenreID))
 			}
+			qp.Set("sort_by", "popularity.desc")
+			if releaseFilter == "current" {
+				if mt == "movie" {
+					qp.Set("primary_release_date.lte", today)
+					qp.Set("vote_count.gte", "15")
+				} else {
+					qp.Set("first_air_date.lte", today)
+					qp.Set("vote_count.gte", "10")
+				}
+			} else {
+				if mt == "movie" {
+					qp.Set("primary_release_date.gte", tomorrow)
+					qp.Set("primary_release_date.lte", futureHorizon)
+				} else {
+					qp.Set("first_air_date.gte", tomorrow)
+					qp.Set("first_air_date.lte", futureHorizon)
+				}
+			}
+			raw, err := p.doGet(ctx, "/discover/"+mt, qp, 10*time.Minute)
+			if err != nil {
+				return nil, nil, err
+			}
+			var parsed tmdbListResponse
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				return nil, nil, err
+			}
+			items := make([]DiscoverItem, 0, len(parsed.Results))
+			for _, r := range parsed.Results {
+				items = append(items, r.toDiscoverItem(mt))
+			}
+			return &parsed, items, nil
 		}
-		raw, err := p.doGet(ctx, "/discover/"+mediaType, params, 10*time.Minute)
+
+		reqMT := strings.ToLower(strings.TrimSpace(req.MediaType))
+		if reqMT == "all" {
+			var (
+				mParsed, tParsed *tmdbListResponse
+				mItems, tItems   []DiscoverItem
+				mErr, tErr       error
+				wg               sync.WaitGroup
+			)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				mParsed, mItems, mErr = fetchKind("movie")
+			}()
+			go func() {
+				defer wg.Done()
+				tParsed, tItems, tErr = fetchKind("tv")
+			}()
+			wg.Wait()
+			if mErr != nil && tErr != nil {
+				return nil, mErr
+			}
+			merged := make([]DiscoverItem, 0, len(mItems)+len(tItems))
+			merged = append(merged, mItems...)
+			merged = append(merged, tItems...)
+			for i := 0; i < len(merged); i++ {
+				for j := i + 1; j < len(merged); j++ {
+					if merged[j].Popularity > merged[i].Popularity {
+						merged[i], merged[j] = merged[j], merged[i]
+					}
+				}
+			}
+			totalPages := 1
+			totalResults := len(merged)
+			if mParsed != nil {
+				totalPages = mParsed.TotalPages
+				totalResults = mParsed.TotalResults
+			}
+			if tParsed != nil {
+				if tParsed.TotalPages > totalPages {
+					totalPages = tParsed.TotalPages
+				}
+				totalResults += tParsed.TotalResults
+			}
+			return &DiscoverResult{
+				Section:      releaseFilter,
+				Region:       region,
+				Page:         page,
+				TotalPages:   totalPages,
+				TotalResults: totalResults,
+				Configured:   true,
+				Items:        merged,
+			}, nil
+		}
+
+		mediaType := "movie"
+		if section == "tv" || reqMT == "tv" {
+			mediaType = "tv"
+		}
+		parsed, items, err := fetchKind(mediaType)
 		if err != nil {
 			return nil, err
-		}
-		var parsed tmdbListResponse
-		if err := json.Unmarshal(raw, &parsed); err != nil {
-			return nil, err
-		}
-		items := make([]DiscoverItem, 0, len(parsed.Results))
-		for _, r := range parsed.Results {
-			items = append(items, r.toDiscoverItem(mediaType))
 		}
 		return &DiscoverResult{
 			Section:      releaseFilter,

@@ -45,7 +45,7 @@
   let shows = $state<TVShowGroup[]>([]);
   let topRated = $state<CinemaLibraryItem[]>([]);
   let genreRows = $state<GenreLibraryRow[]>([]);
-  let discoverKind = $state<'movie' | 'tv'>('movie');
+  let discoverKind = $state<'all' | 'movie' | 'tv'>('all');
   let discoverRelease = $state<'current' | 'future'>('current');
   let discoverProvider = $state(0);
   let discoverGenre = $state(0);
@@ -56,6 +56,7 @@
   let libTVGenres = $state<LibraryGenreStat[]>([]);
   let discoverItems = $state<DiscoverItem[]>([]);
   let loadingContent = $state(false);
+  let platformDropdownOpen = $state(false);
 
   // Preview, Expand-In-Place Details, Actor Filter, Virtualized Movies Window, Settings & Smart Back state
   let focusedItem = $state<PreviewCandidate | null>(null);
@@ -120,19 +121,19 @@
     }, 110);
   }
 
-  const visibleTVGenres = $derived(discoverKind === 'tv' ? allTVGenres : allMovieGenres);
-  const quickTVGenres = $derived.by<{ id: number; name: string; count?: number }[]>(() => {
-    const lib = discoverKind === 'tv' ? libTVGenres : libMovieGenres;
-    if (lib.length > 0) return lib;
-    return visibleTVGenres.slice(0, 6);
+  const visibleTVGenres = $derived.by<Genre[]>(() => {
+    if (discoverKind === 'tv') return allTVGenres;
+    if (discoverKind === 'movie') return allMovieGenres;
+    // 'all': deduplicated union of movie + TV genres sorted cleanly
+    const seen = new Map<number, Genre>();
+    for (const g of allMovieGenres) seen.set(g.id, g);
+    for (const g of allTVGenres) {
+      if (!seen.has(g.id)) seen.set(g.id, g);
+    }
+    return Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name));
   });
-  const remainingTVGenres = $derived.by<Genre[]>(() => {
-    const shownIds = new Set(quickTVGenres.map((g) => g.id));
-    return visibleTVGenres.filter((g) => !shownIds.has(g.id));
-  });
-  const selectedMoreGenre = $derived(
-    remainingTVGenres.find((g) => g.id === discoverGenre) || null
-  );
+  const selectedGenreObj = $derived(visibleTVGenres.find((g) => g.id === discoverGenre) || null);
+  const selectedPlatformObj = $derived(discoverProviders.find((p) => p.id === discoverProvider) || null);
 
   function tvHeaders(): Record<string, string> {
     const h: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -398,10 +399,13 @@
   }
 
   function openMoreGenresModal() {
+    platformDropdownOpen = false;
     moreGenresOpen = true;
     queueMicrotask(() => {
-      const first = document.querySelector<HTMLElement>('.tv-more-genres-modal [data-tv-focusable]');
-      first?.focus();
+      const active =
+        document.querySelector<HTMLElement>('.tv-more-genres-modal [data-tv-focusable].active') ||
+        document.querySelector<HTMLElement>('.tv-more-genres-modal [data-tv-focusable]');
+      active?.focus();
     });
   }
 
@@ -409,6 +413,25 @@
     moreGenresOpen = false;
     queueMicrotask(() => {
       const btn = document.querySelector<HTMLElement>('[data-tv-more-genres]');
+      btn?.focus();
+    });
+  }
+
+  function openPlatformDropdown() {
+    moreGenresOpen = false;
+    platformDropdownOpen = true;
+    queueMicrotask(() => {
+      const active =
+        document.querySelector<HTMLElement>('.tv-platform-modal [data-tv-focusable].active') ||
+        document.querySelector<HTMLElement>('.tv-platform-modal [data-tv-focusable]');
+      active?.focus();
+    });
+  }
+
+  function closePlatformDropdown() {
+    platformDropdownOpen = false;
+    queueMicrotask(() => {
+      const btn = document.querySelector<HTMLElement>('[data-tv-platform-dropdown]');
       btn?.focus();
     });
   }
@@ -888,6 +911,10 @@
       closeMoreGenresModal();
       return 'handled';
     }
+    if (platformDropdownOpen) {
+      closePlatformDropdown();
+      return 'handled';
+    }
     if (settingsOpen) {
       closeSettingsDrawer();
       return 'handled';
@@ -952,6 +979,7 @@
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
       document.querySelector('.tv-more-genres-modal') ||
+      document.querySelector('.tv-platform-modal') ||
       document.querySelector('.tv-settings-drawer');
     if (modalScope) {
       spatialFallbackWithin(modalScope, active, key);
@@ -978,11 +1006,57 @@
       if (key === 'ArrowUp') {
         return;
       }
-      // ArrowDown from Top Nav -> Expanded Details top row, Ready toast, or first content item
+      // ArrowDown from Top Nav -> Expanded Details, Discover lower filter bar, Ready toast, or first content item
       if (expandedItem) {
         focusExpandedPrimary();
         return;
       }
+      const subbar = document.querySelector<HTMLElement>('.tv-subbar');
+      if (subbar) {
+        const subItems = getFocusableIn(subbar);
+        if (subItems.length > 0) {
+          const aRect = active.getBoundingClientRect();
+          const ax = aRect.left + aRect.width / 2;
+          focusTVElement(pickClosestInVisualBand(subItems, ax, false));
+          return;
+        }
+      }
+      const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+      if (toastFirst) {
+        focusTVElement(toastFirst);
+        return;
+      }
+      const zones = getLeftScrollZones();
+      const firstContent =
+        (zones.length > 0 ? getFocusableIn(zones[0])[0] : null) ||
+        getFocusableIn(leftScrollEl)[0] ||
+        null;
+      focusTVElement(firstContent);
+      return;
+    }
+
+    // 1b. Discover Lower Filter Sub-Bar (.tv-subbar: All | Movies | TV | Current | Future | Genre ▾ | Platform ▾)
+    const subbar = document.querySelector<HTMLElement>('.tv-subbar');
+    if (subbar && active && subbar.contains(active)) {
+      const subItems = getFocusableIn(subbar);
+      const idx = subItems.indexOf(active);
+      if (key === 'ArrowRight') {
+        if (idx >= 0 && idx + 1 < subItems.length) {
+          focusTVElement(subItems[idx + 1]);
+        }
+        return;
+      }
+      if (key === 'ArrowLeft') {
+        if (idx > 0) {
+          focusTVElement(subItems[idx - 1]);
+        }
+        return;
+      }
+      if (key === 'ArrowUp') {
+        focusTVElement(getActiveTopNavEl());
+        return;
+      }
+      // ArrowDown -> first content tile below
       const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
       if (toastFirst) {
         focusTVElement(toastFirst);
@@ -1177,7 +1251,8 @@
           }
         } else {
           const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
-          focusTVElement(toastFirst || getActiveTopNavEl(), rapid);
+          const subbarFirst = getFocusableIn(document.querySelector('.tv-subbar'))[0];
+          focusTVElement(toastFirst || subbarFirst || getActiveTopNavEl(), rapid);
         }
         return;
       }
@@ -1424,6 +1499,115 @@
         </button>
       </div>
     </header>
+
+    {#if activeTab === 'discover' && !actorFilter}
+      <!-- Clean Single-Row Discover Lower Menu Bar: All | Movies | TV | Current | Future | Genre ▾ | Platform ▾ -->
+      <div class="tv-subbar" role="toolbar" aria-label="Discover filters">
+        <div class="tv-subbar-group" role="group" aria-label="Type">
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={discoverKind === 'all'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              discoverKind = 'all';
+              discoverGenre = 0;
+              void loadDiscover();
+            }}
+          >
+            All
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={discoverKind === 'movie'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              discoverKind = 'movie';
+              discoverGenre = 0;
+              void loadDiscover();
+            }}
+          >
+            Movies
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={discoverKind === 'tv'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              discoverKind = 'tv';
+              discoverGenre = 0;
+              void loadDiscover();
+            }}
+          >
+            TV
+          </button>
+        </div>
+
+        <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        <div class="tv-subbar-group" role="group" aria-label="Release timing">
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={discoverRelease === 'current'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              discoverRelease = 'current';
+              void loadDiscover();
+            }}
+          >
+            Current
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={discoverRelease === 'future'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              discoverRelease = 'future';
+              void loadDiscover();
+            }}
+          >
+            Future
+          </button>
+        </div>
+
+        <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="tv-sub-btn tv-sub-dropdown"
+          class:active={discoverGenre > 0}
+          data-tv-focusable
+          data-tv-subbar
+          data-tv-more-genres
+          onclick={openMoreGenresModal}
+        >
+          {selectedGenreObj ? `Genre: ${selectedGenreObj.name} ▾` : 'All Genres ▾'}
+        </button>
+
+        {#if discoverProviders.length > 0}
+          <button
+            type="button"
+            class="tv-sub-btn tv-sub-dropdown tv-sub-right"
+            class:active={discoverProvider > 0}
+            data-tv-focusable
+            data-tv-subbar
+            data-tv-platform-dropdown
+            onclick={openPlatformDropdown}
+          >
+            {selectedPlatformObj ? `${selectedPlatformObj.name} ▾` : 'All Platforms ▾'}
+          </button>
+        {/if}
+      </div>
+    {/if}
 
     {#if readyToast}
       <div class="tv-toast">
@@ -1835,134 +2019,6 @@
             </section>
           {:else if activeTab === 'discover'}
             <section class="tv-section">
-              <div class="tv-filters" style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.65rem;">
-                <button
-                  type="button"
-                  class="tv-btn"
-                  class:tv-btn-primary={discoverKind === 'movie'}
-                  data-tv-focusable
-                  onclick={() => {
-                    discoverKind = 'movie';
-                    discoverGenre = 0;
-                    void loadDiscover();
-                  }}
-                >
-                  Movies
-                </button>
-                <button
-                  type="button"
-                  class="tv-btn"
-                  class:tv-btn-primary={discoverKind === 'tv'}
-                  data-tv-focusable
-                  onclick={() => {
-                    discoverKind = 'tv';
-                    discoverGenre = 0;
-                    void loadDiscover();
-                  }}
-                >
-                  TV Shows
-                </button>
-                <button
-                  type="button"
-                  class="tv-btn"
-                  class:tv-btn-primary={discoverRelease === 'current'}
-                  data-tv-focusable
-                  onclick={() => {
-                    discoverRelease = 'current';
-                    void loadDiscover();
-                  }}
-                >
-                  Current
-                </button>
-                <button
-                  type="button"
-                  class="tv-btn"
-                  class:tv-btn-primary={discoverRelease === 'future'}
-                  data-tv-focusable
-                  onclick={() => {
-                    discoverRelease = 'future';
-                    void loadDiscover();
-                  }}
-                >
-                  Future Watchlist
-                </button>
-              </div>
-
-              {#if discoverProviders.length > 0}
-                <div class="tv-filters" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
-                  <button
-                    type="button"
-                    class="tv-chip"
-                    class:active={discoverProvider === 0}
-                    data-tv-focusable
-                    onclick={() => {
-                      discoverProvider = 0;
-                      void loadDiscover();
-                    }}
-                  >
-                    All Platforms
-                  </button>
-                  {#each discoverProviders as prov (prov.id)}
-                    <button
-                      type="button"
-                      class="tv-chip"
-                      class:active={discoverProvider === prov.id}
-                      data-tv-focusable
-                      onclick={() => {
-                        discoverProvider = discoverProvider === prov.id ? 0 : prov.id;
-                        void loadDiscover();
-                      }}
-                    >
-                      {prov.name}
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-
-              <!-- Unified Genre Chip Row: All + Quick Genres + More ▾ (remaining TMDB genres only, ZERO "YOUR GENRES:" label) -->
-              {#if quickTVGenres.length > 0 || remainingTVGenres.length > 0}
-                <div class="tv-genre-row" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;align-items:center;" role="group" aria-label="Filter by genre">
-                  <button
-                    type="button"
-                    class="tv-chip"
-                    class:active={discoverGenre === 0}
-                    data-tv-focusable
-                    onclick={() => {
-                      discoverGenre = 0;
-                      void loadDiscover();
-                    }}
-                  >
-                    All
-                  </button>
-                  {#each quickTVGenres as lg (lg.id)}
-                    <button
-                      type="button"
-                      class="tv-chip"
-                      class:active={discoverGenre === lg.id}
-                      data-tv-focusable
-                      onclick={() => {
-                        discoverGenre = discoverGenre === lg.id ? 0 : lg.id;
-                        void loadDiscover();
-                      }}
-                    >
-                      {lg.name}{#if lg.count} ({lg.count}){/if}
-                    </button>
-                  {/each}
-                  {#if remainingTVGenres.length > 0}
-                    <button
-                      type="button"
-                      class="tv-chip"
-                      class:active={Boolean(selectedMoreGenre)}
-                      data-tv-focusable
-                      data-tv-more-genres
-                      onclick={openMoreGenresModal}
-                    >
-                      {selectedMoreGenre ? `${selectedMoreGenre.name} ▾` : 'More ▾'}
-                    </button>
-                  {/if}
-                </div>
-              {/if}
-
               <div class="cinema-grid">
                 {#each discoverItems as item (`${item.media_type}-${item.tmdb_id}`)}
                   {@const st = localStatusMeta(item.local_status)}
@@ -2053,22 +2109,22 @@
   {/if}
 </div>
 
-<!-- D-Pad-Friendly More Genres Selector Modal (NO Close button — Back/Escape or backdrop closes cleanly) -->
+<!-- D-Pad-Friendly Genre Dropdown List Modal (NO Close button — Back/Escape or backdrop closes cleanly) -->
 {#if moreGenresOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="tv-overlay-backdrop"
     role="dialog"
     aria-modal="true"
-    aria-label="More genres"
+    aria-label="Select genre"
     tabindex={-1}
     onclick={(e) => {
       if (e.target === e.currentTarget) closeMoreGenresModal();
     }}
   >
     <div class="tv-more-genres-modal">
-      <h2 style="margin:0;font-size:1.25rem;">More Genres</h2>
-      <div style="display:flex;flex-wrap:wrap;gap:0.5rem;">
+      <h2 style="margin:0;font-size:1.15rem;">Select Genre</h2>
+      <div class="tv-dropdown-grid">
         <button
           type="button"
           class="tv-chip"
@@ -2082,7 +2138,7 @@
         >
           All Genres
         </button>
-        {#each remainingTVGenres as g (g.id)}
+        {#each visibleTVGenres as g (g.id)}
           <button
             type="button"
             class="tv-chip"
@@ -2095,6 +2151,55 @@
             }}
           >
             {g.name}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- D-Pad-Friendly Streaming Platform Dropdown Modal -->
+{#if platformDropdownOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Select streaming platform"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closePlatformDropdown();
+    }}
+  >
+    <div class="tv-more-genres-modal tv-platform-modal">
+      <h2 style="margin:0;font-size:1.15rem;">Streaming Platform</h2>
+      <div class="tv-dropdown-grid">
+        <button
+          type="button"
+          class="tv-chip"
+          class:active={discoverProvider === 0}
+          data-tv-focusable
+          onclick={() => {
+            discoverProvider = 0;
+            closePlatformDropdown();
+            void loadDiscover();
+          }}
+        >
+          All Platforms
+        </button>
+        {#each discoverProviders as prov (prov.id)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={discoverProvider === prov.id}
+            data-tv-focusable
+            onclick={() => {
+              discoverProvider = prov.id;
+              closePlatformDropdown();
+              void loadDiscover();
+            }}
+          >
+            {prov.name}
           </button>
         {/each}
       </div>
@@ -2335,6 +2440,90 @@
     padding: 0.68rem 1.25rem;
     font-size: 1.2rem;
     line-height: 1;
+  }
+
+  /* Clean Single-Row Discover Lower Menu Bar */
+  .tv-subbar {
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: 0.45rem;
+    padding: 0.36rem 0.95rem;
+    background: rgba(11, 17, 32, 0.94);
+    border-top: 1px solid rgba(148, 163, 184, 0.14);
+    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tv-subbar-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    flex-shrink: 0;
+  }
+
+  .tv-subbar-sep {
+    width: 1px;
+    height: 18px;
+    background: rgba(148, 163, 184, 0.24);
+    margin: 0 0.2rem;
+    flex-shrink: 0;
+  }
+
+  .tv-sub-btn {
+    border: 2px solid transparent;
+    border-radius: 8px;
+    background: transparent;
+    color: #cbd5e1;
+    padding: 0.28rem 0.68rem;
+    font: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 90ms ease-out, color 90ms ease-out, border-color 90ms ease-out;
+  }
+
+  .tv-sub-btn:hover {
+    background: rgba(148, 163, 184, 0.14);
+    color: #ffffff;
+  }
+
+  .tv-sub-btn.active {
+    background: #7c3aed;
+    color: #ffffff;
+  }
+
+  .tv-sub-dropdown {
+    background: rgba(30, 41, 59, 0.85);
+    border-color: rgba(148, 163, 184, 0.24);
+  }
+
+  .tv-sub-dropdown.active {
+    background: #7c3aed;
+    border-color: #7c3aed;
+  }
+
+  .tv-sub-right {
+    margin-left: auto;
+  }
+
+  .tv-sub-btn:focus-visible {
+    outline: none;
+    border-color: #38bdf8;
+    box-shadow: 0 0 0 2px #38bdf8;
+    color: #ffffff;
+  }
+
+  .tv-dropdown-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    max-height: 60vh;
+    overflow-y: auto;
   }
 
   .tv-btn {
