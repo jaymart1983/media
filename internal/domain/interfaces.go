@@ -95,6 +95,7 @@ type Store interface {
 	UpdateDownloadActivity(ctx context.Context, act *DownloadActivity) error
 	GetDownloadActivity(ctx context.Context, id string) (*DownloadActivity, error)
 	ListDownloadActivities(ctx context.Context, limit int) ([]DownloadActivity, error)
+	DeleteDownloadActivity(ctx context.Context, id string) error
 
 	// Phase 2/3: Watch Progress & 6-Char TV Pairing
 	UpsertWatchProgress(ctx context.Context, wp *WatchProgress) error

@@ -131,6 +131,14 @@
   });
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && focusedItem && !detailItem && !playingItemId) {
+      focusedItem = null;
+    }
+  }}
+/>
+
 <svelte:head>
   <title>Movies — Cinema</title>
 </svelte:head>
@@ -202,7 +210,7 @@
       </button>
     </div>
   {:else}
-    <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+    <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
       <div class="cinema-grid">
         {#each movies as m (m.id)}
           {@const cand = toCandidate(m)}
@@ -236,19 +244,22 @@
         {/each}
       </div>
 
-      <div class="cinema-preview-sticky">
-        <CinemaPreviewPane
-          item={focusedItem}
-          paused={Boolean(playingItemId || detailItem)}
-          onWatch={(it, fromZero = false) => {
-            if (it.library_item_id) {
-              playStartFromZero = fromZero;
-              playingItemId = it.library_item_id;
-            }
-          }}
-          onMoreInfo={(it) => (detailItem = it)}
-        />
-      </div>
+      {#if focusedItem}
+        <div class="cinema-preview-sticky">
+          <CinemaPreviewPane
+            item={focusedItem}
+            paused={Boolean(playingItemId || detailItem)}
+            onWatch={(it, fromZero = false) => {
+              if (it.library_item_id) {
+                playStartFromZero = fromZero;
+                playingItemId = it.library_item_id;
+              }
+            }}
+            onMoreInfo={(it) => (detailItem = it)}
+            onDismiss={() => (focusedItem = null)}
+          />
+        </div>
+      {/if}
     </div>
   {/if}
 </section>

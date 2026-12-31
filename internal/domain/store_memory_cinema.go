@@ -220,3 +220,13 @@ func (m *MemoryStore) ListDownloadActivities(_ context.Context, limit int) ([]Do
 	}
 	return out, nil
 }
+
+func (m *MemoryStore) DeleteDownloadActivity(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.activities[id]; !ok {
+		return ErrNotFound
+	}
+	delete(m.activities, id)
+	return nil
+}

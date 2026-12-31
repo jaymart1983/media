@@ -45,6 +45,7 @@ func (s *Service) registerCinemaRoutes(
 
 	// Direct Download & Live Activity Pipeline (100% Built-in Native Usenet Engine)
 	mux.Handle("GET /api/activities", reqCinemaAuth(s.handleListActivities))
+	mux.Handle("DELETE /api/activities/{id}", reqAuth(s.handleDeleteActivity))
 	mux.Handle("POST /api/downloads", reqCinemaAuth(s.handleStartDownload))
 	mux.Handle("GET /api/newznab/search", reqAuth(s.handleInteractiveNewznabSearch))
 
@@ -746,6 +747,26 @@ func (s *Service) handleListActivities(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"activities": acts})
+}
+
+func (s *Service) handleDeleteActivity(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "activity id required")
+		return
+	}
+	if err := s.pipeline.DismissActivity(r.Context(), id); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "activity not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
 }
 
 func (s *Service) handleStartDownload(w http.ResponseWriter, r *http.Request) {

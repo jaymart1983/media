@@ -23,6 +23,10 @@
     align-items: start;
   }
 
+  .cinema-split-layout.no-preview {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
   @media (max-width: 760px) {
     .cinema-split-layout {
       grid-template-columns: minmax(0, 1fr);

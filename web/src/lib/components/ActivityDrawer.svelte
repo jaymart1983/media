@@ -74,7 +74,18 @@
             <div style="border:1px solid var(--border);border-radius:10px;padding:0.65rem;display:flex;flex-direction:column;gap:0.35rem;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
                 <strong style="font-size:0.84rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{act.title}</strong>
-                <span class="status-pill {stageTone(act.stage)}">{stageLabel(act)}</span>
+                <div style="display:inline-flex;align-items:center;gap:0.35rem;flex-shrink:0;">
+                  <span class="status-pill {stageTone(act.stage)}">{stageLabel(act)}</span>
+                  <button
+                    type="button"
+                    class="activity-dismiss-btn"
+                    onclick={() => void mediaStore.dismissActivity(act.id)}
+                    aria-label="Dismiss {act.title}"
+                    title="Dismiss / cancel"
+                  >
+                    ✕
+                  </button>
+                </div>
               </div>
               {#if act.stage !== 'ready' && act.stage !== 'failed'}
                 <div class="progress-track">
@@ -176,5 +187,28 @@
   .pill-pulse.live {
     background: #06b6d4;
     box-shadow: 0 0 0 4px rgba(6, 182, 212, 0.25);
+  }
+  .activity-dismiss-btn {
+    border: 1px solid var(--border);
+    background: transparent;
+    color: var(--text-muted);
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    font: inherit;
+    font-size: 0.72rem;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .activity-dismiss-btn:hover,
+  .activity-dismiss-btn:focus-visible {
+    background: color-mix(in srgb, #dc2626 16%, transparent);
+    border-color: #dc2626;
+    color: #dc2626;
+    outline: none;
   }
 </style>

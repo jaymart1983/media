@@ -34,7 +34,8 @@
     onPickNZB,
     onPlayItem,
     onSelectSimilar,
-    onSelectActor
+    onSelectActor,
+    onDismiss
   }: {
     item: PreviewCandidate | null;
     tvToken?: string;
@@ -51,6 +52,7 @@
     onPlayItem?: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
     onSelectActor?: (actor: CastMember) => void;
+    onDismiss?: () => void;
   } = $props();
 
   let resolvedTrailerKey = $state('');
@@ -671,10 +673,23 @@
             <button
               type="button"
               class="stop-trailer-btn"
+              class:stop-trailer-left={Boolean(!dark && onDismiss)}
               onclick={stopManualTrailer}
               aria-label="Close trailer"
             >
               {manualTrailerLoading ? 'Loading…' : '✕ Close Trailer'}
+            </button>
+          {/if}
+
+          {#if !dark && onDismiss}
+            <button
+              type="button"
+              class="preview-dismiss-btn"
+              onclick={onDismiss}
+              aria-label="Close preview"
+              title="Close preview (Esc)"
+            >
+              ✕
             </button>
           {/if}
         </div>
@@ -1162,6 +1177,41 @@
   .stop-trailer-btn:focus-visible {
     background: rgba(220, 38, 38, 0.88);
     border-color: rgba(252, 165, 165, 0.7);
+    outline: none;
+  }
+
+  .stop-trailer-btn.stop-trailer-left {
+    right: auto;
+    left: 0.5rem;
+  }
+
+  .preview-dismiss-btn {
+    position: absolute;
+    top: 0.45rem;
+    right: 0.45rem;
+    z-index: 4;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.24);
+    background: rgba(15, 23, 42, 0.74);
+    color: #f8fafc;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    backdrop-filter: blur(6px);
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+
+  .preview-dismiss-btn:hover,
+  .preview-dismiss-btn:focus-visible {
+    background: rgba(15, 23, 42, 0.94);
+    border-color: rgba(255, 255, 255, 0.55);
     outline: none;
   }
 

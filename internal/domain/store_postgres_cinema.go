@@ -410,3 +410,17 @@ func (s *PostgresStore) ListDownloadActivities(ctx context.Context, limit int) (
 	}
 	return out, rows.Err()
 }
+
+func (s *PostgresStore) DeleteDownloadActivity(ctx context.Context, id string) error {
+	if _, err := uuid.Parse(id); err != nil {
+		return ErrNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `DELETE FROM core.download_activities WHERE id = $1::uuid`, id)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

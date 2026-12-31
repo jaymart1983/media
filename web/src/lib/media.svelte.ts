@@ -494,7 +494,7 @@ export interface DownloadActivity {
   title: string;
   year: number;
   poster_url?: string;
-  stage: 'searching' | 'downloading' | 'unpacking' | 'transcoding' | 'moving' | 'ready' | 'failed';
+  stage: 'searching' | 'downloading' | 'unpacking' | 'transcoding' | 'moving' | 'ready' | 'failed' | 'cancelled';
   progress_pct: number;
   speed_bps: number;
   eta_seconds: number;
@@ -825,6 +825,7 @@ class MediaStore {
   auditBadge = $state(0);
   downloadsBadge = $state(0);
   activities = $state<DownloadActivity[]>([]);
+  activitiesLoaded = $state(false);
   readyToast = $state<ReadyToast | null>(null);
   libraryScan = $state<LibraryScanStatus | null>(null);
   uiPrefs = $state<UserUIPrefs>({
@@ -863,7 +864,9 @@ class MediaStore {
   }
 
   get activeDownloads(): DownloadActivity[] {
-    return this.activities.filter((a) => a.stage !== 'ready' && a.stage !== 'failed');
+    return this.activities.filter(
+      (a) => a.stage !== 'ready' && a.stage !== 'failed' && a.stage !== 'cancelled'
+    );
   }
 
   async refresh(): Promise<void> {
@@ -970,9 +973,24 @@ class MediaStore {
   async refreshActivities(): Promise<void> {
     try {
       const res = await apiFetch<{ activities: DownloadActivity[] }>('/api/activities');
-      this.activities = res.activities || [];
+      this.activities = (res.activities || []).filter((a) => a.stage !== 'cancelled');
+      this.activitiesLoaded = true;
     } catch {
       // ignore
+    }
+  }
+
+  async dismissActivity(id: string): Promise<void> {
+    this.activities = this.activities.filter((a) => a.id !== id);
+    this.activitiesLoaded = true;
+    if (this.readyToast?.activity_id === id) {
+      this.readyToast = null;
+    }
+    try {
+      await apiFetch(`/api/activities/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    } catch {
+      // Refresh if backend rejected for a non-404 reason
+      void this.refreshActivities();
     }
   }
 
@@ -1029,11 +1047,26 @@ class MediaStore {
       }
       if (msg.type === 'activity.updated' && msg.data && typeof msg.data === 'object') {
         const act = msg.data as DownloadActivity;
-        const idx = this.activities.findIndex((a) => a.id === act.id);
-        if (idx >= 0) {
-          this.activities = this.activities.map((a) => (a.id === act.id ? act : a));
+        this.activitiesLoaded = true;
+        if (act.stage === 'cancelled') {
+          this.activities = this.activities.filter((a) => a.id !== act.id);
         } else {
-          this.activities = [act, ...this.activities];
+          const idx = this.activities.findIndex((a) => a.id === act.id);
+          if (idx >= 0) {
+            this.activities = this.activities.map((a) => (a.id === act.id ? act : a));
+          } else {
+            this.activities = [act, ...this.activities];
+          }
+        }
+      }
+      if (msg.type === 'activity.deleted' && msg.data && typeof msg.data === 'object') {
+        const id = (msg.data as { id?: string }).id;
+        if (id) {
+          this.activitiesLoaded = true;
+          this.activities = this.activities.filter((a) => a.id !== id);
+          if (this.readyToast?.activity_id === id) {
+            this.readyToast = null;
+          }
         }
       }
       if (msg.type === 'activity.ready' && msg.data && typeof msg.data === 'object') {

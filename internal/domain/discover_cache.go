@@ -121,7 +121,7 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 		}
 	}
 	for _, a := range acts {
-		if a.TMDBID > 0 && a.Stage != "ready" && a.Stage != "failed" {
+		if a.TMDBID > 0 && a.Stage != "ready" && a.Stage != "failed" && a.Stage != "cancelled" {
 			activeDL[a.MediaType+":"+strconv.Itoa(a.TMDBID)] = "Pipeline: " + a.Stage
 		}
 	}

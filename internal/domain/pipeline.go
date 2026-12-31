@@ -84,8 +84,76 @@ func (p *CinemaPipeline) broadcast(eventType string, data any) {
 	}
 }
 
-// Start is a no-op hook retained for lifecycle parity (Native Usenet jobs stream live via callbacks).
-func (p *CinemaPipeline) Start(_ context.Context) {}
+// Start reconciles any orphaned pre-native legacy download activities on startup.
+func (p *CinemaPipeline) Start(ctx context.Context) {
+	p.ReconcileOrphanedActivities(ctx)
+}
+
+func isLegacyPreNativeIndexer(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "radarr", "sonarr", "nzbget":
+		return true
+	default:
+		return false
+	}
+}
+
+func isActivityActiveStage(stage string) bool {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "ready", "failed", "cancelled":
+		return false
+	default:
+		return true
+	}
+}
+
+// ReconcileOrphanedActivities cleans up any legacy pre-native active download_activities
+// (from radarr/sonarr/nzbget) so orphaned jobs can never stay stuck in the UI or cross-ref index.
+func (p *CinemaPipeline) ReconcileOrphanedActivities(ctx context.Context) int {
+	acts, err := p.store.ListDownloadActivities(ctx, 200)
+	if err != nil || len(acts) == 0 {
+		return 0
+	}
+	cleaned := 0
+	for _, a := range acts {
+		if !isLegacyPreNativeIndexer(a.IndexerName) || !isActivityActiveStage(a.Stage) {
+			continue
+		}
+		if err := p.store.DeleteDownloadActivity(ctx, a.ID); err == nil {
+			cleaned++
+			p.broadcast("activity.deleted", map[string]any{
+				"id":    a.ID,
+				"stage": "cancelled",
+			})
+		}
+	}
+	if cleaned > 0 && p.logger != nil {
+		p.logger.Info("cleaned up orphaned pre-native download activities", "count", cleaned)
+	}
+	return cleaned
+}
+
+// DismissActivity cancels any linked active native Usenet job, removes the activity record,
+// and broadcasts an SSE deletion event so all open tabs clear it immediately.
+func (p *CinemaPipeline) DismissActivity(ctx context.Context, id string) error {
+	if p.usenetMgr != nil {
+		if jobs, err := p.store.ListUsenetJobs(ctx, 100); err == nil {
+			for _, j := range jobs {
+				if j.ActivityID == id && j.Status != usenet.StatusCompleted && j.Status != usenet.StatusFailed && j.Status != usenet.StatusCancelled {
+					_, _ = p.usenetMgr.CancelJob(ctx, j.ID)
+				}
+			}
+		}
+	}
+	if err := p.store.DeleteDownloadActivity(ctx, id); err != nil {
+		return err
+	}
+	p.broadcast("activity.deleted", map[string]any{
+		"id":    id,
+		"stage": "cancelled",
+	})
+	return nil
+}
 
 // StartDownload triggers a non-blocking download pipeline using 100% native Newznab + Built-in Go Usenet NNTP.
 func (p *CinemaPipeline) StartDownload(ctx context.Context, in RequestTitleInput, userID string) (*DownloadActivity, error) {

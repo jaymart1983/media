@@ -130,3 +130,61 @@ func TestTMDBTrailerAndLibraryGrouping(t *testing.T) {
 		t.Fatalf("GroupTVShows ordering wrong: %+v", shows)
 	}
 }
+
+func TestDeleteActivityAndReconcileOrphanedLegacy(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	svc := NewService(Options{
+		Store: store,
+	})
+	mux := http.NewServeMux()
+	svc.Register(mux, nil)
+
+	// Seed 4 activities: 2 legacy active (radarr, nzbget), 1 legacy completed (sonarr/ready), 1 native active
+	seed := []DownloadActivity{
+		{ID: "legacy-radarr", MediaType: "movie", TMDBID: 11, Title: "Old Radarr Movie", Stage: "downloading", IndexerName: "Radarr"},
+		{ID: "legacy-nzbget", MediaType: "movie", TMDBID: 12, Title: "Old NZBGet Movie", Stage: "unpacking", IndexerName: "nzbget"},
+		{ID: "legacy-ready", MediaType: "tv", TMDBID: 13, Title: "Completed Sonarr Show", Stage: "ready", IndexerName: "sonarr"},
+		{ID: "native-active", MediaType: "movie", TMDBID: 14, Title: "Native Download", Stage: "downloading", IndexerName: "NZBgeek"},
+	}
+	for i := range seed {
+		if err := store.CreateDownloadActivity(ctx, &seed[i]); err != nil {
+			t.Fatalf("CreateDownloadActivity: %v", err)
+		}
+	}
+
+	// Reconcile on startup cleans up ONLY active legacy pre-native activities
+	cleaned := svc.pipeline.ReconcileOrphanedActivities(ctx)
+	if cleaned != 2 {
+		t.Fatalf("expected 2 orphaned legacy activities cleaned, got %d", cleaned)
+	}
+	remaining, err := store.ListDownloadActivities(ctx, 20)
+	if err != nil {
+		t.Fatalf("ListDownloadActivities: %v", err)
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("expected 2 remaining activities (legacy-ready + native-active), got %d: %+v", len(remaining), remaining)
+	}
+
+	// DELETE /api/activities/{id} removes the activity cleanly
+	req := httptest.NewRequest(http.MethodDelete, "/api/activities/native-active", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting native-active, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Deleting again returns 404
+	req2 := httptest.NewRequest(http.MethodDelete, "/api/activities/native-active", nil)
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 deleting already-deleted activity, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+
+	// Verify only legacy-ready remains
+	afterDelete, _ := store.ListDownloadActivities(ctx, 20)
+	if len(afterDelete) != 1 || afterDelete[0].ID != "legacy-ready" {
+		t.Fatalf("expected only legacy-ready remaining, got %+v", afterDelete)
+	}
+}

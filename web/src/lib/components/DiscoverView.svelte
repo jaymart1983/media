@@ -327,6 +327,14 @@
   });
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && focusedItem && !detailItem && !playingItemId) {
+      focusedItem = null;
+    }
+  }}
+/>
+
 <svelte:head>
   <title>Discover — Cinema</title>
 </svelte:head>
@@ -495,7 +503,7 @@
     </div>
   {/if}
 
-  <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+  <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
     <!-- Left 2/3 Curated Sections & Poster Grid -->
     <div style="display:flex;flex-direction:column;gap:1.35rem;min-width:0;">
       {#if isDefaultBrowse && trendingItems.length > 0}
@@ -664,23 +672,26 @@
       {/if}
     </div>
 
-    <!-- Right 1/3 Sticky Preview Pane (click-to-play trailers only in Web UI) -->
-    <div class="cinema-preview-sticky">
-      <CinemaPreviewPane
-        item={focusedItem}
-        paused={Boolean(playingItemId || detailItem)}
-        onDownload={(it) => void quickDownload(it)}
-        onWatchlist={(it) => void quickWatchlist(it)}
-        onPickNZB={(it) => {
-          openDetailWithNzb = true;
-          detailItem = it;
-        }}
-        onMoreInfo={(it) => {
-          openDetailWithNzb = false;
-          detailItem = it;
-        }}
-      />
-    </div>
+    <!-- Right 1/3 Sticky Preview Pane (hidden until a tile is clicked in Web UI) -->
+    {#if focusedItem}
+      <div class="cinema-preview-sticky">
+        <CinemaPreviewPane
+          item={focusedItem}
+          paused={Boolean(playingItemId || detailItem)}
+          onDownload={(it) => void quickDownload(it)}
+          onWatchlist={(it) => void quickWatchlist(it)}
+          onPickNZB={(it) => {
+            openDetailWithNzb = true;
+            detailItem = it;
+          }}
+          onMoreInfo={(it) => {
+            openDetailWithNzb = false;
+            detailItem = it;
+          }}
+          onDismiss={() => (focusedItem = null)}
+        />
+      </div>
+    {/if}
   </div>
 </section>
 

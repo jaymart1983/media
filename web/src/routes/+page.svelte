@@ -177,21 +177,39 @@
   }
 
   const activeDownloads = $derived(
-    (mediaStore.activities.length > 0 ? mediaStore.activities : activities).filter(
-      (a) => a.stage !== 'ready' && a.stage !== 'failed'
+    (mediaStore.activitiesLoaded ? mediaStore.activities : activities).filter(
+      (a) => a.stage !== 'ready' && a.stage !== 'failed' && a.stage !== 'cancelled'
     )
   );
 
+  async function dismissActivity(id: string) {
+    activities = activities.filter((a) => a.id !== id);
+    await mediaStore.dismissActivity(id);
+  }
+
   $effect(() => {
     void loadHome();
-    const unsub = mediaStore.subscribe((type) => {
+    const unsub = mediaStore.subscribe((type, data) => {
       if (type === 'library.updated' || type === 'activity.ready') {
         void loadHome();
+      } else if (type === 'activity.deleted' && data && typeof data === 'object') {
+        const id = (data as { id?: string }).id;
+        if (id) {
+          activities = activities.filter((a) => a.id !== id);
+        }
       }
     });
     return unsub;
   });
 </script>
+
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && focusedItem && !detailItem && !playingItemId) {
+      focusedItem = null;
+    }
+  }}
+/>
 
 <svelte:head>
   <title>Home — Cinema</title>
@@ -229,11 +247,23 @@
       </div>
       {#each activeDownloads as act (act.id)}
         <div style="display:flex;flex-direction:column;gap:0.25rem;">
-          <div style="display:flex;justify-content:space-between;font-size:0.84rem;">
-            <strong>{act.title}</strong>
-            <span style="color:var(--text-muted);">
-              {act.stage} · {act.progress_pct.toFixed(0)}%{act.speed_bps > 0 ? ` · ${formatBytes(act.speed_bps)}/s` : ''}
-            </span>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;font-size:0.84rem;">
+            <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{act.title}</strong>
+            <div style="display:inline-flex;align-items:center;gap:0.45rem;flex-shrink:0;">
+              <span style="color:var(--text-muted);">
+                {act.stage} · {act.progress_pct.toFixed(0)}%{act.speed_bps > 0 ? ` · ${formatBytes(act.speed_bps)}/s` : ''}
+              </span>
+              <button
+                type="button"
+                class="mwap-btn"
+                style="padding:0.1rem 0.42rem;min-height:24px;font-size:0.74rem;line-height:1;"
+                aria-label="Dismiss {act.title}"
+                title="Dismiss / cancel"
+                onclick={() => void dismissActivity(act.id)}
+              >
+                ✕
+              </button>
+            </div>
           </div>
           <div class="progress-track">
             <div class="progress-fill" style="width:{Math.min(100, Math.max(5, act.progress_pct))}%;"></div>
@@ -243,7 +273,7 @@
     </section>
   {/if}
 
-  <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+  <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
     <!-- Left 2/3 Curated Sections -->
     <div style="display:flex;flex-direction:column;gap:1.35rem;min-width:0;">
       {#if continueWatching.length > 0}
@@ -495,15 +525,18 @@
       {/if}
     </div>
 
-    <!-- Right 1/3 Sticky Preview Pane (click-to-play trailers only in Web UI) -->
-    <div class="cinema-preview-sticky">
-      <CinemaPreviewPane
-        item={focusedItem}
-        paused={Boolean(playingItemId || detailItem)}
-        onWatch={handleWatch}
-        onMoreInfo={(it) => (detailItem = it)}
-      />
-    </div>
+    <!-- Right 1/3 Sticky Preview Pane (hidden until a tile is clicked in Web UI) -->
+    {#if focusedItem}
+      <div class="cinema-preview-sticky">
+        <CinemaPreviewPane
+          item={focusedItem}
+          paused={Boolean(playingItemId || detailItem)}
+          onWatch={handleWatch}
+          onMoreInfo={(it) => (detailItem = it)}
+          onDismiss={() => (focusedItem = null)}
+        />
+      </div>
+    {/if}
   </div>
 </section>
 

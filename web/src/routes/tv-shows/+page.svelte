@@ -265,6 +265,14 @@
   });
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && focusedItem && !detailItem && !playingItemId && !monitorShow) {
+      focusedItem = null;
+    }
+  }}
+/>
+
 <svelte:head>
   <title>TV — Cinema</title>
 </svelte:head>
@@ -315,7 +323,7 @@
       </button>
     </div>
   {:else}
-    <div class="cinema-split-layout" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+    <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
       <div class="cinema-grid">
         {#each shows as show (show.key)}
           {@const cand = toCandidate(show)}
@@ -347,35 +355,38 @@
         {/each}
       </div>
 
-      <div class="cinema-preview-sticky">
-        <CinemaPreviewPane
-          item={focusedItem}
-          paused={Boolean(playingItemId || detailItem || monitorShow)}
-          onWatch={(it, fromZero = false) => {
-            const firstEp =
-              it.watch_progress?.library_item_id ||
-              it.show_group?.watch_progress?.library_item_id ||
-              it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
-            if (firstEp) {
-              playStartFromZero = fromZero;
-              playingItemId = firstEp;
-            } else {
-              detailItem = it;
-            }
-          }}
-          onMoreInfo={(it) => (detailItem = it)}
-        />
-        {#if focusedItem?.show_group}
-          <button
-            type="button"
-            class="mwap-btn mwap-btn-primary"
-            style="width:100%;margin-top:0.65rem;"
-            onclick={() => focusedItem?.show_group && void openEpisodesDrawer(focusedItem.show_group)}
-          >
-            Episodes &amp; Missing Manager
-          </button>
-        {/if}
-      </div>
+      {#if focusedItem}
+        <div class="cinema-preview-sticky">
+          <CinemaPreviewPane
+            item={focusedItem}
+            paused={Boolean(playingItemId || detailItem || monitorShow)}
+            onWatch={(it, fromZero = false) => {
+              const firstEp =
+                it.watch_progress?.library_item_id ||
+                it.show_group?.watch_progress?.library_item_id ||
+                it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
+              if (firstEp) {
+                playStartFromZero = fromZero;
+                playingItemId = firstEp;
+              } else {
+                detailItem = it;
+              }
+            }}
+            onMoreInfo={(it) => (detailItem = it)}
+            onDismiss={() => (focusedItem = null)}
+          />
+          {#if focusedItem?.show_group}
+            <button
+              type="button"
+              class="mwap-btn mwap-btn-primary"
+              style="width:100%;margin-top:0.65rem;"
+              onclick={() => focusedItem?.show_group && void openEpisodesDrawer(focusedItem.show_group)}
+            >
+              Episodes &amp; Missing Manager
+            </button>
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
 </section>
