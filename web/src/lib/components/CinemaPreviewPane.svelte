@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
   import {
+    cachedImg,
     discoverCache,
     formatBytes,
     formatDuration,
@@ -23,6 +24,7 @@
     dark = false,
     fillHeight = false,
     expanded = false,
+    paused = false,
     onWatch,
     onMoreInfo,
     onDownload,
@@ -36,6 +38,7 @@
     dark?: boolean;
     fillHeight?: boolean;
     expanded?: boolean;
+    paused?: boolean;
     onWatch?: (it: PreviewCandidate, startFromZero?: boolean) => void;
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
@@ -48,10 +51,13 @@
   let resolvedTrailerKey = $state('');
   let nativeStream = $state<TrailerStreamMeta | null>(null);
   let nativeFailed = $state(false);
+  let videoReady = $state(false);
   let videoNaturalWidth = $state(0);
   let videoNaturalHeight = $state(0);
   let playingTrailer = $state(false);
   let countdownSec = $state(0);
+  let pageHidden = $state(false);
+  let activeVideoEl: HTMLVideoElement | null = null;
 
   // Expanded rich-details state
   let details = $state<TitleDetails | null>(null);
@@ -67,25 +73,38 @@
   const activeTrailerKey = $derived(
     details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
   );
-  const useNativeVideo = $derived(
-    Boolean(playingTrailer && !nativeFailed && nativeStream?.available && nativeStream?.stream_url)
+  const trailerSuppressed = $derived(paused || pageHidden);
+  // Mount native <video> as soon as stream URL resolves (even during countdown!) to pre-buffer muted behind cover art
+  const mountNativeVideo = $derived(
+    Boolean(!trailerSuppressed && !nativeFailed && autoplayEnabled && nativeStream?.available && nativeStream?.stream_url)
   );
-  // Dynamic natural aspect ratio from resolved video stream / video metadata (clamped cleanly so nothing cuts off)
-  const heroAspectRatio = $derived.by(() => {
-    const w = videoNaturalWidth || nativeStream?.width || 0;
-    const h = videoNaturalHeight || nativeStream?.height || 0;
-    if (playingTrailer && w > 0 && h > 0) {
-      const ratio = w / h;
-      return Math.max(1.33, Math.min(2.55, ratio)).toFixed(3);
-    }
-    return '16 / 9';
-  });
-  // Emergency fallback embed ONLY if native stream is unavailable — no captions, no overscan crop
+  const showNativeVideo = $derived(Boolean(mountNativeVideo && playingTrailer && videoReady));
+  // Emergency fallback embed ONLY if native stream is unavailable on desktop (never on TV)
   const embedUrl = $derived(
     activeTrailerKey
       ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=0&disablekb=1&fs=0&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
       : ''
   );
+  // Never fall back to YouTube iframe on TV (dark mode) so subtitles/controls never appear
+  const allowIframeFallback = $derived(
+    Boolean(!dark && !trailerSuppressed && playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false))
+  );
+  const compactBackdropUrl = $derived(
+    tmdbImageUrl(item?.backdrop_url || item?.poster_url || '', 'w780', tvToken)
+  );
+  const expandedBackdropUrl = $derived(
+    tmdbImageUrl(details?.backdrop_url || item?.backdrop_url || item?.poster_url || '', 'w780', tvToken)
+  );
+  // Dynamic natural aspect ratio from resolved video stream / video metadata (clamped cleanly so nothing cuts off)
+  const heroAspectRatio = $derived.by(() => {
+    const w = videoNaturalWidth || nativeStream?.width || 0;
+    const h = videoNaturalHeight || nativeStream?.height || 0;
+    if (showNativeVideo && w > 0 && h > 0) {
+      const ratio = w / h;
+      return Math.max(1.33, Math.min(2.55, ratio)).toFixed(3);
+    }
+    return '16 / 9';
+  });
   const castList = $derived(details?.cast?.length ? details.cast : item?.cast || []);
   const similarList = $derived(details?.similar?.length ? details.similar : item?.similar || []);
   const directorName = $derived(details?.director || item?.director || '');
@@ -271,9 +290,33 @@
     }
   }
 
+  function forceStopVideo(vid: HTMLVideoElement | null) {
+    if (!vid) return;
+    try {
+      vid.pause();
+      vid.muted = true;
+      vid.removeAttribute('src');
+      vid.load();
+    } catch {
+      // ignore teardown errors
+    }
+  }
+
+  /** Svelte action guaranteeing Chromium/Android WebView releases native AudioTrack/MediaCodec immediately on unmount. */
+  function managedTrailerVideo(node: HTMLVideoElement) {
+    activeVideoEl = node;
+    node.muted = !playingTrailer || trailerSuppressed;
+    return {
+      destroy() {
+        if (activeVideoEl === node) activeVideoEl = null;
+        forceStopVideo(node);
+      }
+    };
+  }
+
   function handleTrailerEnded(e: Event) {
     const vid = e.currentTarget as HTMLVideoElement | null;
-    if (!vid) return;
+    if (!vid || trailerSuppressed || !playingTrailer) return;
     vid.currentTime = 0;
     const p = vid.play();
     if (p && typeof p.catch === 'function') {
@@ -299,6 +342,69 @@
     }
   }
 
+  function handleTrailerBuffered(e: Event) {
+    const vid = e.currentTarget as HTMLVideoElement | null;
+    if (!vid) return;
+    videoReady = true;
+    if (trailerSuppressed) {
+      vid.muted = true;
+      vid.pause();
+      return;
+    }
+    if (!playingTrailer) {
+      // Pre-buffered behind cover art during countdown — pause cleanly at 0s so CPU/GPU stays idle until countdown ends!
+      vid.muted = true;
+      vid.pause();
+      if (vid.currentTime > 0.25) {
+        try {
+          vid.currentTime = 0;
+        } catch {
+          // non-seekable live fragmented stream — stay paused at buffered frame
+        }
+      }
+    } else {
+      vid.muted = false;
+      void vid.play().catch(() => {});
+    }
+  }
+
+  // Immediately sync play/pause/mute state when countdown ends or paused/hidden toggles
+  $effect(() => {
+    const suppressed = trailerSuppressed;
+    const shouldPlay = playingTrailer && !suppressed;
+    const vid = activeVideoEl;
+    if (!vid) return;
+    if (suppressed) {
+      forceStopVideo(vid);
+      return;
+    }
+    if (shouldPlay) {
+      vid.muted = false;
+      void vid.play().catch(() => {});
+    } else {
+      vid.muted = true;
+      if (videoReady) vid.pause();
+    }
+  });
+
+  // Kill trailer audio instantly when Android launches PlayerActivity over MainActivity or tab hides
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      pageHidden = document.hidden;
+      if (document.hidden) forceStopVideo(activeVideoEl);
+    };
+    const onBlur = () => {
+      forceStopVideo(activeVideoEl);
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onBlur);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', onBlur);
+    };
+  });
+
   // Track item key changes cleanly so expanding the same item does NOT restart its trailer
   let lastItemKey = '';
   $effect(() => {
@@ -307,7 +413,10 @@
     if (key === lastItemKey) return;
     lastItemKey = key;
 
+    // Immediately silence & release any prior trailer before switching items
+    forceStopVideo(activeVideoEl);
     playingTrailer = false;
+    videoReady = false;
     countdownSec = 0;
     resolvedTrailerKey = current?.trailer_key || '';
     nativeStream = null;
@@ -327,7 +436,7 @@
       if (cancelled) return;
       resolvedTrailerKey = tKey;
       if (tKey && autoplayEnabled) {
-        // Pre-resolve native stream URL & exact resolution during the countdown so playback starts instantaneously!
+        // Resolve and start muted pre-buffer right away during the countdown!
         void resolveNativeStream(tKey).then((meta) => {
           if (!cancelled && meta) {
             nativeStream = meta;
@@ -338,6 +447,7 @@
         countdownSec = remaining;
         intervalId = window.setInterval(() => {
           if (cancelled) return;
+          if (trailerSuppressed) return;
           remaining -= 1;
           if (remaining <= 0) {
             if (intervalId !== null) {
@@ -389,30 +499,9 @@
     <div class="expanded-scroll" data-tv-expanded-scroll>
       <div class="expanded-top-grid">
         <div class="expanded-hero" style="aspect-ratio:{heroAspectRatio};">
-          {#if useNativeVideo && nativeStream?.stream_url}
-            <!-- svelte-ignore a11y_media_has_caption -->
-            <video
-              src={nativeStream.stream_url}
-              class="preview-trailer-video"
-              autoplay
-              playsinline
-              disablepictureinpicture
-              controlslist="nodownload noplaybackrate noremoteplayback"
-              onloadedmetadata={handleTrailerMetadata}
-              onended={handleTrailerEnded}
-              onerror={() => (nativeFailed = true)}
-            ></video>
-          {:else if playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false)}
-            <iframe
-              src={embedUrl}
-              title="{item.title} Trailer"
-              class="preview-trailer-iframe"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-              referrerpolicy="strict-origin-when-cross-origin"
-            ></iframe>
-          {:else if details?.backdrop_url || item.backdrop_url || item.poster_url}
+          {#if expandedBackdropUrl}
             <img
-              src={tmdbImageUrl(details?.backdrop_url || item.backdrop_url || item.poster_url, 'w780', tvToken)}
+              use:cachedImg={expandedBackdropUrl}
               alt={item.title}
               class="preview-backdrop"
               decoding="async"
@@ -421,7 +510,40 @@
             <div class="preview-fallback">{item.title}</div>
           {/if}
 
-          {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
+          {#if mountNativeVideo && nativeStream?.stream_url}
+            {#key nativeStream.stream_url}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                use:managedTrailerVideo
+                src={nativeStream.stream_url}
+                poster={expandedBackdropUrl}
+                class="preview-trailer-video"
+                class:video-visible={showNativeVideo}
+                autoplay
+                muted={!playingTrailer}
+                playsinline
+                preload="auto"
+                disablepictureinpicture
+                controlslist="nodownload noplaybackrate noremoteplayback"
+                onloadedmetadata={handleTrailerMetadata}
+                onloadeddata={handleTrailerBuffered}
+                oncanplay={handleTrailerBuffered}
+                onplaying={() => (videoReady = true)}
+                onended={handleTrailerEnded}
+                onerror={() => (nativeFailed = true)}
+              ></video>
+            {/key}
+          {:else if allowIframeFallback}
+            <iframe
+              src={embedUrl}
+              title="{item.title} Trailer"
+              class="preview-trailer-iframe"
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+              referrerpolicy="strict-origin-when-cross-origin"
+            ></iframe>
+          {/if}
+
+          {#if !showNativeVideo && countdownSec > 0 && activeTrailerKey && autoplayEnabled && !trailerSuppressed}
             <div class="preview-countdown-pill" aria-hidden="true">{countdownSec}</div>
           {/if}
         </div>
@@ -638,34 +760,13 @@
       {/if}
     </div>
   {:else}
-    <!-- Compact 1/3 Permanent Right Preview Pane (ZERO trailer buttons — minimal countdown number only) -->
+    <!-- Compact 1/3 Permanent Right Preview Pane (Cover art stays visible until trailer frame is ready) -->
     {@const st = item.local_status ? localStatusMeta(item.local_status) : null}
     <div class="preview-hero-wrap">
       <div class="preview-hero" style="aspect-ratio:{heroAspectRatio};">
-        {#if useNativeVideo && nativeStream?.stream_url}
-          <!-- svelte-ignore a11y_media_has_caption -->
-          <video
-            src={nativeStream.stream_url}
-            class="preview-trailer-video"
-            autoplay
-            playsinline
-            disablepictureinpicture
-            controlslist="nodownload noplaybackrate noremoteplayback"
-            onloadedmetadata={handleTrailerMetadata}
-            onended={handleTrailerEnded}
-            onerror={() => (nativeFailed = true)}
-          ></video>
-        {:else if playingTrailer && embedUrl && (nativeFailed || nativeStream?.available === false)}
-          <iframe
-            src={embedUrl}
-            title="{item.title} Trailer"
-            class="preview-trailer-iframe"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            referrerpolicy="strict-origin-when-cross-origin"
-          ></iframe>
-        {:else if item.backdrop_url || item.poster_url}
+        {#if compactBackdropUrl}
           <img
-            src={tmdbImageUrl(item.backdrop_url || item.poster_url, 'w780', tvToken)}
+            use:cachedImg={compactBackdropUrl}
             alt={item.title}
             class="preview-backdrop"
             decoding="async"
@@ -674,7 +775,40 @@
           <div class="preview-fallback">{item.title}</div>
         {/if}
 
-        {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
+        {#if mountNativeVideo && nativeStream?.stream_url}
+          {#key nativeStream.stream_url}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              use:managedTrailerVideo
+              src={nativeStream.stream_url}
+              poster={compactBackdropUrl}
+              class="preview-trailer-video"
+              class:video-visible={showNativeVideo}
+              autoplay
+              muted={!playingTrailer}
+              playsinline
+              preload="auto"
+              disablepictureinpicture
+              controlslist="nodownload noplaybackrate noremoteplayback"
+              onloadedmetadata={handleTrailerMetadata}
+              onloadeddata={handleTrailerBuffered}
+              oncanplay={handleTrailerBuffered}
+              onplaying={() => (videoReady = true)}
+              onended={handleTrailerEnded}
+              onerror={() => (nativeFailed = true)}
+            ></video>
+          {/key}
+        {:else if allowIframeFallback}
+          <iframe
+            src={embedUrl}
+            title="{item.title} Trailer"
+            class="preview-trailer-iframe"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            referrerpolicy="strict-origin-when-cross-origin"
+          ></iframe>
+        {/if}
+
+        {#if !showNativeVideo && countdownSec > 0 && activeTrailerKey && autoplayEnabled && !trailerSuppressed}
           <div class="preview-countdown-pill" aria-hidden="true">{countdownSec}</div>
         {/if}
       </div>
@@ -811,22 +945,34 @@
     display: block;
   }
 
+  /* Video stays invisible (opacity: 0) over cover art while pre-buffering so WebView NEVER shows a stretched play button */
   .preview-trailer-video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     object-fit: contain;
     border: 0;
     display: block;
     background: #000;
+    opacity: 0;
     pointer-events: none;
+    z-index: 1;
+  }
+
+  .preview-trailer-video.video-visible {
+    opacity: 1;
   }
 
   .preview-trailer-iframe {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     border: 0;
     display: block;
     pointer-events: none;
+    z-index: 1;
   }
 
   .preview-fallback {

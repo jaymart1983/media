@@ -252,6 +252,14 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 			for _, sub := range probe.SubtitleStreams {
+				// Only expose WebVTT sidecar URLs for text-based subtitles; bitmap formats (PGS/VobSub)
+				// cannot be converted to WebVTT by ffmpeg (causing 404s) and are decoded natively by ExoPlayer.
+				sc := strings.ToLower(strings.TrimSpace(sub.Codec))
+				switch sc {
+				case "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "tx3g", "sami", "microdvd":
+				default:
+					continue
+				}
 				lbl := strings.ToUpper(sub.Language)
 				if lbl == "" {
 					lbl = fmt.Sprintf("Subtitle %d", sub.SubIndex+1)
@@ -458,7 +466,10 @@ func (s *Service) handleStreamSubtitleVTT(w http.ResponseWriter, r *http.Request
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil || out.Len() == 0 {
-		http.NotFound(w, r)
+		// Return valid empty WebVTT instead of 404 so players never stall/retry forever on non-text tracks
+		w.Header().Set("Content-Type", "text/vtt; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, max-age=300")
+		_, _ = w.Write([]byte("WEBVTT\n\n"))
 		return
 	}
 	_ = os.WriteFile(cacheFile, out.Bytes(), 0o644)

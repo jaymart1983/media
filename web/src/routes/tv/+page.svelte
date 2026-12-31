@@ -2,6 +2,7 @@
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import {
+    cachedImg,
     discoverCache,
     localStatusMeta,
     mediaStore,
@@ -114,11 +115,11 @@
     if (previewDebounceTimer !== null) {
       window.clearTimeout(previewDebounceTimer);
     }
-    // Short 110ms dwell debounce keeps rapid D-pad scrolling at 60fps with zero preview churn
+    // 180ms dwell debounce keeps rapid D-pad scrolling crisp while trailer immediately silences via paused prop
     previewDebounceTimer = window.setTimeout(() => {
       previewDebounceTimer = null;
       focusedItem = cand;
-    }, 110);
+    }, 180);
   }
 
   const visibleTVGenres = $derived.by<Genre[]>(() => {
@@ -229,21 +230,22 @@
     };
   }
 
-  function scrollContainerToCenter(container: HTMLElement, target: HTMLElement, rapid = false) {
+  function scrollContainerToCenter(container: HTMLElement, target: HTMLElement, _rapid = false) {
     const cRect = container.getBoundingClientRect();
     const tRect = target.getBoundingClientRect();
     const startTop = container.scrollTop;
     const targetCenter = startTop + (tRect.top - cRect.top) + tRect.height / 2;
     const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
     const desiredTop = Math.max(0, Math.min(maxScroll, targetCenter - container.clientHeight * 0.46));
-    if (Math.abs(desiredTop - startTop) < 4) return;
-    container.scrollTo({ top: desiredTop, behavior: rapid ? 'auto' : 'smooth' });
+    if (Math.abs(desiredTop - startTop) < 6) return;
+    // Direct 1-frame scrollTop jump avoids 15+ consecutive 100ms WebView smooth-scroll repaints on Chromecast Mali-G31
+    container.scrollTop = desiredTop;
   }
 
   function scrollExpandedToTop() {
     const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
     if (expScroll) {
-      expScroll.scrollTo({ top: 0, behavior: 'auto' });
+      expScroll.scrollTop = 0;
     }
   }
 
@@ -253,7 +255,7 @@
     const targetCenter = strip.scrollLeft + (tRect.left - sRect.left) + tRect.width / 2;
     const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
     const desiredLeft = Math.max(0, Math.min(maxScroll, targetCenter - strip.clientWidth / 2));
-    strip.scrollTo({ left: desiredLeft, behavior: 'smooth' });
+    strip.scrollLeft = desiredLeft;
   }
 
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
@@ -1711,7 +1713,7 @@
                       >
                         <div class="tv-poster">
                           {#if m.poster_url}
-                            <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
+                            <img use:cachedImg={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} decoding="async" />
                           {:else}
                             <div class="tv-poster-fallback">{m.title}</div>
                           {/if}
@@ -1741,7 +1743,7 @@
                       >
                         <div class="tv-poster">
                           {#if sh.poster_url}
-                            <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
+                            <img use:cachedImg={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} decoding="async" />
                           {:else}
                             <div class="tv-poster-fallback">{sh.title}</div>
                           {/if}
@@ -1772,7 +1774,7 @@
                       >
                         <div class="tv-poster">
                           {#if item.poster_url}
-                            <img src={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} loading="lazy" decoding="async" />
+                            <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
                           {:else}
                             <div class="tv-poster-fallback">{item.title}</div>
                           {/if}
@@ -1810,7 +1812,7 @@
                     >
                       <div class="tv-poster">
                         {#if cw.item.poster_url}
-                          <img src={tmdbImageUrl(cw.item.poster_url, 'w185', tvToken)} alt={cw.item.title} loading="lazy" decoding="async" />
+                          <img use:cachedImg={tmdbImageUrl(cw.item.poster_url, 'w185', tvToken)} alt={cw.item.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{cw.item.title}</div>
                         {/if}
@@ -1831,7 +1833,7 @@
                 <p class="tv-empty">No local movies indexed yet.</p>
               {:else}
                 <div class="cinema-grid">
-                  {#each movies.slice(0, 24) as m (m.id)}
+                  {#each movies.slice(0, 18) as m (m.id)}
                     {@const cand = fromMovie(m)}
                     <button
                       type="button"
@@ -1844,7 +1846,7 @@
                     >
                       <div class="tv-poster">
                         {#if m.poster_url}
-                          <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
+                          <img use:cachedImg={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
@@ -1863,7 +1865,7 @@
                 <p class="tv-empty">No TV shows in your library yet.</p>
               {:else}
                 <div class="cinema-grid">
-                  {#each shows.slice(0, 24) as sh (sh.key)}
+                  {#each shows.slice(0, 12) as sh (sh.key)}
                     {@const cand = fromShow(sh)}
                     <button
                       type="button"
@@ -1876,7 +1878,7 @@
                     >
                       <div class="tv-poster">
                         {#if sh.poster_url}
-                          <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
+                          <img use:cachedImg={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
@@ -1893,7 +1895,7 @@
               <section class="tv-section">
                 <h2>Top Rated in Your Library</h2>
                 <div class="cinema-grid">
-                  {#each topRated.slice(0, 18) as tr (tr.id)}
+                  {#each topRated.slice(0, 12) as tr (tr.id)}
                     {@const cand = fromMovie(tr)}
                     <button
                       type="button"
@@ -1906,7 +1908,7 @@
                     >
                       <div class="tv-poster">
                         {#if tr.poster_url}
-                          <img src={tmdbImageUrl(tr.poster_url, 'w185', tvToken)} alt={tr.title} loading="lazy" decoding="async" />
+                          <img use:cachedImg={tmdbImageUrl(tr.poster_url, 'w185', tvToken)} alt={tr.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{tr.title}</div>
                         {/if}
@@ -1921,7 +1923,7 @@
               </section>
             {/if}
 
-            {#each genreRows as gr (gr.genre)}
+            {#each genreRows.slice(0, 2) as gr (gr.genre)}
               <section class="tv-section">
                 <h2>{gr.genre} in Your Library</h2>
                 <div class="cinema-grid">
@@ -1938,7 +1940,7 @@
                     >
                       <div class="tv-poster">
                         {#if gi.poster_url}
-                          <img src={tmdbImageUrl(gi.poster_url, 'w185', tvToken)} alt={gi.title} loading="lazy" decoding="async" />
+                          <img use:cachedImg={tmdbImageUrl(gi.poster_url, 'w185', tvToken)} alt={gi.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{gi.title}</div>
                         {/if}
@@ -1966,7 +1968,7 @@
                   >
                     <div class="tv-poster">
                       {#if sh.poster_url}
-                        <img src={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} loading="lazy" decoding="async" />
+                        <img use:cachedImg={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{sh.title}</div>
                       {/if}
@@ -2003,7 +2005,7 @@
                   >
                     <div class="tv-poster">
                       {#if m.poster_url}
-                        <img src={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} loading="lazy" decoding="async" />
+                        <img use:cachedImg={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{m.title}</div>
                       {/if}
@@ -2034,7 +2036,7 @@
                   >
                     <div class="tv-poster">
                       {#if item.poster_url}
-                        <img src={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} loading="lazy" decoding="async" />
+                        <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
                       {:else}
                         <div class="tv-poster-fallback">{item.title}</div>
                       {/if}
@@ -2072,6 +2074,7 @@
             dark={true}
             fillHeight={true}
             expanded={Boolean(expandedItem)}
+            paused={Boolean(playingItemId) || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
             onPlayItem={(id, fromZero = false) => {
               playStartFromZero = fromZero;
               playingItemId = id;
@@ -2348,7 +2351,7 @@
     height: 100vh;
     height: 100dvh;
     overflow: hidden;
-    background: radial-gradient(circle at top right, #1e1b4b 0%, #090d16 55%, #04060b 100%);
+    background: #070b14;
     color: #f8fafc;
     display: flex;
     flex-direction: column;
@@ -2377,13 +2380,13 @@
     box-shadow: 0 0 40px rgba(124, 58, 237, 0.35);
   }
 
-  /* Flush, flat, sharp top navigation bar — zero top margin/padding/border, zero rounded corners */
+  /* Flush, flat, sharp top navigation bar — opaque for zero GPU alpha-blending overhead */
   .tv-topbar {
     flex-shrink: 0;
     margin: 0;
     padding: 0;
     border: none;
-    background: rgba(5, 8, 18, 0.94);
+    background: #050812;
     display: flex;
     align-items: stretch;
     justify-content: space-between;
@@ -2563,8 +2566,7 @@
   .tv-card:focus-visible {
     outline: none;
     border-color: #38bdf8;
-    box-shadow: 0 0 0 2px #38bdf8;
-    transform: translate3d(0, 0, 0) scale(1.03);
+    background: #1e293b;
   }
 
   .tv-main {
@@ -2682,27 +2684,26 @@
   }
 
   .tv-card {
-    background: rgba(15, 23, 42, 0.85);
-    border: 2px solid rgba(148, 163, 184, 0.16);
-    border-radius: 10px;
+    background: #111827;
+    border: 2px solid #1e293b;
+    border-radius: 6px;
     overflow: hidden;
     padding: 0;
     text-align: left;
     color: inherit;
     cursor: pointer;
     contain: layout style paint;
-    transition: transform 90ms ease-out, border-color 90ms ease-out;
   }
 
   .tv-card.selected {
     border-color: #a78bfa;
   }
 
-  /* ~25% shorter poster tiles (8:9 instead of 2:3) so ~2.5-3 clean rows fit on 960x540 TV */
+  /* ~25% shorter poster tiles (8:9 instead of 2:3) — opaque solid fallback for Mali-G31 speed */
   .tv-poster {
     position: relative;
     aspect-ratio: 8 / 9;
-    background: linear-gradient(135deg, #1e1b4b, #0f172a);
+    background: #17192f;
     overflow: hidden;
   }
 
@@ -2730,12 +2731,12 @@
     position: absolute;
     top: 0.32rem;
     right: 0.32rem;
-    background: rgba(2, 6, 23, 0.86);
+    background: #020617;
     color: #fbbf24;
     font-size: 0.64rem;
     font-weight: 700;
     padding: 0.12rem 0.34rem;
-    border-radius: 5px;
+    border-radius: 4px;
   }
 
   .tv-progress-bar {

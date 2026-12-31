@@ -147,8 +147,9 @@ func (r *TrailerStreamResolver) resolveFresh(ctx context.Context, key string) (*
 	cCtx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 
-	// Prefer H.264 MP4 <= 720p + M4A AAC audio for zero-transcode hardware playback on Chromecast & browsers.
-	formatSel := "bestvideo[ext=mp4][height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best"
+	// Prefer lightweight 480p H.264 MP4 + M4A AAC audio for fast buffering & low GPU load on TV preview panes,
+	// falling back to 720p H.264 if 480p isn't offered.
+	formatSel := "bestvideo[ext=mp4][height<=480][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[ext=mp4][height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[ext=mp4][height<=720]/bestvideo[height<=720]+bestaudio/best"
 	args := []string{
 		"-f", formatSel,
 		"--print", "%(width)s %(height)s",

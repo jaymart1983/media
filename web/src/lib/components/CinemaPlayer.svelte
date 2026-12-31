@@ -414,14 +414,9 @@
             ? data.progress.position_sec
             : 0;
         const headersJson = JSON.stringify(authHeaders());
-        const subsJson = JSON.stringify(
-          (data.subtitle_tracks || []).map((st) => ({
-            index: st.index,
-            language: st.language,
-            label: st.label,
-            url: absUrl(st.url || '')
-          }))
-        );
+        // Native Media3/ExoPlayer decodes embedded MKV/MP4 subtitles (including PGS & SRT) directly from the stream.
+        // Passing external sidecar .vtt URLs forces ExoPlayer to block/retry on server-side extraction before starting playback.
+        const subsJson = '[]';
         // Native Media3/ExoPlayer supports Direct Play MKV/HEVC/EAC3 5.1 natively!
         bridge.play(
           absUrl(data.direct_play_url),

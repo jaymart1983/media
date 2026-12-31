@@ -141,6 +141,78 @@ export function tmdbImageUrl(
   return `/api/media/img?${qs}`;
 }
 
+// In-memory LRU Blob URL image cache (bypasses Android WebView LOAD_NO_CACHE so w185 posters
+// never round-trip over Cloudflare Tunnel twice when switching tabs or scrolling virtualized rows).
+const IMG_BLOB_MAX = 180;
+const imgBlobCache = new Map<string, string>();
+const imgInflight = new Map<string, Promise<string>>();
+
+function fetchCachedBlobUrl(url: string): Promise<string> {
+  const hit = imgBlobCache.get(url);
+  if (hit) {
+    // Refresh LRU position
+    imgBlobCache.delete(url);
+    imgBlobCache.set(url, hit);
+    return Promise.resolve(hit);
+  }
+  const existing = imgInflight.get(url);
+  if (existing) return existing;
+
+  const p = fetch(url)
+    .then((res) => (res.ok ? res.blob() : null))
+    .then((blob) => {
+      imgInflight.delete(url);
+      if (!blob) return url;
+      const objUrl = URL.createObjectURL(blob);
+      imgBlobCache.set(url, objUrl);
+      while (imgBlobCache.size > IMG_BLOB_MAX) {
+        const oldestKey = imgBlobCache.keys().next().value;
+        if (!oldestKey) break;
+        const oldUrl = imgBlobCache.get(oldestKey);
+        imgBlobCache.delete(oldestKey);
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+      }
+      return objUrl;
+    })
+    .catch(() => {
+      imgInflight.delete(url);
+      return url;
+    });
+  imgInflight.set(url, p);
+  return p;
+}
+
+/** Svelte action: loads an image through the in-memory Blob LRU cache so WebView LOAD_NO_CACHE never refetches it. */
+export function cachedImg(node: HTMLImageElement, url: string) {
+  let currentUrl = '';
+  let alive = true;
+
+  function apply(nextUrl: string) {
+    if (!nextUrl || nextUrl === currentUrl) return;
+    currentUrl = nextUrl;
+    const hit = imgBlobCache.get(nextUrl);
+    if (hit) {
+      node.src = hit;
+      return;
+    }
+    void fetchCachedBlobUrl(nextUrl).then((resolved) => {
+      if (alive && currentUrl === nextUrl) {
+        node.src = resolved;
+      }
+    });
+  }
+
+  apply(url);
+  return {
+    update(nextUrl: string) {
+      apply(nextUrl);
+    },
+    destroy() {
+      alive = false;
+    }
+  };
+}
+
 export interface GenreLibraryRow {
   genre: string;
   items: CinemaLibraryItem[];
