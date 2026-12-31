@@ -46,6 +46,7 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playStartFromZero = $state(false);
   let actionNotice = $state('');
 
   const visibleGenres = $derived(mediaKind === 'tv' ? tvGenres : movieGenres);
@@ -654,8 +655,9 @@
   <CinemaDetailModal
     candidate={detailItem}
     onClose={() => (detailItem = null)}
-    onPlayItem={(id) => {
+    onPlayItem={(id, fromZero = false) => {
       detailItem = null;
+      playStartFromZero = fromZero;
       playingItemId = id;
     }}
     onSelectSimilar={(next) => (detailItem = next)}
@@ -665,7 +667,14 @@
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
-    onClose={() => (playingItemId = null)}
-    onPlayNext={(nextId) => (playingItemId = nextId)}
+    startFromZero={playStartFromZero}
+    onClose={() => {
+      playStartFromZero = false;
+      playingItemId = null;
+    }}
+    onPlayNext={(nextId) => {
+      playStartFromZero = false;
+      playingItemId = nextId;
+    }}
   />
 {/if}

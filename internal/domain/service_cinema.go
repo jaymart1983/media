@@ -48,11 +48,59 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("POST /api/settings/newznab/test", reqAdmin(s.handleTestNewznabIndexers))
 }
 
+func (s *Service) loadWatchProgressMap(r *http.Request) map[string]WatchProgress {
+	out := make(map[string]WatchProgress)
+	if wps, err := s.store.ListWatchProgress(r.Context(), userIDFromReq(r), 5000); err == nil {
+		for _, wp := range wps {
+			out[wp.LibraryItemID] = wp
+		}
+	}
+	return out
+}
+
+func attachWatchProgressToItems(items []CinemaLibraryItem, wpMap map[string]WatchProgress) {
+	if len(wpMap) == 0 {
+		return
+	}
+	for i := range items {
+		if wp, ok := wpMap[items[i].ID]; ok {
+			wpCopy := wp
+			items[i].WatchProgress = &wpCopy
+		}
+	}
+}
+
+func attachWatchProgressToShows(shows []TVShowGroup, wpMap map[string]WatchProgress) {
+	if len(wpMap) == 0 {
+		return
+	}
+	for si := range shows {
+		var best *WatchProgress
+		for sei := range shows[si].Seasons {
+			eps := shows[si].Seasons[sei].Episodes
+			for ei := range eps {
+				if wp, ok := wpMap[eps[ei].ID]; ok {
+					wpCopy := wp
+					eps[ei].WatchProgress = &wpCopy
+					if best == nil || wpCopy.UpdatedAt.After(best.UpdatedAt) {
+						best = &wpCopy
+					}
+				}
+			}
+		}
+		shows[si].WatchProgress = best
+	}
+}
+
 func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	wpMap := s.loadWatchProgressMap(r)
 	allMovies, _ := s.store.ListLibraryItems(ctx, "movie", "", 10000)
+	attachWatchProgressToItems(allMovies, wpMap)
 	tvEps, _ := s.store.ListLibraryItems(ctx, "tv", "", 25000)
+	attachWatchProgressToItems(tvEps, wpMap)
 	allShows := GroupTVShows(tvEps)
+	attachWatchProgressToShows(allShows, wpMap)
 
 	recentMovies := allMovies
 	if len(recentMovies) > 48 {
@@ -190,6 +238,8 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 					pct = 100
 				}
 			}
+			wpCopy := wp
+			li.WatchProgress = &wpCopy
 			continueWatching = append(continueWatching, ContinueWatchingItem{
 				Item:        *li,
 				Progress:    wp,
@@ -301,17 +351,21 @@ func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
+	wpMap := s.loadWatchProgressMap(r)
 	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	attachWatchProgressToItems(movies, wpMap)
 	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	attachWatchProgressToItems(eps, wpMap)
 	shows := GroupTVShows(eps)
+	attachWatchProgressToShows(shows, wpMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"movies":       movies,
 		"movies_total": len(movies),
@@ -323,11 +377,13 @@ func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
+	wpMap := s.loadWatchProgressMap(r)
 	movies, err := s.store.ListLibraryItems(r.Context(), "movie", q, 10000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	attachWatchProgressToItems(movies, wpMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"movies": movies,
 		"total":  len(movies),
@@ -336,12 +392,15 @@ func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
+	wpMap := s.loadWatchProgressMap(r)
 	eps, err := s.store.ListLibraryItems(r.Context(), "tv", q, 25000)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	attachWatchProgressToItems(eps, wpMap)
 	shows := GroupTVShows(eps)
+	attachWatchProgressToShows(shows, wpMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"shows": shows,
 		"total": len(shows),

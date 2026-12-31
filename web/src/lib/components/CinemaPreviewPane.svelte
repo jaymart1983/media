@@ -4,6 +4,7 @@
     discoverCache,
     formatBytes,
     formatDuration,
+    getPlaybackButtonState,
     localStatusMeta,
     mediaStore,
     type DiscoverItem,
@@ -31,17 +32,17 @@
     dark?: boolean;
     fillHeight?: boolean;
     expanded?: boolean;
-    onWatch?: (it: PreviewCandidate) => void;
+    onWatch?: (it: PreviewCandidate, startFromZero?: boolean) => void;
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
     onWatchlist?: (it: PreviewCandidate) => void;
-    onPlayItem?: (libraryItemId: string) => void;
+    onPlayItem?: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
   } = $props();
 
   let resolvedTrailerKey = $state('');
   let playingTrailer = $state(false);
-  let manualStopped = $state(false);
+  let countdownSec = $state(0);
 
   // Expanded rich-details state
   let details = $state<TitleDetails | null>(null);
@@ -57,20 +58,37 @@
   const activeTrailerKey = $derived(
     details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
   );
+  // Zero-control, zero-overlay, smooth vq=medium looping embed
   const embedUrl = $derived(
     activeTrailerKey
-      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=${expanded ? 1 : 0}&rel=0&modestbranding=1&playsinline=1`
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=0&disablekb=1&fs=0&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
       : ''
   );
   const castList = $derived(details?.cast?.length ? details.cast : item?.cast || []);
   const similarList = $derived(details?.similar?.length ? details.similar : item?.similar || []);
   const directorName = $derived(details?.director || item?.director || '');
   const playableId = $derived(
-    item?.library_item_id ||
+    item?.watch_progress?.library_item_id ||
+      item?.library_item_id ||
       details?.library_item_id ||
+      showGroup?.watch_progress?.library_item_id ||
       showGroup?.seasons?.[0]?.episodes?.[0]?.id ||
       ''
   );
+  const effectiveProgress = $derived(
+    details?.watch_progress ||
+      item?.watch_progress ||
+      item?.library_item?.watch_progress ||
+      showGroup?.watch_progress ||
+      null
+  );
+  const effectiveDurationSec = $derived(
+    effectiveProgress?.duration_sec ||
+      item?.duration_sec ||
+      item?.library_item?.duration_sec ||
+      (details?.runtime_minutes ? details.runtime_minutes * 60 : 0)
+  );
+  const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
 
   async function reqJSON<T>(url: string, init?: globalThis.RequestInit): Promise<T> {
     if (!tvToken) return apiFetch<T>(url, init);
@@ -223,7 +241,7 @@
     lastItemKey = key;
 
     playingTrailer = false;
-    manualStopped = false;
+    countdownSec = 0;
     resolvedTrailerKey = current?.trailer_key || '';
     details = null;
     feedback = null;
@@ -232,23 +250,34 @@
     if (!current) return;
 
     let cancelled = false;
-    let timerId: number | null = null;
+    let intervalId: number | null = null;
 
     void resolveTrailer(current).then((tKey) => {
       if (cancelled) return;
       resolvedTrailerKey = tKey;
-      if (tKey && autoplayEnabled && !manualStopped) {
-        timerId = window.setTimeout(() => {
-          if (!cancelled && !manualStopped) {
+      if (tKey && autoplayEnabled) {
+        let remaining = Math.max(1, delaySec);
+        countdownSec = remaining;
+        intervalId = window.setInterval(() => {
+          if (cancelled) return;
+          remaining -= 1;
+          if (remaining <= 0) {
+            if (intervalId !== null) {
+              window.clearInterval(intervalId);
+              intervalId = null;
+            }
+            countdownSec = 0;
             playingTrailer = true;
+          } else {
+            countdownSec = remaining;
           }
-        }, delaySec * 1000);
+        }, 1000);
       }
     });
 
     return () => {
       cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
+      if (intervalId !== null) window.clearInterval(intervalId);
     };
   });
 
@@ -275,7 +304,7 @@
       </p>
     </div>
   {:else if expanded}
-    <!-- Expanded Full-Screen In-Place Details View (NO Close button — Back/Escape smoothly collapses to 1/3) -->
+    <!-- Expanded Full-Screen In-Place Details View (NO Close button, ZERO trailer controls) -->
     {@const st = (details?.local_status || item.local_status)
       ? localStatusMeta(details?.local_status || item.local_status || '')
       : null}
@@ -287,8 +316,7 @@
               src={embedUrl}
               title="{item.title} Trailer"
               class="preview-trailer-iframe"
-              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-              allowfullscreen
+              allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
               referrerpolicy="strict-origin-when-cross-origin"
             ></iframe>
           {:else if details?.backdrop_url || item.backdrop_url || item.poster_url}
@@ -300,7 +328,10 @@
           {:else}
             <div class="preview-fallback">{item.title}</div>
           {/if}
-          <div class="preview-hero-gradient"></div>
+
+          {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
+            <div class="preview-countdown-pill" aria-hidden="true">Trailer in {countdownSec}s…</div>
+          {/if}
         </div>
 
         <div class="expanded-summary">
@@ -358,19 +389,20 @@
             </div>
           {/if}
 
-          <div class="preview-actions">
+          <div class="preview-actions" data-tv-expanded-top-row>
             {#if playableId && (onPlayItem || onWatch)}
               <button
                 type="button"
                 class="exp-btn exp-btn-primary"
                 data-tv-focusable
                 data-tv-expanded-primary
+                data-tv-expanded-top-action
                 onclick={() => {
-                  if (onPlayItem) onPlayItem(playableId);
-                  else if (onWatch && item) onWatch(item);
+                  if (onPlayItem) onPlayItem(playableId, playbackState.startFromZero);
+                  else if (onWatch && item) onWatch(item, playbackState.startFromZero);
                 }}
               >
-                ▶ Play / Resume
+                {playbackState.label}
               </button>
             {:else if item.tmdb_id > 0}
               <button
@@ -379,28 +411,10 @@
                 disabled={actionBusy}
                 data-tv-focusable
                 data-tv-expanded-primary
+                data-tv-expanded-top-action
                 onclick={() => void startExpandedDownload()}
               >
                 {actionBusy ? 'Starting…' : '⬇ Download'}
-              </button>
-            {/if}
-
-            {#if embedUrl}
-              <button
-                type="button"
-                class="exp-btn"
-                data-tv-focusable
-                onclick={() => {
-                  if (playingTrailer) {
-                    playingTrailer = false;
-                    manualStopped = true;
-                  } else {
-                    manualStopped = false;
-                    playingTrailer = true;
-                  }
-                }}
-              >
-                {playingTrailer ? '■ Stop Trailer' : '▶ Play Trailer'}
               </button>
             {/if}
 
@@ -410,6 +424,7 @@
                 class="exp-btn"
                 disabled={actionBusy}
                 data-tv-focusable
+                data-tv-expanded-top-action
                 onclick={() => void addExpandedWatchlist()}
               >
                 + Watchlist
@@ -446,11 +461,12 @@
           {#if showGroup.seasons[activeSeasonIdx]}
             <div class="expanded-episodes">
               {#each showGroup.seasons[activeSeasonIdx].episodes as ep (ep.id)}
+                {@const epPlay = getPlaybackButtonState(ep.watch_progress, ep.duration_sec)}
                 <button
                   type="button"
                   class="exp-ep-row"
                   data-tv-focusable
-                  onclick={() => onPlayItem?.(ep.id)}
+                  onclick={() => onPlayItem?.(ep.id, epPlay.startFromZero)}
                 >
                   <div>
                     <strong>
@@ -464,7 +480,7 @@
                       · {formatDuration(ep.duration_sec)} · {formatBytes(ep.size_bytes)}
                     </div>
                   </div>
-                  <span style="color:#a78bfa;font-weight:700;">▶ Play</span>
+                  <span style="color:#a78bfa;font-weight:700;white-space:nowrap;">{epPlay.label}</span>
                 </button>
               {/each}
             </div>
@@ -472,13 +488,18 @@
         </section>
       {/if}
 
-      <!-- Actors / Cast Portraits -->
+      <!-- Actors / Cast Portraits (Focusable & horizontally scrollable via D-pad) -->
       {#if castList.length > 0}
         <section class="expanded-section">
           <h3>Cast &amp; Actors</h3>
-          <div class="exp-horiz-strip">
+          <div class="exp-horiz-strip" data-tv-horiz-strip>
             {#each castList.slice(0, 12) as actor (actor.name)}
-              <div class="exp-cast-card">
+              <button
+                type="button"
+                class="exp-cast-card"
+                data-tv-focusable
+                data-tv-horiz-item
+              >
                 {#if actor.profile_url}
                   <img src={actor.profile_url} alt={actor.name} loading="lazy" />
                 {:else}
@@ -488,7 +509,7 @@
                 {#if actor.character}
                   <span style="font-size:0.68rem;color:#94a3b8;line-height:1.12;">{actor.character}</span>
                 {/if}
-              </div>
+              </button>
             {/each}
           </div>
         </section>
@@ -498,12 +519,13 @@
       {#if similarList.length > 0}
         <section class="expanded-section">
           <h3>Similar &amp; Recommended</h3>
-          <div class="exp-horiz-strip">
+          <div class="exp-horiz-strip" data-tv-horiz-strip>
             {#each similarList as sim (`${sim.media_type}-${sim.tmdb_id}`)}
               <button
                 type="button"
                 class="exp-similar-card"
                 data-tv-focusable
+                data-tv-horiz-item
                 onclick={() => handleSelectSimilarCard(sim)}
               >
                 <div class="exp-similar-poster">
@@ -523,42 +545,28 @@
       {/if}
     </div>
   {:else}
-    <!-- Compact 1/3 Permanent Right Preview Pane -->
+    <!-- Compact 1/3 Permanent Right Preview Pane (ZERO trailer buttons — subtle countdown pill only) -->
     {@const st = item.local_status ? localStatusMeta(item.local_status) : null}
-    <div class="preview-hero">
-      {#if playingTrailer && embedUrl}
-        <iframe
-          src={embedUrl}
-          title="{item.title} Trailer"
-          class="preview-trailer-iframe"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-          referrerpolicy="strict-origin-when-cross-origin"
-        ></iframe>
-      {:else if item.backdrop_url || item.poster_url}
-        <img src={item.backdrop_url || item.poster_url} alt={item.title} class="preview-backdrop" />
-      {:else}
-        <div class="preview-fallback">{item.title}</div>
-      {/if}
+    <div class="preview-hero-wrap">
+      <div class="preview-hero">
+        {#if playingTrailer && embedUrl}
+          <iframe
+            src={embedUrl}
+            title="{item.title} Trailer"
+            class="preview-trailer-iframe"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            referrerpolicy="strict-origin-when-cross-origin"
+          ></iframe>
+        {:else if item.backdrop_url || item.poster_url}
+          <img src={item.backdrop_url || item.poster_url} alt={item.title} class="preview-backdrop" />
+        {:else}
+          <div class="preview-fallback">{item.title}</div>
+        {/if}
 
-      <div class="preview-hero-gradient"></div>
-
-      {#if activeTrailerKey}
-        <button
-          type="button"
-          class="preview-trailer-chip"
-          onclick={() => {
-            if (playingTrailer) {
-              playingTrailer = false;
-              manualStopped = true;
-            } else {
-              manualStopped = false;
-              playingTrailer = true;
-            }
-          }}
-        >
-          {playingTrailer ? '■ Stop Trailer' : autoplayEnabled ? `▶ Trailer (${delaySec}s)` : '▶ Play Trailer'}
-        </button>
-      {/if}
+        {#if !playingTrailer && countdownSec > 0 && activeTrailerKey && autoplayEnabled}
+          <div class="preview-countdown-pill" aria-hidden="true">Trailer in {countdownSec}s…</div>
+        {/if}
+      </div>
     </div>
 
     <div class="preview-body">
@@ -604,8 +612,12 @@
       {#if !fillHeight}
         <div class="preview-actions">
           {#if (item.library_item_id || item.show_group) && onWatch}
-            <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => onWatch(item)}>
-              ▶ Watch Now
+            <button
+              type="button"
+              class="mwap-btn mwap-btn-primary"
+              onclick={() => onWatch(item, playbackState.startFromZero)}
+            >
+              {playbackState.label}
             </button>
           {:else if onDownload && item.local_status !== 'in_library'}
             <button type="button" class="mwap-btn mwap-btn-primary" onclick={() => onDownload(item)}>
@@ -638,10 +650,11 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+    contain: layout paint;
   }
 
   .preview-dark {
-    background: rgba(11, 17, 32, 0.96);
+    background: #0b1120;
     border-color: rgba(148, 163, 184, 0.22);
     color: #f8fafc;
   }
@@ -653,7 +666,7 @@
 
   .preview-expanded {
     border-color: rgba(124, 58, 237, 0.55);
-    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.72);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.65);
   }
 
   .preview-empty {
@@ -662,28 +675,43 @@
     margin: auto 0;
   }
 
+  .preview-hero-wrap {
+    padding: 0.45rem 0.45rem 0;
+    flex-shrink: 0;
+  }
+
+  /* Clean 16:9 full-bleed trailer frame with edge-to-edge overscan crop to eliminate black bars */
   .preview-hero {
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
     flex-shrink: 0;
+    border-radius: 10px;
     background: linear-gradient(135deg, #1e1b4b, #0f172a);
     overflow: hidden;
   }
 
-  .preview-backdrop,
-  .preview-trailer-iframe {
+  .preview-backdrop {
     width: 100%;
     height: 100%;
     object-fit: cover;
     border: 0;
     display: block;
-    animation: fadeInHero 260ms ease;
+    animation: fadeInHero 200ms ease-out;
+  }
+
+  .preview-trailer-iframe {
+    width: 100%;
+    height: 100%;
+    transform: scale(1.16);
+    border: 0;
+    display: block;
+    pointer-events: none;
   }
 
   @keyframes fadeInHero {
     from {
-      opacity: 0.25;
+      opacity: 0.3;
     }
     to {
       opacity: 1;
@@ -702,35 +730,28 @@
     text-align: center;
   }
 
-  .preview-hero-gradient {
+  /* Subtle non-interactive dwell countdown pill — hidden completely once trailer starts */
+  .preview-countdown-pill {
     position: absolute;
-    inset: auto 0 0 0;
-    height: 44%;
-    background: linear-gradient(0deg, rgba(2, 6, 23, 0.88), transparent);
+    right: 0.5rem;
+    bottom: 0.5rem;
+    z-index: 2;
+    background: rgba(5, 8, 18, 0.78);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 999px;
+    padding: 0.18rem 0.56rem;
+    font-size: 0.68rem;
+    font-weight: 600;
+    letter-spacing: 0.01em;
     pointer-events: none;
   }
 
-  .preview-trailer-chip {
-    position: absolute;
-    right: 0.55rem;
-    bottom: 0.55rem;
-    z-index: 2;
-    background: rgba(15, 23, 42, 0.85);
-    color: #f8fafc;
-    border: 1px solid rgba(167, 139, 250, 0.6);
-    border-radius: 999px;
-    padding: 0.22rem 0.6rem;
-    font-size: 0.7rem;
-    font-weight: 700;
-    cursor: pointer;
-    backdrop-filter: blur(6px);
-  }
-
   .preview-body {
-    padding: 0.72rem 0.85rem 0.85rem;
+    padding: 0.65rem 0.85rem 0.85rem;
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
+    gap: 0.44rem;
     min-height: 0;
     overflow: hidden;
   }
@@ -787,11 +808,11 @@
     padding-top: 0.2rem;
   }
 
-  /* Expanded Full-Screen In-Place Details Layout */
+  /* Expanded Full-Screen In-Place Details Layout — clean top padding so hero/trailer never clips */
   .expanded-scroll {
     height: 100%;
     overflow-y: auto;
-    padding: 1.1rem 1.25rem 1.6rem;
+    padding: 1.15rem 1.35rem 1.8rem;
     display: flex;
     flex-direction: column;
     gap: 1.1rem;
@@ -810,7 +831,7 @@
     position: relative;
     width: 100%;
     aspect-ratio: 16 / 9;
-    border-radius: 12px;
+    border-radius: 10px;
     overflow: hidden;
     background: linear-gradient(135deg, #1e1b4b, #0f172a);
     border: 1px solid rgba(148, 163, 184, 0.2);
@@ -848,12 +869,12 @@
     padding: 0.5rem 0.75rem;
     border-radius: 10px;
     border: 1px solid var(--accent);
-    background: rgba(15, 23, 42, 0.8);
+    background: rgba(15, 23, 42, 0.85);
     font-size: 0.82rem;
   }
 
   .exp-btn {
-    background: rgba(30, 41, 59, 0.85);
+    background: rgba(30, 41, 59, 0.88);
     color: #f8fafc;
     border: 2px solid rgba(148, 163, 184, 0.25);
     border-radius: 10px;
@@ -862,7 +883,7 @@
     font-size: 0.88rem;
     font-weight: 600;
     cursor: pointer;
-    transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    transition: transform 120ms ease-out, border-color 120ms ease-out;
   }
 
   .exp-btn-primary {
@@ -872,7 +893,7 @@
   }
 
   .exp-chip {
-    background: rgba(30, 41, 59, 0.75);
+    background: rgba(30, 41, 59, 0.78);
     color: #e2e8f0;
     border: 2px solid rgba(148, 163, 184, 0.22);
     border-radius: 999px;
@@ -892,6 +913,7 @@
   .exp-btn:focus-visible,
   .exp-chip:focus-visible,
   .exp-ep-row:focus-visible,
+  .exp-cast-card:focus-visible,
   .exp-similar-card:focus-visible {
     outline: none;
     border-color: #38bdf8;
@@ -938,16 +960,26 @@
     display: flex;
     gap: 0.65rem;
     overflow-x: auto;
-    padding: 0.15rem 0.15rem 0.35rem;
+    padding: 0.25rem 0.25rem 0.4rem;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
 
   .exp-cast-card {
-    flex: 0 0 84px;
+    flex: 0 0 88px;
+    padding: 0.3rem 0.25rem;
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    color: inherit;
+    font: inherit;
     display: flex;
     flex-direction: column;
     align-items: center;
     text-align: center;
     gap: 0.24rem;
+    cursor: pointer;
+    transition: transform 120ms ease-out, border-color 120ms ease-out;
   }
 
   .exp-cast-card img,
@@ -967,16 +999,18 @@
 
   .exp-similar-card {
     flex: 0 0 108px;
-    padding: 0;
+    padding: 0.15rem;
     background: transparent;
     border: 2px solid transparent;
     border-radius: 10px;
     color: inherit;
+    font: inherit;
     text-align: left;
     cursor: pointer;
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
+    transition: transform 120ms ease-out, border-color 120ms ease-out;
   }
 
   .exp-similar-poster {

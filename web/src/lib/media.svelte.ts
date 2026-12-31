@@ -129,6 +129,7 @@ export interface PreviewCandidate {
   season_count?: number;
   episode_count?: number;
   release_date?: string;
+  watch_progress?: WatchProgress | null;
   show_group?: TVShowGroup;
   library_item?: CinemaLibraryItem;
 }
@@ -163,6 +164,7 @@ export interface TitleDetails {
   trailer_embed_url?: string;
   in_watchlist?: boolean;
   library_item_id?: string;
+  watch_progress?: WatchProgress | null;
 }
 
 export interface CinemaLibraryItem {
@@ -194,6 +196,7 @@ export interface CinemaLibraryItem {
   hdr?: boolean;
   audio_codec?: string;
   audio_channels?: number;
+  watch_progress?: WatchProgress | null;
   added_at: string;
 }
 
@@ -216,6 +219,7 @@ export interface TVShowGroup {
   director?: string;
   cast?: CastMember[];
   similar?: DiscoverItem[];
+  watch_progress?: WatchProgress | null;
   episode_count: number;
   latest_added: string;
   seasons: TVSeasonGroup[];
@@ -278,6 +282,56 @@ export interface ContinueWatchingItem {
   item: CinemaLibraryItem;
   progress: WatchProgress;
   progress_pct: number;
+}
+
+export interface PlaybackButtonState {
+  mode: 'play' | 'resume' | 'watch_again';
+  label: string;
+  startFromZero: boolean;
+  remainingSec: number;
+}
+
+export function formatRemainingTime(sec: number): string {
+  const totalMins = Math.max(1, Math.round(sec / 60));
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m left` : `${hours}h left`;
+  return `${totalMins}m left`;
+}
+
+export function getPlaybackButtonState(
+  progress?: WatchProgress | null,
+  fallbackDurationSec = 0
+): PlaybackButtonState {
+  const pos = progress?.position_sec ?? 0;
+  const dur =
+    progress?.duration_sec && progress.duration_sec > 0 ? progress.duration_sec : fallbackDurationSec;
+  const pct = dur > 0 ? pos / dur : 0;
+  const isCompleted = Boolean(progress?.completed) || (dur > 0 && pct >= 0.92);
+  if (isCompleted) {
+    return {
+      mode: 'watch_again',
+      label: '↺ Watch Again',
+      startFromZero: true,
+      remainingSec: 0
+    };
+  }
+  if (pos >= 30) {
+    const rem = dur > pos ? dur - pos : 0;
+    const label = rem > 0 ? `▶ Resume · ${formatRemainingTime(rem)}` : '▶ Resume';
+    return {
+      mode: 'resume',
+      label,
+      startFromZero: false,
+      remainingSec: rem
+    };
+  }
+  return {
+    mode: 'play',
+    label: '▶ Play',
+    startFromZero: false,
+    remainingSec: dur
+  };
 }
 
 export interface StreamTrackOption {

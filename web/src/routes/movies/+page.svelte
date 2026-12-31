@@ -14,6 +14,7 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playStartFromZero = $state(false);
   let autoPlayHandled = $state(false);
 
   function toCandidate(m: CinemaLibraryItem): PreviewCandidate {
@@ -40,6 +41,7 @@
       audio_codec: m.audio_codec,
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
+      watch_progress: m.watch_progress || null,
       library_item: m
     };
   }
@@ -163,8 +165,11 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
-          onWatch={(it) => {
-            if (it.library_item_id) playingItemId = it.library_item_id;
+          onWatch={(it, fromZero = false) => {
+            if (it.library_item_id) {
+              playStartFromZero = fromZero;
+              playingItemId = it.library_item_id;
+            }
           }}
           onMoreInfo={(it) => (detailItem = it)}
         />
@@ -177,8 +182,9 @@
   <CinemaDetailModal
     candidate={detailItem}
     onClose={() => (detailItem = null)}
-    onPlayItem={(id) => {
+    onPlayItem={(id, fromZero = false) => {
       detailItem = null;
+      playStartFromZero = fromZero;
       playingItemId = id;
     }}
     onSelectSimilar={(next) => (detailItem = next)}
@@ -188,7 +194,15 @@
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
-    onClose={() => (playingItemId = null)}
-    onPlayNext={(nextId) => (playingItemId = nextId)}
+    startFromZero={playStartFromZero}
+    onClose={() => {
+      playStartFromZero = false;
+      playingItemId = null;
+      void loadMovies();
+    }}
+    onPlayNext={(nextId) => {
+      playStartFromZero = false;
+      playingItemId = nextId;
+    }}
   />
 {/if}
