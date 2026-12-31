@@ -12,14 +12,15 @@
   const isCodeGatedAppPage = $derived(page.url.pathname === '/app');
 
   const navItems = $derived.by<NavItem[]>(() => {
-    // Primary 4-Tab Unified Cinema Navigation (Home, TV, Movies, Discover)
+    // Primary 5-Tab Unified Cinema Navigation (Home, TV, Movies, Discover, Save for Later)
     const primary: NavItem[] = [
       { href: '/', label: 'Home' },
       { href: '/tv-shows', label: 'TV' },
       { href: '/movies', label: 'Movies' },
-      { href: '/discover', label: 'Discover' }
+      { href: '/discover', label: 'Discover' },
+      { href: '/saved', label: 'Saved' }
     ];
-    // Admin / Ops tools shown ONLY in Web UI & PWA (never in /tv 10-foot mode)
+    // Admin / Ops tools shown ONLY in Web UI & PWA sidebar (never in /tv 10-foot mode)
     const ops: NavItem[] = [
       {
         href: '/downloads',
@@ -38,10 +39,21 @@
       },
       { href: '/assistant', label: 'Assistant' },
       { href: '/link', label: 'Link TV' },
-      { href: '/settings', label: 'Settings' }
+      { href: '/config', label: 'App Config' }
     ];
     return [...primary, ...ops];
   });
+
+  // Profile avatar pop-out links (App Config sits here on Mobile/PWA, NOT inside Profile Settings tabs!)
+  const extraUserItems = $derived([
+    { label: 'App Configuration', href: '/config' },
+    {
+      label: 'Downloads',
+      href: '/downloads',
+      badge: mediaStore.downloadsBadge || undefined
+    },
+    { label: 'Link TV', href: '/link' }
+  ]);
 
   async function handleLogout() {
     try {
@@ -88,9 +100,11 @@
     currentPath={page.url.pathname}
     {navItems}
     user={mediaStore.me?.user ?? null}
+    settingsHref="/config"
     profileHref="/settings#profile"
     accountHref="/settings#security"
     notificationsHref="/settings#notifications"
+    {extraUserItems}
     version={mediaStore.me?.version}
     showInstallPrompt={true}
     onLogout={handleLogout}

@@ -153,10 +153,11 @@ type CalendarEvent struct {
 type TVEpisodeMonitorView struct {
 	SeasonNumber  int    `json:"season_number"`
 	EpisodeNumber int    `json:"episode_number"`
-	Name          string `json:"name"`
-	AirDate       string `json:"air_date,omitempty"`
-	Overview      string `json:"overview,omitempty"`
-	Owned         bool   `json:"owned"`
+	Name          string         `json:"name"`
+	AirDate       string         `json:"air_date,omitempty"`
+	Overview      string         `json:"overview,omitempty"`
+	StillURL      string         `json:"still_url,omitempty"`
+	Owned         bool           `json:"owned"`
 	Aired         bool   `json:"aired"`
 	LibraryItemID string `json:"library_item_id,omitempty"`
 	VideoCodec    string         `json:"video_codec,omitempty"`
@@ -173,6 +174,7 @@ type TVEpisodeMonitorView struct {
 type TVSeasonMonitorView struct {
 	SeasonNumber  int                    `json:"season_number"`
 	Name          string                 `json:"name"`
+	PosterURL     string                 `json:"poster_url,omitempty"`
 	Monitored     bool                   `json:"monitored"`
 	OwnedCount    int                    `json:"owned_count"`
 	MissingCount  int                    `json:"missing_count"`
@@ -1417,12 +1419,14 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 type tmdbSeasonPayload struct {
 	SeasonNumber int    `json:"season_number"`
 	Name         string `json:"name"`
+	PosterPath   string `json:"poster_path"`
 	Episodes     []struct {
 		EpisodeNumber int    `json:"episode_number"`
 		SeasonNumber  int    `json:"season_number"`
 		Name          string `json:"name"`
 		AirDate       string `json:"air_date"`
 		Overview      string `json:"overview"`
+		StillPath     string `json:"still_path"`
 	} `json:"episodes"`
 }
 
@@ -1495,6 +1499,7 @@ func (s *Service) fetchTMDBTVSeasons(ctx context.Context, tmdbID int) ([]tmdbSea
 		Seasons []struct {
 			SeasonNumber int    `json:"season_number"`
 			Name         string `json:"name"`
+			PosterPath   string `json:"poster_path"`
 		} `json:"seasons"`
 	}
 	if err := json.Unmarshal(rawShow, &showMeta); err != nil {
@@ -1517,6 +1522,9 @@ func (s *Service) fetchTMDBTVSeasons(ctx context.Context, tmdbID int) ([]tmdbSea
 			}
 			if sp.Name == "" {
 				sp.Name = sm.Name
+			}
+			if sp.PosterPath == "" {
+				sp.PosterPath = sm.PosterPath
 			}
 			seasons = append(seasons, sp)
 		}
@@ -2326,9 +2334,14 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 			if v, ok := monMap[sp.SeasonNumber]; ok {
 				monitored = v
 			}
+			posterURL := ""
+			if strings.TrimSpace(sp.PosterPath) != "" {
+				posterURL = "https://image.tmdb.org/t/p/w342" + sp.PosterPath
+			}
 			sv := TVSeasonMonitorView{
 				SeasonNumber: sp.SeasonNumber,
 				Name:         sp.Name,
+				PosterURL:    posterURL,
 				Monitored:    monitored,
 				Episodes:     make([]TVEpisodeMonitorView, 0, len(sp.Episodes)),
 			}
@@ -2337,12 +2350,17 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, ep := range sp.Episodes {
 				aired := ep.AirDate != "" && ep.AirDate <= today
+				stillURL := ""
+				if strings.TrimSpace(ep.StillPath) != "" {
+					stillURL = "https://image.tmdb.org/t/p/w300" + ep.StillPath
+				}
 				ev := TVEpisodeMonitorView{
 					SeasonNumber:  sp.SeasonNumber,
 					EpisodeNumber: ep.EpisodeNumber,
 					Name:          ep.Name,
 					AirDate:       ep.AirDate,
 					Overview:      ep.Overview,
+					StillURL:      stillURL,
 					Aired:         aired,
 				}
 				if owned, ok := ownedBySE[fmt.Sprintf("%d:%d", sp.SeasonNumber, ep.EpisodeNumber)]; ok {
@@ -2506,6 +2524,8 @@ func (s *Service) handlePutTVMonitor(w http.ResponseWriter, r *http.Request) {
 		MonitorMode      string                 `json:"monitor_mode"`
 		QualityProfileID string                 `json:"quality_profile_id"`
 		Seasons          []MonitoredSeasonState `json:"seasons"`
+		GrabNow          bool                   `json:"grab_now"`
+		SeasonNumber     int                    `json:"season_number"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid monitor payload")
@@ -2530,6 +2550,26 @@ func (s *Service) handlePutTVMonitor(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.UpsertMonitoredSeries(r.Context(), ms); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if in.GrabNow && mode != "none" {
+		uid := userIDFromReq(r)
+		seasonTarget := in.SeasonNumber
+		showTitle := ms.Title
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if seasonTarget > 0 {
+				_, _ = s.pipeline.StartDownload(bgCtx, RequestTitleInput{
+					TMDBID:       tmdbID,
+					MediaType:    "tv",
+					Title:        showTitle,
+					SeasonNumber: seasonTarget,
+					SearchNow:    true,
+				}, uid)
+			} else {
+				_, _ = s.runMonitoredSeriesAutoGrab(bgCtx)
+			}
+		}()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "monitor": ms})
 }

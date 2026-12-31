@@ -84,6 +84,7 @@ type Store interface {
 
 	UpsertLibraryItem(ctx context.Context, item *CinemaLibraryItem) error
 	GetLibraryItem(ctx context.Context, id string) (*CinemaLibraryItem, error)
+	DeleteLibraryItem(ctx context.Context, id string) error
 	ListLibraryItems(ctx context.Context, mediaType string, query string, limit int) ([]CinemaLibraryItem, error)
 	DeleteMissingLibraryItems(ctx context.Context, seenPaths map[string]struct{}) (int, error)
 

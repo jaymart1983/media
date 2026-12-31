@@ -182,6 +182,11 @@ func (s *PostgresStore) GetLibraryItem(ctx context.Context, id string) (*CinemaL
 	return scanLibraryItem(s.pool.QueryRow(ctx, `SELECT `+libraryItemColumns+` FROM core.library_items WHERE id = $1::uuid`, id))
 }
 
+func (s *PostgresStore) DeleteLibraryItem(ctx context.Context, id string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM core.library_items WHERE id = $1::uuid`, id)
+	return err
+}
+
 func (s *PostgresStore) ListLibraryItems(ctx context.Context, mediaType string, query string, limit int) ([]CinemaLibraryItem, error) {
 	if limit <= 0 {
 		limit = 500

@@ -90,6 +90,13 @@ func (m *MemoryStore) GetLibraryItem(_ context.Context, id string) (*CinemaLibra
 	return &it, nil
 }
 
+func (m *MemoryStore) DeleteLibraryItem(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.libraryItems, id)
+	return nil
+}
+
 func (m *MemoryStore) ListLibraryItems(_ context.Context, mediaType string, query string, limit int) ([]CinemaLibraryItem, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

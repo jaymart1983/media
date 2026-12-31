@@ -1,7 +1,7 @@
 <script lang="ts">
   import Hls from 'hls.js';
   import { apiFetch } from '@mwap/ui';
-  import { formatDuration, tmdbImageUrl, type StreamInfo } from '$lib/media.svelte';
+  import { formatBytes, formatDuration, tmdbImageUrl, type StreamInfo } from '$lib/media.svelte';
 
   interface MediaTVBridge {
     play?: (
@@ -69,6 +69,29 @@
   let nativeHandedOff = $state(false);
   let isNativeTVApp = $state(false);
   let showNextOverlay = $state(false);
+
+  // Unified Post-Watch Prompts: Keep/Delete file -> Monitor remaining/future episodes (if not already monitored)
+  let postWatchStep = $state<'none' | 'keep' | 'monitor'>('none');
+  let postWatchBusy = $state(false);
+  let seriesAlreadyMonitored = $state(false);
+  let seriesHasIncomplete = $state(false);
+  let seriesSeasonNums = $state<number[]>([]);
+
+  const isFirstEpisode = $derived(
+    Boolean(
+      info?.item?.media_type === 'tv' &&
+        (info.item.season_number || 1) === 1 &&
+        (info.item.episode_number || 0) === 1
+    )
+  );
+  const shouldAskMonitorAfterKeep = $derived(
+    Boolean(
+      info?.item?.media_type === 'tv' &&
+        (info.item.tmdb_id || 0) > 0 &&
+        !seriesAlreadyMonitored &&
+        (isFirstEpisode || seriesHasIncomplete)
+    )
+  );
 
   const splashCoverUrl = $derived(
     tmdbImageUrl(
@@ -385,10 +408,99 @@
     }
   }
 
-  async function closePlayer() {
+  async function finishAndClose() {
+    postWatchStep = 'none';
     await saveProgress(true);
     destroyHls();
     onClose();
+  }
+
+  function triggerPostWatchFlow() {
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+    if (!info?.item?.id) {
+      void finishAndClose();
+      return;
+    }
+    postWatchStep = 'keep';
+    queueMicrotask(() => {
+      document.querySelector<HTMLElement>('.post-watch-card [data-tv-focusable]')?.focus();
+    });
+  }
+
+  async function handlePostWatchKeep(keepFile: boolean) {
+    if (!info?.item || postWatchBusy) return;
+    postWatchBusy = true;
+    try {
+      if (!keepFile) {
+        await fetchJSON(`/api/library/items/${encodeURIComponent(info.item.id)}`, {
+          method: 'DELETE'
+        });
+      }
+    } catch {
+      // non-fatal delete error
+    } finally {
+      postWatchBusy = false;
+    }
+
+    if (shouldAskMonitorAfterKeep) {
+      postWatchStep = 'monitor';
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.post-watch-card [data-tv-focusable]')?.focus();
+      });
+    } else {
+      await finishAndClose();
+    }
+  }
+
+  async function handlePostWatchMonitor(action: 'monitor' | 'save' | 'skip') {
+    if (!info?.item || postWatchBusy) return;
+    if (action === 'skip') {
+      await finishAndClose();
+      return;
+    }
+    postWatchBusy = true;
+    try {
+      const it = info.item;
+      if (action === 'monitor') {
+        await fetchJSON(`/api/tv/${it.tmdb_id}/monitor`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            title: it.title,
+            monitor_mode: 'all',
+            seasons: seriesSeasonNums.map((sn) => ({ season_number: sn, monitored: true })),
+            grab_now: true
+          })
+        });
+      }
+      await fetchJSON('/api/watchlist', {
+        method: 'POST',
+        body: JSON.stringify({
+          tmdb_id: it.tmdb_id,
+          media_type: 'tv',
+          title: it.title,
+          year: it.year || 0,
+          poster_url: it.poster_url || '',
+          backdrop_url: it.backdrop_url || '',
+          auto_download: false
+        })
+      });
+    } catch {
+      // non-fatal
+    } finally {
+      postWatchBusy = false;
+    }
+    await finishAndClose();
+  }
+
+  async function closePlayer() {
+    if (postWatchStep !== 'none') {
+      await finishAndClose();
+      return;
+    }
+    await saveProgress(true);
+    triggerPostWatchFlow();
   }
 
   async function loadStream() {
@@ -403,6 +515,26 @@
       selectedAudio = data.progress?.audio_track ?? 0;
       selectedSub = data.progress?.subtitle_track ?? -1;
       duration = data.item.duration_sec || 0;
+
+      // Quietly fetch TV series monitor & incomplete status for post-watch prompt
+      seriesAlreadyMonitored = false;
+      seriesHasIncomplete = false;
+      seriesSeasonNums = [];
+      if (data.item.media_type === 'tv' && data.item.tmdb_id > 0) {
+        void fetchJSON<{
+          monitor?: { monitor_mode?: string };
+          seasons?: { season_number: number; owned_count: number; missing_count: number; upcoming_count?: number; total_count: number }[];
+        }>(`/api/tv/${data.item.tmdb_id}/monitor`)
+          .then((res) => {
+            seriesAlreadyMonitored = Boolean(res.monitor?.monitor_mode && res.monitor.monitor_mode !== 'none');
+            const seasons = res.seasons || [];
+            seriesSeasonNums = seasons.map((s) => s.season_number);
+            seriesHasIncomplete = seasons.some(
+              (s) => s.missing_count > 0 || (s.upcoming_count || 0) > 0 || s.owned_count < s.total_count
+            );
+          })
+          .catch(() => {});
+      }
 
       // If Watch Again was selected, reset stored watch_progress cleanly to 0:00
       if (startFromZero) {
@@ -483,8 +615,9 @@
       if (document.hidden) {
         sawHidden = true;
       } else if (sawHidden) {
-        // User pressed Back from native PlayerActivity -> cleanly return straight to Details with zero flash!
-        onClose();
+        // User pressed Back or finished playback in native PlayerActivity -> show Keep/Delete + Monitor prompt!
+        sawHidden = false;
+        triggerPostWatchFlow();
       }
     };
     document.addEventListener('visibilitychange', onVisChange);
@@ -617,7 +750,7 @@
         }}
         onended={() => {
           void saveProgress(true);
-          if (info?.next_episode) showNextOverlay = true;
+          triggerPostWatchFlow();
         }}
       >
         {#if info}
@@ -763,6 +896,86 @@
 </div>
 {/if}
 
+{#if postWatchStep !== 'none' && info?.item}
+  <div class="post-watch-backdrop" role="dialog" aria-modal="true" aria-label="Post-watch options">
+    <div class="post-watch-card">
+      {#if postWatchStep === 'keep'}
+        <h3 style="margin:0;font-size:1.2rem;">
+          Keep this {info.item.media_type === 'tv' ? 'episode' : 'movie'}?
+        </h3>
+        <p style="margin:0;color:#cbd5e1;font-size:0.9rem;line-height:1.45;">
+          <strong>{displayTitle()}</strong>
+          {#if info.item.size_bytes > 0}
+            <span style="color:#94a3b8;"> ({formatBytes(info.item.size_bytes)})</span>
+          {/if}
+          <br />
+          Keep it in your library, or delete the downloaded file to free up storage.
+        </p>
+        <div class="post-watch-actions">
+          <button
+            type="button"
+            class="player-btn player-btn-primary"
+            disabled={postWatchBusy}
+            data-tv-focusable
+            onclick={() => void handlePostWatchKeep(true)}
+          >
+            Keep {info.item.media_type === 'tv' ? 'Episode' : 'Movie'}
+          </button>
+          <button
+            type="button"
+            class="player-btn player-btn-danger"
+            disabled={postWatchBusy}
+            data-tv-focusable
+            onclick={() => void handlePostWatchKeep(false)}
+          >
+            {postWatchBusy ? 'Deleting…' : 'Delete File'}
+          </button>
+        </div>
+      {:else if postWatchStep === 'monitor'}
+        <h3 style="margin:0;font-size:1.2rem;">
+          {isFirstEpisode
+            ? `Watchlist ${info.item.title}?`
+            : `Monitor remaining & future episodes?`}
+        </h3>
+        <p style="margin:0;color:#cbd5e1;font-size:0.9rem;line-height:1.45;">
+          {isFirstEpisode
+            ? `Would you like to monitor ${info.item.title} to automatically download remaining & future episodes?`
+            : `Add future & remaining episodes of ${info.item.title} to Monitor Downloads?`}
+        </p>
+        <div class="post-watch-actions">
+          <button
+            type="button"
+            class="player-btn player-btn-primary"
+            disabled={postWatchBusy}
+            data-tv-focusable
+            onclick={() => void handlePostWatchMonitor('monitor')}
+          >
+            {postWatchBusy ? 'Saving…' : 'Monitor & Download Show'}
+          </button>
+          <button
+            type="button"
+            class="player-btn"
+            disabled={postWatchBusy}
+            data-tv-focusable
+            onclick={() => void handlePostWatchMonitor('save')}
+          >
+            Save for Later Only
+          </button>
+          <button
+            type="button"
+            class="player-btn"
+            disabled={postWatchBusy}
+            data-tv-focusable
+            onclick={() => void handlePostWatchMonitor('skip')}
+          >
+            Not Now
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
 <style>
   .tv-launch-cover {
     position: fixed;
@@ -879,5 +1092,49 @@
     flex-direction: column;
     gap: 0.35rem;
     box-shadow: 0 20px 44px rgba(0, 0, 0, 0.6);
+  }
+
+  .post-watch-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 150;
+    background: rgba(2, 6, 23, 0.84);
+    backdrop-filter: blur(8px);
+    display: grid;
+    place-items: center;
+    padding: 1rem;
+  }
+
+  .post-watch-card {
+    width: min(460px, 94vw);
+    background: #0b1120;
+    color: #f8fafc;
+    border: 1px solid rgba(124, 58, 237, 0.6);
+    border-radius: 18px;
+    padding: 1.35rem 1.4rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.72);
+  }
+
+  .post-watch-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    padding-top: 0.2rem;
+  }
+
+  .player-btn-danger {
+    background: rgba(220, 38, 38, 0.22);
+    border-color: rgba(239, 68, 68, 0.65);
+    color: #fecaca;
+  }
+
+  .player-btn-danger:hover,
+  .player-btn-danger:focus-visible {
+    background: rgba(220, 38, 38, 0.85);
+    border-color: #f87171;
+    color: #fff;
   }
 </style>

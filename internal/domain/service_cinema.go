@@ -6,10 +6,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 )
 
 func (s *Service) registerCinemaRoutes(
@@ -24,6 +28,7 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/library", reqCinemaAuth(s.handleLibraryAll))
 	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
 	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
+	mux.Handle("DELETE /api/library/items/{id}", reqCinemaAuth(s.handleDeleteLibraryItem))
 	mux.Handle("GET /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handleGetTVMonitor))
 	mux.Handle("PUT /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handlePutTVMonitor))
 	mux.Handle("POST /api/library/scan", reqAuth(s.handleLibraryScanStart))
@@ -858,6 +863,56 @@ func (s *Service) handleLibraryIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	st, started := s.libScanner.StartScan(force)
 	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "started": started, "status": st})
+}
+
+func (s *Service) handleDeleteLibraryItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "library item id required")
+		return
+	}
+	ctx := r.Context()
+	item, err := s.store.GetLibraryItem(ctx, id)
+	if err != nil || item == nil {
+		writeJSONError(w, http.StatusNotFound, "library item not found")
+		return
+	}
+
+	// Safely remove the underlying file only if strictly inside configured MediaRoot
+	fileDeleted := false
+	if fp := strings.TrimSpace(item.FilePath); fp != "" {
+		cfg := s.resolver.Resolve(ctx)
+		root := filepath.Clean(cfg.MediaRoot)
+		cleanFP := filepath.Clean(fp)
+		if root != "" && root != "/" && strings.HasPrefix(cleanFP, root+string(filepath.Separator)) {
+			if rmErr := os.Remove(cleanFP); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+				fileDeleted = true
+				// Clean up empty parent directory if it's a subdirectory of MediaRoot (never Movies/TV root itself)
+				parent := filepath.Dir(cleanFP)
+				grandparent := filepath.Dir(parent)
+				if grandparent != root && strings.HasPrefix(parent, root+string(filepath.Separator)) {
+					_ = os.Remove(parent)
+				}
+			}
+		}
+	}
+
+	if err := s.store.DeleteLibraryItem(ctx, id); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.invalidateLibraryCache()
+	if s.crossRef != nil {
+		s.crossRef.InvalidateLocal()
+	}
+	if s.broker != nil {
+		s.broker.Broadcast(sse.Event{Type: "library.updated", Data: map[string]any{"deleted_id": id}})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"id":           id,
+		"file_deleted": fileDeleted,
+	})
 }
 
 func (s *Service) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
