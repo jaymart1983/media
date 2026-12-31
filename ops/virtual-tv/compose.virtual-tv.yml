@@ -86,7 +86,7 @@ services:
     shm_size: "1g"
     ports:
       - "6080:6080"
-      - "127.0.0.1:5556:5555"
+      - "127.0.0.1:5556:5556"
     networks:
       homelab-ingress:
         aliases:

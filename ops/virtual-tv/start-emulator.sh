@@ -45,8 +45,8 @@ sleep 1
 x11vnc -display :0 -nopw -forever -shared -rfbport 5900 -bg -o /tmp/x11vnc.log
 websockify --web=/usr/share/novnc/ 6080 localhost:5900 >/tmp/novnc.log 2>&1 &
 
-# Expose ADB TCP port 5555 on container network (emulator binds 127.0.0.1:5555 by default)
-socat TCP-LISTEN:5555,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:5555 >/tmp/socat-adb.log 2>&1 &
+# Expose ADB TCP on port 5556 -> emulator's 127.0.0.1:5555 (NEVER bind 5555 itself!)
+socat TCP-LISTEN:5556,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:5555 >/tmp/socat-adb.log 2>&1 &
 
 echo "[virtual-tv] Booting KVM Android TV emulator (${AVD_NAME})..."
 exec emulator \
