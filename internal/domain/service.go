@@ -427,32 +427,107 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	providerID, _ := strconv.Atoi(q.Get("provider"))
 	genreID, _ := strconv.Atoi(q.Get("genre"))
 	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	pagesCount, _ := strconv.Atoi(q.Get("pages"))
+	if pagesCount < 1 {
+		pagesCount = 1
+	}
+	if pagesCount > 3 {
+		pagesCount = 3
+	}
+	majorOnly := q.Get("major_only") == "1" || strings.EqualFold(q.Get("major_only"), "true")
+	excludeOwned := q.Get("exclude_owned") == "1" || strings.EqualFold(q.Get("exclude_owned"), "true")
 
-	req := DiscoverQuery{
+	baseReq := DiscoverQuery{
 		Section:       q.Get("section"),
 		MediaType:     q.Get("media_type"),
 		ReleaseFilter: q.Get("release"),
 		ProviderID:    providerID,
 		GenreID:       genreID,
 		Region:        q.Get("region"),
+		OrigLanguage:  q.Get("orig_lang"),
+		OriginCountry: q.Get("origin_country"),
+		MajorOnly:     majorOnly,
 		Page:          page,
 		Query:         q.Get("q"),
 	}
-	var (
-		res *DiscoverResult
-		err error
-	)
-	if s.discoverCache != nil {
-		res, err = s.discoverCache.Discover(r.Context(), req)
+
+	fetchOne := func(p int) (*DiscoverResult, error) {
+		req := baseReq
+		req.Page = p
+		if s.discoverCache != nil {
+			return s.discoverCache.Discover(r.Context(), req)
+		}
+		return s.catalog.Discover(r.Context(), req)
+	}
+
+	var res *DiscoverResult
+	if pagesCount == 1 {
+		var err error
+		res, err = fetchOne(page)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
 	} else {
-		res, err = s.catalog.Discover(r.Context(), req)
+		results := make([]*DiscoverResult, pagesCount)
+		errs := make([]error, pagesCount)
+		var wg sync.WaitGroup
+		for i := 0; i < pagesCount; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = fetchOne(page + idx)
+			}(i)
+		}
+		wg.Wait()
+		if results[0] == nil {
+			errMsg := "discover failed"
+			if errs[0] != nil {
+				errMsg = errs[0].Error()
+			}
+			writeJSONError(w, http.StatusBadGateway, errMsg)
+			return
+		}
+		cp := *results[0]
+		seen := make(map[string]bool)
+		merged := make([]DiscoverItem, 0, pagesCount*20)
+		for _, part := range results {
+			if part == nil {
+				continue
+			}
+			for _, it := range part.Items {
+				k := it.MediaType + ":" + strconv.Itoa(it.TMDBID)
+				if seen[k] {
+					continue
+				}
+				seen[k] = true
+				merged = append(merged, it)
+			}
+		}
+		cp.Items = merged
+		res = &cp
 	}
-	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, err.Error())
-		return
+
+	// Copy slice before enriching/filtering so cached in-memory slices are never mutated
+	itemsCopy := make([]DiscoverItem, len(res.Items))
+	copy(itemsCopy, res.Items)
+	s.enrichDiscoverItems(r.Context(), itemsCopy)
+	if excludeOwned {
+		filtered := make([]DiscoverItem, 0, len(itemsCopy))
+		for _, it := range itemsCopy {
+			if it.LocalStatus == LocalStatusInLibrary {
+				continue
+			}
+			filtered = append(filtered, it)
+		}
+		itemsCopy = filtered
 	}
-	s.enrichDiscoverItems(r.Context(), res.Items)
-	writeJSON(w, http.StatusOK, res)
+	out := *res
+	out.Items = itemsCopy
+	writeJSON(w, http.StatusOK, &out)
 }
 
 func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) {

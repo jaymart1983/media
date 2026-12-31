@@ -28,6 +28,49 @@
   const TV_TOKEN_STORAGE_KEY = 'media.tv.token';
   const TV_CACHE_STORAGE_KEY = 'media.tv.snapshot.v1';
   const TV_THEME_STORAGE_KEY = 'media.tv.theme.v1';
+  const TV_DISCOVER_PREFS_KEY = 'media.tv.discover_prefs.v1';
+
+  const DISCOVER_REGION_OPTS = [
+    { code: 'US', label: 'United States (US)' },
+    { code: 'CA', label: 'Canada (CA)' },
+    { code: 'GB', label: 'United Kingdom (UK)' },
+    { code: 'AU', label: 'Australia (AU)' },
+    { code: 'ALL', label: 'Global (All Regions)' }
+  ];
+
+  const DISCOVER_LANG_OPTS = [
+    { code: 'en', label: 'English' },
+    { code: 'all', label: 'Any Language' },
+    { code: 'es', label: 'Spanish' },
+    { code: 'ja', label: 'Japanese' },
+    { code: 'ko', label: 'Korean' },
+    { code: 'fr', label: 'French' }
+  ];
+
+  interface DiscoverSectionRow {
+    id: string;
+    title: string;
+    section?: 'trending' | 'popular' | 'recent' | 'upcoming';
+    genreId?: number;
+    mediaType: 'all' | 'movie' | 'tv';
+    release: 'current' | 'future';
+    items: DiscoverItem[];
+    loading: boolean;
+    loaded: boolean;
+  }
+
+  interface ActiveDiscoverSectionView {
+    id: string;
+    title: string;
+    section?: 'trending' | 'popular' | 'recent' | 'upcoming';
+    genreId?: number;
+    mediaType: 'all' | 'movie' | 'tv';
+    release: 'current' | 'future';
+    loading: boolean;
+    popularItems: DiscoverItem[];
+    allItems: DiscoverItem[];
+    letter: string; // '' = All, '#' = 0-9, 'A'..'Z'
+  }
 
   type TVTab = 'search' | 'home' | 'tv' | 'movies' | 'discover';
 
@@ -62,8 +105,21 @@
   let loadingContent = $state(false);
   let platformDropdownOpen = $state(false);
   let delayDropdownOpen = $state(false);
+  let regionDropdownOpen = $state(false);
+  let langDropdownOpen = $state(false);
   let navBarFocused = $state(true);
   let themeId = $state('midnight');
+
+  // Regional / Language / Mainstream Discover preferences (default: US English major releases)
+  let discoverRegion = $state('US');
+  let discoverOrigLang = $state('en');
+  let discoverMajorOnly = $state(true);
+
+  // Sectioned Discover feed + infinite progressive genre loading + Section Drill-Down (Popular + A-Z)
+  let discoverSections = $state<DiscoverSectionRow[]>([]);
+  let loadedGenreCount = $state(3);
+  let activeDiscoverSection = $state<ActiveDiscoverSectionView | null>(null);
+  let discoverGeneration = 0;
 
   // Search tab state (local library + TMDB Discover)
   let searchQuery = $state('');
@@ -72,27 +128,28 @@
   let searchTimer: number | null = null;
 
   // Library Movies & TV single-row filter bar state
-  let movieQualityFilter = $state<'all' | '4k' | 'hd' | 'hdr'>('all');
-  let movieSortBy = $state<'recent' | 'title' | 'rating' | 'year'>('recent');
+  let movieSortBy = $state<'recent' | 'title' | 'rating' | 'release_date'>('recent');
   let movieGenreFilter = $state('');
   let tvStatusFilter = $state<'all' | 'in_progress'>('all');
-  let tvSortBy = $state<'recent' | 'title' | 'rating' | 'year'>('recent');
+  let tvSortBy = $state<'recent' | 'title' | 'rating' | 'release_date'>('recent');
   let tvGenreFilter = $state('');
   let libGenreModalOpen = $state(false);
   let libSortModalOpen = $state(false);
 
   const filteredMovies = $derived.by(() => {
     let list = movies;
-    if (movieQualityFilter === '4k') list = list.filter((m) => (m.height || 0) >= 2000);
-    else if (movieQualityFilter === 'hd') list = list.filter((m) => (m.height || 0) < 2000);
-    else if (movieQualityFilter === 'hdr') list = list.filter((m) => Boolean(m.hdr));
     if (movieGenreFilter) {
       const gLow = movieGenreFilter.toLowerCase();
       list = list.filter((m) => (m.genres || []).some((g) => g.toLowerCase() === gLow));
     }
     if (movieSortBy === 'title') return [...list].sort((a, b) => a.title.localeCompare(b.title));
     if (movieSortBy === 'rating') return [...list].sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
-    if (movieSortBy === 'year') return [...list].sort((a, b) => (b.year || 0) - (a.year || 0));
+    if (movieSortBy === 'release_date') {
+      return [...list].sort((a, b) => {
+        if ((b.year || 0) !== (a.year || 0)) return (b.year || 0) - (a.year || 0);
+        return (b.added_at || '').localeCompare(a.added_at || '');
+      });
+    }
     return list;
   });
 
@@ -107,9 +164,108 @@
     }
     if (tvSortBy === 'title') return [...list].sort((a, b) => a.title.localeCompare(b.title));
     if (tvSortBy === 'rating') return [...list].sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
-    if (tvSortBy === 'year') return [...list].sort((a, b) => (b.year || 0) - (a.year || 0));
+    if (tvSortBy === 'release_date') {
+      return [...list].sort((a, b) => {
+        if ((b.year || 0) !== (a.year || 0)) return (b.year || 0) - (a.year || 0);
+        return (b.latest_added || '').localeCompare(a.latest_added || '');
+      });
+    }
     return list;
   });
+
+  // Ordered genres for progressive Discover sections: user's top library genres FIRST, then remaining TMDB genres
+  const orderedDiscoverGenres = $derived.by<Genre[]>(() => {
+    const all = visibleTVGenres;
+    const byId = new Map<number, Genre>();
+    for (const g of all) byId.set(g.id, g);
+
+    const priorityIds: number[] = [];
+    const seen = new Set<number>();
+    const addStats = (stats: LibraryGenreStat[]) => {
+      for (const st of stats) {
+        if (byId.has(st.id) && !seen.has(st.id)) {
+          seen.add(st.id);
+          priorityIds.push(st.id);
+        }
+      }
+    };
+    if (discoverKind === 'tv') addStats(libTVGenres);
+    else if (discoverKind === 'movie') addStats(libMovieGenres);
+    else {
+      const merged = [...libMovieGenres, ...libTVGenres].sort((a, b) => b.count - a.count);
+      addStats(merged);
+    }
+
+    const out: Genre[] = [];
+    for (const id of priorityIds) {
+      const g = byId.get(id);
+      if (g) out.push(g);
+    }
+    for (const g of all) {
+      if (!seen.has(g.id)) {
+        seen.add(g.id);
+        out.push(g);
+      }
+    }
+    return out;
+  });
+
+  const activeSectionAlphaLetters = $derived.by<string[]>(() => {
+    if (!activeDiscoverSection) return [];
+    const set = new Set<string>();
+    for (const it of activeDiscoverSection.allItems) {
+      const ch = (it.title || '').trim().charAt(0).toUpperCase();
+      if (ch >= 'A' && ch <= 'Z') set.add(ch);
+      else if (ch) set.add('#');
+    }
+    const letters = Array.from(set).filter((c) => c !== '#').sort();
+    if (set.has('#')) letters.unshift('#');
+    return letters;
+  });
+
+  const activeSectionAZItems = $derived.by<DiscoverItem[]>(() => {
+    if (!activeDiscoverSection) return [];
+    const sorted = [...activeDiscoverSection.allItems].sort((a, b) =>
+      a.title.localeCompare(b.title, undefined, { sensitivity: 'base' })
+    );
+    const letter = activeDiscoverSection.letter;
+    if (!letter) return sorted;
+    return sorted.filter((it) => {
+      const ch = (it.title || '').trim().charAt(0).toUpperCase();
+      if (letter === '#') return !(ch >= 'A' && ch <= 'Z');
+      return ch === letter;
+    });
+  });
+
+  function saveDiscoverPrefs() {
+    try {
+      localStorage.setItem(
+        TV_DISCOVER_PREFS_KEY,
+        JSON.stringify({
+          region: discoverRegion,
+          orig_lang: discoverOrigLang,
+          major_only: discoverMajorOnly
+        })
+      );
+    } catch {
+      // ignore
+    }
+    discoverCache.clear();
+    if (activeTab === 'discover') {
+      if (activeDiscoverSection) {
+        void openDiscoverSection({
+          id: activeDiscoverSection.id,
+          title: activeDiscoverSection.title,
+          section: activeDiscoverSection.section,
+          genreId: activeDiscoverSection.genreId,
+          mediaType: activeDiscoverSection.mediaType,
+          release: activeDiscoverSection.release
+        });
+      } else {
+        void loadDiscover();
+      }
+    }
+  }
 
   const libraryMovieGenreNames = $derived.by(() => {
     const s = new Set<string>();
@@ -254,9 +410,10 @@
     if (actorFilter) actorFilter = null;
     if (activeTab !== tab) {
       activeTab = tab;
+      activeDiscoverSection = null;
       if (tab === 'movies') movieAnchorRow = 0;
       leftScrollEl?.scrollTo({ top: 0 });
-      if (tab === 'discover' && discoverItems.length === 0) {
+      if (tab === 'discover' && discoverSections.length === 0 && discoverItems.length === 0) {
         void loadDiscover();
       }
     }
@@ -267,9 +424,10 @@
     expandedItem = null;
     if (activeTab !== tab) {
       activeTab = tab;
+      activeDiscoverSection = null;
       if (tab === 'movies') movieAnchorRow = 0;
       leftScrollEl?.scrollTo({ top: 0 });
-      if (tab === 'discover' && discoverItems.length === 0) {
+      if (tab === 'discover' && discoverSections.length === 0 && discoverItems.length === 0) {
         void loadDiscover();
       }
     }
@@ -291,7 +449,11 @@
     } else if (tab === 'movies') {
       if (filteredMovies.length > 0) setFocusedImmediate(fromMovie(filteredMovies[0]));
     } else if (tab === 'discover') {
-      if (discoverItems.length > 0) setFocusedImmediate(fromDiscover(discoverItems[0]));
+      const firstDisc =
+        activeDiscoverSection?.popularItems?.[0] ||
+        discoverSections.find((s) => s.items.length > 0)?.items[0] ||
+        discoverItems[0];
+      if (firstDisc) setFocusedImmediate(fromDiscover(firstDisc));
     }
     queueMicrotask(() => {
       const firstTile =
@@ -590,6 +752,8 @@
   function openSettingsDrawer() {
     updateCheckMsg = '';
     delayDropdownOpen = false;
+    regionDropdownOpen = false;
+    langDropdownOpen = false;
     settingsOpen = true;
     queueMicrotask(() => {
       const first = document.querySelector<HTMLElement>('.tv-settings-drawer [data-tv-focusable]');
@@ -599,6 +763,8 @@
 
   function closeSettingsDrawer() {
     delayDropdownOpen = false;
+    regionDropdownOpen = false;
+    langDropdownOpen = false;
     settingsOpen = false;
     queueMicrotask(() => {
       const gear = document.querySelector<HTMLElement>('[data-tv-gear]');
@@ -607,6 +773,8 @@
   }
 
   function openDelayDropdown() {
+    regionDropdownOpen = false;
+    langDropdownOpen = false;
     delayDropdownOpen = !delayDropdownOpen;
     if (delayDropdownOpen) {
       queueMicrotask(() => {
@@ -624,6 +792,44 @@
       const btn = document.querySelector<HTMLElement>('[data-tv-delay-dropdown]');
       btn?.focus();
     });
+  }
+
+  function toggleRegionDropdown() {
+    delayDropdownOpen = false;
+    langDropdownOpen = false;
+    regionDropdownOpen = !regionDropdownOpen;
+    if (regionDropdownOpen) {
+      queueMicrotask(() => {
+        const active =
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable].active') ||
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable]');
+        active?.focus();
+      });
+    }
+  }
+
+  function closeRegionDropdown() {
+    regionDropdownOpen = false;
+    queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-region-dropdown]')?.focus());
+  }
+
+  function toggleLangDropdown() {
+    delayDropdownOpen = false;
+    regionDropdownOpen = false;
+    langDropdownOpen = !langDropdownOpen;
+    if (langDropdownOpen) {
+      queueMicrotask(() => {
+        const active =
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable].active') ||
+          document.querySelector<HTMLElement>('.tv-inline-dropdown [data-tv-focusable]');
+        active?.focus();
+      });
+    }
+  }
+
+  function closeLangDropdown() {
+    langDropdownOpen = false;
+    queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lang-dropdown]')?.focus());
   }
 
   function openMoreGenresModal() {
@@ -875,46 +1081,229 @@
     }
   }
 
-  async function loadDiscover() {
+  function buildDiscoverParams(opts: {
+    section?: 'trending' | 'popular' | 'recent' | 'upcoming';
+    mediaType: 'all' | 'movie' | 'tv';
+    release: 'current' | 'future';
+    genreId?: number;
+    providerId?: number;
+    pages?: number;
+  }): URLSearchParams {
     const params = new URLSearchParams();
-    params.set('media_type', discoverKind);
-    params.set('release', discoverRelease);
+    if (opts.section) params.set('section', opts.section);
+    params.set('media_type', opts.mediaType);
+    params.set('release', opts.release);
+    params.set('region', discoverRegion);
+    params.set('orig_lang', discoverOrigLang);
+    if (discoverRegion !== 'ALL' && discoverMajorOnly) {
+      params.set('origin_country', discoverRegion);
+    }
+    if (discoverMajorOnly) params.set('major_only', '1');
+    params.set('exclude_owned', '1');
     params.set('page', '1');
-    if (discoverProvider > 0) params.set('provider', String(discoverProvider));
-    if (discoverGenre > 0) params.set('genre', String(discoverGenre));
+    if (opts.pages && opts.pages > 1) params.set('pages', String(opts.pages));
+    if (opts.providerId && opts.providerId > 0) params.set('provider', String(opts.providerId));
+    if (opts.genreId && opts.genreId > 0) params.set('genre', String(opts.genreId));
+    return params;
+  }
 
+  async function fetchDiscoverQuery(params: URLSearchParams): Promise<DiscoverItem[]> {
     const qs = params.toString();
-    const key = `tv:${qs}`;
+    const key = `tv2:${qs}`;
     const cached = discoverCache.getResult(key);
-    if (cached) {
-      discoverItems = cached.data.items || [];
-      if (!focusedItem && discoverItems.length > 0) focusedItem = fromDiscover(discoverItems[0]);
-      if (!cached.stale) return;
-      void tvFetch<DiscoverResult>(`/api/discover?${qs}`)
-        .then((fresh) => {
-          discoverCache.setResult(key, fresh);
-          discoverItems = fresh.items || [];
-        })
-        .catch(() => {});
-      return;
+    if (cached && !cached.stale) {
+      return cached.data.items || [];
     }
     try {
       const res = await tvFetch<DiscoverResult>(`/api/discover?${qs}`);
       discoverCache.setResult(key, res);
-      discoverItems = res.items || [];
-      if (activeTab === 'discover' && discoverItems.length > 0) {
-        focusedItem = fromDiscover(discoverItems[0]);
-      }
+      return res.items || [];
     } catch {
-      discoverItems = [];
+      return cached?.data.items || [];
     }
+  }
+
+  function buildBaseDiscoverSections(): DiscoverSectionRow[] {
+    const rows: DiscoverSectionRow[] = [];
+    const mt = discoverKind;
+    const rel = discoverRelease;
+    if (rel === 'future') {
+      if (mt === 'all') {
+        rows.push(
+          { id: 'up-movies', title: 'Upcoming Movies', section: 'upcoming', mediaType: 'movie', release: 'future', items: [], loading: true, loaded: false },
+          { id: 'up-tv', title: 'Upcoming TV Shows', section: 'upcoming', mediaType: 'tv', release: 'future', items: [], loading: true, loaded: false }
+        );
+      } else {
+        rows.push({
+          id: `up-${mt}`,
+          title: mt === 'tv' ? 'Upcoming TV Shows' : 'Upcoming Movies',
+          section: 'upcoming',
+          mediaType: mt,
+          release: 'future',
+          items: [],
+          loading: true,
+          loaded: false
+        });
+      }
+    } else if (mt === 'all') {
+      rows.push(
+        { id: 'trending-all', title: 'Trending Now', section: 'trending', mediaType: 'all', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'popular-all', title: 'Popular Movies & TV', section: 'popular', mediaType: 'all', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'recent-all', title: 'Recently Released', section: 'recent', mediaType: 'all', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'upcoming-all', title: 'Coming Soon', section: 'upcoming', mediaType: 'all', release: 'future', items: [], loading: true, loaded: false }
+      );
+    } else if (mt === 'movie') {
+      rows.push(
+        { id: 'trending-movie', title: 'Trending Movies', section: 'trending', mediaType: 'movie', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'popular-movie', title: 'Popular Movies', section: 'popular', mediaType: 'movie', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'recent-movie', title: 'Recently Released Movies', section: 'recent', mediaType: 'movie', release: 'current', items: [], loading: true, loaded: false }
+      );
+    } else {
+      rows.push(
+        { id: 'trending-tv', title: 'Trending TV Shows', section: 'trending', mediaType: 'tv', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'popular-tv', title: 'Popular TV Shows', section: 'popular', mediaType: 'tv', release: 'current', items: [], loading: true, loaded: false },
+        { id: 'recent-tv', title: 'New & Airing TV', section: 'recent', mediaType: 'tv', release: 'current', items: [], loading: true, loaded: false }
+      );
+    }
+    return rows;
+  }
+
+  async function hydrateDiscoverSection(sec: DiscoverSectionRow, gen: number) {
+    const params = buildDiscoverParams({
+      section: sec.section,
+      mediaType: sec.mediaType,
+      release: sec.release,
+      genreId: sec.genreId,
+      providerId: discoverProvider,
+      pages: 2
+    });
+    const items = await fetchDiscoverQuery(params);
+    if (gen !== discoverGeneration) return;
+    discoverSections = discoverSections.map((row) =>
+      row.id === sec.id ? { ...row, items: items.slice(0, 18), loading: false, loaded: true } : row
+    );
+  }
+
+  function appendMoreGenreSections(count = 2) {
+    const genres = orderedDiscoverGenres;
+    if (genres.length === 0) return;
+    const existingIds = new Set(discoverSections.map((s) => s.id));
+    const toAdd: DiscoverSectionRow[] = [];
+    for (const g of genres) {
+      const id = `genre-${discoverKind}-${discoverRelease}-${g.id}`;
+      if (existingIds.has(id)) continue;
+      toAdd.push({
+        id,
+        title: g.name,
+        section: 'popular',
+        genreId: g.id,
+        mediaType: discoverKind,
+        release: discoverRelease,
+        items: [],
+        loading: true,
+        loaded: false
+      });
+      if (toAdd.length >= count) break;
+    }
+    if (toAdd.length === 0) return;
+    loadedGenreCount += toAdd.length;
+    discoverSections = [...discoverSections, ...toAdd];
+    const gen = discoverGeneration;
+    for (const sec of toAdd) {
+      void hydrateDiscoverSection(sec, gen);
+    }
+  }
+
+  async function openDiscoverSection(sec: {
+    id: string;
+    title: string;
+    section?: 'trending' | 'popular' | 'recent' | 'upcoming';
+    genreId?: number;
+    mediaType: 'all' | 'movie' | 'tv';
+    release: 'current' | 'future';
+  }) {
+    expandedItem = null;
+    activeDiscoverSection = {
+      ...sec,
+      loading: true,
+      popularItems: [],
+      allItems: [],
+      letter: ''
+    };
+    leftScrollEl?.scrollTo({ top: 0 });
+    const params = buildDiscoverParams({
+      section: sec.section,
+      mediaType: sec.mediaType,
+      release: sec.release,
+      genreId: sec.genreId,
+      providerId: discoverProvider,
+      pages: 3
+    });
+    const items = await fetchDiscoverQuery(params);
+    if (!activeDiscoverSection || activeDiscoverSection.id !== sec.id) return;
+    activeDiscoverSection = {
+      ...activeDiscoverSection,
+      loading: false,
+      popularItems: items.slice(0, 12),
+      allItems: items
+    };
+    if (!navBarFocused && items.length > 0) {
+      setFocusedImmediate(fromDiscover(items[0]));
+    }
+    queueMicrotask(() => {
+      const first =
+        leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
+        leftScrollEl?.querySelector<HTMLElement>('[data-tv-section-back]');
+      if (first) focusTVElement(first);
+    });
+  }
+
+  function closeDiscoverSection() {
+    activeDiscoverSection = null;
+    discoverGenre = 0;
+    leftScrollEl?.scrollTo({ top: 0 });
+    queueMicrotask(() => {
+      const first =
+        leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
+        getActiveTopNavEl();
+      if (first) focusTVElement(first);
+    });
+  }
+
+  async function loadDiscover() {
+    // If a specific genre was chosen from the dropdown, open its full Popular & Trending + A-Z section view directly!
+    if (discoverGenre > 0) {
+      const gObj = visibleTVGenres.find((g) => g.id === discoverGenre);
+      await openDiscoverSection({
+        id: `genre-${discoverKind}-${discoverRelease}-${discoverGenre}`,
+        title: gObj?.name || 'Genre',
+        section: 'popular',
+        genreId: discoverGenre,
+        mediaType: discoverKind,
+        release: discoverRelease
+      });
+      return;
+    }
+
+    activeDiscoverSection = null;
+    discoverGeneration += 1;
+    const gen = discoverGeneration;
+    loadedGenreCount = 0;
+
+    const base = buildBaseDiscoverSections();
+    discoverSections = base;
+    for (const sec of base) {
+      void hydrateDiscoverSection(sec, gen);
+    }
+    appendMoreGenreSections(3);
   }
 
   async function loadAllTabs() {
     hydrateSnapshotFromCache();
     focusTopNav();
     await mediaStore.refreshUIPrefs(tvToken);
-    await Promise.all([loadHomeAndLibrary(), loadDiscoverMeta(), loadDiscover()]);
+    await Promise.all([loadHomeAndLibrary(), loadDiscoverMeta()]);
+    void loadDiscover();
   }
 
   function getActiveTopNavEl(): HTMLElement | null {
@@ -1011,7 +1400,9 @@
   function getLeftScrollZones(): HTMLElement[] {
     if (!leftScrollEl) return [];
     return Array.from(
-      leftScrollEl.querySelectorAll<HTMLElement>('.tv-actor-banner, .tv-filters, .tv-genre-row, .cinema-grid')
+      leftScrollEl.querySelectorAll<HTMLElement>(
+        '.tv-actor-banner, .tv-section-header, .tv-alpha-bar, .tv-filters, .tv-genre-row, .cinema-grid'
+      )
     ).filter((zone) => zone.querySelector('[data-tv-focusable]:not([disabled])') !== null);
   }
 
@@ -1144,6 +1535,14 @@
       queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-sort-btn]')?.focus());
       return 'handled';
     }
+    if (regionDropdownOpen) {
+      closeRegionDropdown();
+      return 'handled';
+    }
+    if (langDropdownOpen) {
+      closeLangDropdown();
+      return 'handled';
+    }
     if (delayDropdownOpen) {
       closeDelayDropdown();
       return 'handled';
@@ -1166,6 +1565,10 @@
     }
     if (actorFilter) {
       clearActorFilter();
+      return 'handled';
+    }
+    if (activeTab === 'discover' && activeDiscoverSection) {
+      closeDiscoverSection();
       return 'handled';
     }
     const active = document.activeElement as HTMLElement | null;
@@ -1253,7 +1656,9 @@
         } else if (key === 'ArrowUp' && idx > 0) {
           focusTVElement(opts[idx - 1]);
         } else if (key === 'ArrowUp' && idx <= 0) {
-          closeDelayDropdown();
+          if (delayDropdownOpen) closeDelayDropdown();
+          else if (regionDropdownOpen) closeRegionDropdown();
+          else if (langDropdownOpen) closeLangDropdown();
         }
         return;
       }
@@ -1536,8 +1941,10 @@
       }
     }
 
-    // 5. Horizontal Chip / Filter / Genre / Actor Banner Rows (.tv-actor-banner, .tv-filters, .tv-genre-row, [data-tv-row])
-    const horizRow = active?.closest<HTMLElement>('.tv-actor-banner, .tv-filters, .tv-genre-row, [data-tv-row]');
+    // 5. Horizontal Chip / Filter / Genre / Section Header / A-Z Bar Rows
+    const horizRow = active?.closest<HTMLElement>(
+      '.tv-actor-banner, .tv-section-header, .tv-alpha-bar, .tv-filters, .tv-genre-row, [data-tv-row]'
+    );
     if (horizRow && active) {
       const rowItems = getFocusableIn(horizRow);
       const idx = rowItems.indexOf(active);
@@ -1618,6 +2025,13 @@
       const savedTheme = localStorage.getItem(TV_THEME_STORAGE_KEY);
       if (savedTheme && CINEMA_THEMES.some((t) => t.id === savedTheme)) {
         themeId = savedTheme;
+      }
+      const savedDisc = localStorage.getItem(TV_DISCOVER_PREFS_KEY);
+      if (savedDisc) {
+        const parsed = JSON.parse(savedDisc) as { region?: string; orig_lang?: string; major_only?: boolean };
+        if (parsed.region) discoverRegion = parsed.region;
+        if (parsed.orig_lang) discoverOrigLang = parsed.orig_lang;
+        if (typeof parsed.major_only === 'boolean') discoverMajorOnly = parsed.major_only;
       }
     } catch {
       // ignore
@@ -1773,50 +2187,23 @@
     </header>
 
     {#if activeTab === 'movies' && !actorFilter}
-      <!-- Clean Single-Row Movies Filter Bar -->
+      <!-- Clean Single-Row Movies Filter Bar (All + Genre + Sort) -->
       <div class="tv-subbar" role="toolbar" aria-label="Movies filters">
-        <div class="tv-subbar-group" role="group" aria-label="Quality">
-          <button
-            type="button"
-            class="tv-sub-btn"
-            class:active={movieQualityFilter === 'all'}
-            data-tv-focusable
-            data-tv-subbar
-            onclick={() => { movieQualityFilter = 'all'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
-          >
-            All ({movies.length})
-          </button>
-          <button
-            type="button"
-            class="tv-sub-btn"
-            class:active={movieQualityFilter === '4k'}
-            data-tv-focusable
-            data-tv-subbar
-            onclick={() => { movieQualityFilter = '4k'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
-          >
-            4K
-          </button>
-          <button
-            type="button"
-            class="tv-sub-btn"
-            class:active={movieQualityFilter === 'hd'}
-            data-tv-focusable
-            data-tv-subbar
-            onclick={() => { movieQualityFilter = 'hd'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
-          >
-            HD
-          </button>
-          <button
-            type="button"
-            class="tv-sub-btn"
-            class:active={movieQualityFilter === 'hdr'}
-            data-tv-focusable
-            data-tv-subbar
-            onclick={() => { movieQualityFilter = 'hdr'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
-          >
-            HDR
-          </button>
-        </div>
+        <button
+          type="button"
+          class="tv-sub-btn"
+          class:active={!movieGenreFilter && movieSortBy === 'recent'}
+          data-tv-focusable
+          data-tv-subbar
+          onclick={() => {
+            movieGenreFilter = '';
+            movieSortBy = 'recent';
+            movieAnchorRow = 0;
+            leftScrollEl?.scrollTo({ top: 0 });
+          }}
+        >
+          All ({movies.length})
+        </button>
 
         <span class="tv-subbar-sep" aria-hidden="true"></span>
 
@@ -1847,7 +2234,7 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
           }}
         >
-          Sort: {movieSortBy === 'recent' ? 'Recent' : movieSortBy === 'title' ? 'A–Z' : movieSortBy === 'rating' ? 'Top Rated' : 'Year'} ▾
+          Sort: {movieSortBy === 'recent' ? 'Recent' : movieSortBy === 'title' ? 'A–Z' : movieSortBy === 'rating' ? 'Top Rated' : 'Release Date'} ▾
         </button>
       </div>
     {:else if activeTab === 'tv' && !actorFilter}
@@ -1905,7 +2292,7 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
           }}
         >
-          Sort: {tvSortBy === 'recent' ? 'Recent' : tvSortBy === 'title' ? 'A–Z' : tvSortBy === 'rating' ? 'Top Rated' : 'Year'} ▾
+          Sort: {tvSortBy === 'recent' ? 'Recent' : tvSortBy === 'title' ? 'A–Z' : tvSortBy === 'rating' ? 'Top Rated' : 'Release Date'} ▾
         </button>
       </div>
     {:else if activeTab === 'discover' && !actorFilter}
@@ -2525,30 +2912,177 @@
               {/if}
             </section>
           {:else if activeTab === 'discover'}
-            <section class="tv-section">
-              <div class="cinema-grid">
-                {#each discoverItems as item (`${item.media_type}-${item.tmdb_id}`)}
-                  {@const cand = fromDiscover(item)}
+            {#if activeDiscoverSection}
+              <section class="tv-section">
+                <div class="tv-section-header">
                   <button
                     type="button"
-                    class="tv-card"
-                    class:selected={selectedKey === cand.key}
+                    class="tv-btn"
                     data-tv-focusable
-                    onfocus={() => scheduleFocusedItem(cand)}
-                    onmouseenter={() => scheduleFocusedItem(cand)}
-                    onclick={(e) => openTileDetails(cand, e)}
+                    data-tv-section-back
+                    onclick={closeDiscoverSection}
                   >
-                    <div class="tv-poster">
-                      {#if item.poster_url}
-                        <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
-                      {:else}
-                        <div class="tv-poster-fallback">{item.title}</div>
-                      {/if}
-                    </div>
+                    ← Back
                   </button>
-                {/each}
-              </div>
-            </section>
+                  <h2 style="margin:0;font-size:1.15rem;">
+                    {activeDiscoverSection.title}
+                    {#if !activeDiscoverSection.loading}
+                      <span style="color:#94a3b8;font-size:0.86rem;font-weight:500;">
+                        ({activeDiscoverSection.allItems.length})
+                      </span>
+                    {/if}
+                  </h2>
+                </div>
+              </section>
+
+              {#if activeDiscoverSection.loading}
+                <p class="tv-empty">Loading {activeDiscoverSection.title}…</p>
+              {:else if activeDiscoverSection.allItems.length === 0}
+                <p class="tv-empty">No new unowned titles found in {activeDiscoverSection.title} for your current filters.</p>
+              {:else}
+                {#if activeDiscoverSection.popularItems.length > 0}
+                  <section class="tv-section">
+                    <h2>Popular &amp; Trending</h2>
+                    <div class="cinema-grid">
+                      {#each activeDiscoverSection.popularItems as item (`pop-${item.media_type}-${item.tmdb_id}`)}
+                        {@const cand = fromDiscover(item)}
+                        <button
+                          type="button"
+                          class="tv-card"
+                          class:selected={selectedKey === cand.key}
+                          data-tv-focusable
+                          onfocus={() => scheduleFocusedItem(cand)}
+                          onmouseenter={() => scheduleFocusedItem(cand)}
+                          onclick={(e) => openTileDetails(cand, e)}
+                        >
+                          <div class="tv-poster">
+                            {#if item.poster_url}
+                              <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                            {:else}
+                              <div class="tv-poster-fallback">{item.title}</div>
+                            {/if}
+                          </div>
+                        </button>
+                      {/each}
+                    </div>
+                  </section>
+                {/if}
+
+                <!-- Alphabetical A-Z Jump Bar + A-Z Catalog Below -->
+                <section class="tv-section">
+                  <h2>Browse A–Z</h2>
+                  <div class="tv-alpha-bar" role="group" aria-label="Filter alphabetically">
+                    <button
+                      type="button"
+                      class="tv-alpha-btn"
+                      class:active={activeDiscoverSection.letter === ''}
+                      data-tv-focusable
+                      onclick={() => {
+                        if (activeDiscoverSection) activeDiscoverSection = { ...activeDiscoverSection, letter: '' };
+                      }}
+                    >
+                      All
+                    </button>
+                    {#each activeSectionAlphaLetters as ch (ch)}
+                      <button
+                        type="button"
+                        class="tv-alpha-btn"
+                        class:active={activeDiscoverSection.letter === ch}
+                        data-tv-focusable
+                        onclick={() => {
+                          if (activeDiscoverSection) {
+                            activeDiscoverSection = {
+                              ...activeDiscoverSection,
+                              letter: activeDiscoverSection.letter === ch ? '' : ch
+                            };
+                          }
+                        }}
+                      >
+                        {ch}
+                      </button>
+                    {/each}
+                  </div>
+
+                  <div class="cinema-grid" style="margin-top:0.55rem;">
+                    {#each activeSectionAZItems as item (`az-${item.media_type}-${item.tmdb_id}`)}
+                      {@const cand = fromDiscover(item)}
+                      <button
+                        type="button"
+                        class="tv-card"
+                        class:selected={selectedKey === cand.key}
+                        data-tv-focusable
+                        onfocus={() => scheduleFocusedItem(cand)}
+                        onmouseenter={() => scheduleFocusedItem(cand)}
+                        onclick={(e) => openTileDetails(cand, e)}
+                      >
+                        <div class="tv-poster">
+                          {#if item.poster_url}
+                            <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                          {:else}
+                            <div class="tv-poster-fallback">{item.title}</div>
+                          {/if}
+                        </div>
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
+            {:else}
+              {#each discoverSections as sec, secIdx (sec.id)}
+                {#if sec.loading || sec.items.length > 0}
+                  <section class="tv-section">
+                    <div class="tv-section-header">
+                      <button
+                        type="button"
+                        class="tv-section-link"
+                        data-tv-focusable
+                        onfocus={() => {
+                          navBarFocused = false;
+                          if (secIdx >= discoverSections.length - 2) {
+                            appendMoreGenreSections(2);
+                          }
+                        }}
+                        onclick={() => void openDiscoverSection(sec)}
+                      >
+                        <span>{sec.title}</span>
+                        <span class="tv-section-arrow">See All →</span>
+                      </button>
+                    </div>
+                    {#if sec.loading && sec.items.length === 0}
+                      <p class="tv-empty" style="font-size:0.86rem;margin:0.2rem 0 0.4rem;">Loading {sec.title}…</p>
+                    {:else}
+                      <div class="cinema-grid">
+                        {#each sec.items.slice(0, 12) as item (`${sec.id}-${item.media_type}-${item.tmdb_id}`)}
+                          {@const cand = fromDiscover(item)}
+                          <button
+                            type="button"
+                            class="tv-card"
+                            class:selected={selectedKey === cand.key}
+                            data-tv-focusable
+                            onfocus={() => {
+                              scheduleFocusedItem(cand);
+                              if (secIdx >= discoverSections.length - 2) {
+                                appendMoreGenreSections(2);
+                              }
+                            }}
+                            onmouseenter={() => scheduleFocusedItem(cand)}
+                            onclick={(e) => openTileDetails(cand, e)}
+                          >
+                            <div class="tv-poster">
+                              {#if item.poster_url}
+                                <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                              {:else}
+                                <div class="tv-poster-fallback">{item.title}</div>
+                              {/if}
+                            </div>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </section>
+                {/if}
+              {/each}
+            {/if}
           {/if}
         </div>
 
@@ -2788,7 +3322,7 @@
     <div class="tv-more-genres-modal tv-lib-sort-modal">
       <h2 style="margin:0;font-size:1.15rem;">Sort By</h2>
       <div class="tv-dropdown-grid">
-        {#each [['recent', 'Recently Added'], ['title', 'Title (A–Z)'], ['rating', 'Top Rated'], ['year', 'Release Year']] as [val, label] (val)}
+        {#each [['recent', 'Recently Added'], ['title', 'Title (A–Z)'], ['rating', 'Top Rated'], ['release_date', 'Release Date']] as [val, label] (val)}
           <button
             type="button"
             class="tv-chip"
@@ -2876,6 +3410,88 @@
               {/if}
             </div>
           {/if}
+        </div>
+      </section>
+
+      <section class="tv-settings-group">
+        <h3>Discover Region &amp; Language</h3>
+        <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:flex-start;">
+          <div class="tv-dropdown-anchor">
+            <button
+              type="button"
+              class="tv-btn"
+              aria-expanded={regionDropdownOpen}
+              data-tv-focusable
+              data-tv-region-dropdown
+              onclick={toggleRegionDropdown}
+            >
+              Region: {discoverRegion} {regionDropdownOpen ? '▴' : '▾'}
+            </button>
+            {#if regionDropdownOpen}
+              <div class="tv-inline-dropdown" role="listbox" aria-label="Discover region">
+                {#each DISCOVER_REGION_OPTS as opt (opt.code)}
+                  <button
+                    type="button"
+                    class="tv-inline-opt"
+                    class:active={discoverRegion === opt.code}
+                    data-tv-focusable
+                    onclick={() => {
+                      discoverRegion = opt.code;
+                      closeRegionDropdown();
+                      saveDiscoverPrefs();
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <div class="tv-dropdown-anchor">
+            <button
+              type="button"
+              class="tv-btn"
+              aria-expanded={langDropdownOpen}
+              data-tv-focusable
+              data-tv-lang-dropdown
+              onclick={toggleLangDropdown}
+            >
+              Language: {DISCOVER_LANG_OPTS.find((l) => l.code === discoverOrigLang)?.label || discoverOrigLang} {langDropdownOpen ? '▴' : '▾'}
+            </button>
+            {#if langDropdownOpen}
+              <div class="tv-inline-dropdown" role="listbox" aria-label="Discover language">
+                {#each DISCOVER_LANG_OPTS as opt (opt.code)}
+                  <button
+                    type="button"
+                    class="tv-inline-opt"
+                    class:active={discoverOrigLang === opt.code}
+                    data-tv-focusable
+                    onclick={() => {
+                      discoverOrigLang = opt.code;
+                      closeLangDropdown();
+                      saveDiscoverPrefs();
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+          </div>
+
+          <button
+            type="button"
+            class="tv-btn"
+            class:tv-btn-primary={discoverMajorOnly}
+            data-tv-focusable
+            onclick={() => {
+              discoverMajorOnly = !discoverMajorOnly;
+              saveDiscoverPrefs();
+            }}
+          >
+            Major Releases: {discoverMajorOnly ? 'ON' : 'OFF'}
+          </button>
         </div>
       </section>
 
@@ -3354,6 +3970,75 @@
     margin: 0 0 0.48rem;
     font-size: 1.05rem;
     letter-spacing: -0.01em;
+  }
+
+  .tv-section-header {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    margin-bottom: 0.45rem;
+  }
+
+  .tv-section-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 8px;
+    padding: 0.22rem 0.5rem 0.22rem 0.25rem;
+    color: #f8fafc;
+    font: inherit;
+    font-size: 1.05rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .tv-section-arrow {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--tv-focus, #38bdf8);
+    opacity: 0.85;
+  }
+
+  .tv-section-link:hover,
+  .tv-section-link:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
+  }
+
+  .tv-alpha-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    margin-bottom: 0.4rem;
+  }
+
+  .tv-alpha-btn {
+    min-width: 30px;
+    padding: 0.2rem 0.45rem;
+    border-radius: 6px;
+    border: 2px solid var(--tv-card-border, #1e293b);
+    background: var(--tv-card, #111827);
+    color: #cbd5e1;
+    font: inherit;
+    font-size: 0.78rem;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  .tv-alpha-btn.active {
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+  }
+
+  .tv-alpha-btn:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
+    color: #ffffff;
   }
 
   .tv-card {

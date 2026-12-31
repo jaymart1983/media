@@ -370,13 +370,16 @@ func (cm *DiscoverCacheManager) Discover(ctx context.Context, req DiscoverQuery)
 		page = 1
 	}
 	key := makeCacheKey(
-		"discover",
+		"discover_v2",
 		strings.ToLower(strings.TrimSpace(req.Section)),
 		strings.ToLower(strings.TrimSpace(req.MediaType)),
 		strings.ToLower(strings.TrimSpace(req.ReleaseFilter)),
 		strconv.Itoa(req.ProviderID),
 		strconv.Itoa(req.GenreID),
 		region,
+		strings.ToLower(strings.TrimSpace(req.OrigLanguage)),
+		strings.ToUpper(strings.TrimSpace(req.OriginCountry)),
+		strconv.FormatBool(req.MajorOnly),
 		strconv.Itoa(page),
 		strings.ToLower(strings.TrimSpace(req.Query)),
 	)

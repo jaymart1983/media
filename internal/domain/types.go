@@ -64,12 +64,15 @@ type Genre struct {
 
 // DiscoverQuery configures a browse or search request against CatalogProvider.
 type DiscoverQuery struct {
-	Section       string // trending | new | blockbusters | movies | tv
+	Section       string // trending | popular | recent | upcoming | new | blockbusters | movies | tv
 	MediaType     string // all | movie | tv
 	ReleaseFilter string // current | future | all
 	ProviderID    int    // TMDB watch provider ID (0 = all)
 	GenreID       int
-	Region        string // ISO-3166-1 alpha-2, default US
+	Region        string // ISO-3166-1 alpha-2, default US (or ALL)
+	OrigLanguage  string // ISO-639-1 original language filter (e.g. en, es, ja, all)
+	OriginCountry string // ISO-3166-1 origin country bias/filter (e.g. US, GB, ALL)
+	MajorOnly     bool   // prioritize mainstream/higher-budget releases via vote/popularity thresholds
 	Page          int
 	Query         string
 }

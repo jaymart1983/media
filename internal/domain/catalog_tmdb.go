@@ -154,18 +154,21 @@ type tmdbListResponse struct {
 }
 
 type tmdbRawEntry struct {
-	ID           int     `json:"id"`
-	MediaType    string  `json:"media_type"`
-	Title        string  `json:"title"`
-	Name         string  `json:"name"`
-	ReleaseDate  string  `json:"release_date"`
-	FirstAirDate string  `json:"first_air_date"`
-	Overview     string  `json:"overview"`
-	PosterPath   string  `json:"poster_path"`
-	BackdropPath string  `json:"backdrop_path"`
-	VoteAverage  float64 `json:"vote_average"`
-	Popularity   float64 `json:"popularity"`
-	GenreIDs     []int   `json:"genre_ids"`
+	ID               int      `json:"id"`
+	MediaType        string   `json:"media_type"`
+	Title            string   `json:"title"`
+	Name             string   `json:"name"`
+	ReleaseDate      string   `json:"release_date"`
+	FirstAirDate     string   `json:"first_air_date"`
+	Overview         string   `json:"overview"`
+	PosterPath       string   `json:"poster_path"`
+	BackdropPath     string   `json:"backdrop_path"`
+	VoteAverage      float64  `json:"vote_average"`
+	VoteCount        int      `json:"vote_count"`
+	Popularity       float64  `json:"popularity"`
+	GenreIDs         []int    `json:"genre_ids"`
+	OriginalLanguage string   `json:"original_language"`
+	OriginCountry    []string `json:"origin_country"`
 }
 
 func (e tmdbRawEntry) toDiscoverItem(fallbackType string) DiscoverItem {
@@ -207,6 +210,32 @@ func (e tmdbRawEntry) toDiscoverItem(fallbackType string) DiscoverItem {
 		GenreIDs:    e.GenreIDs,
 		LocalStatus: LocalStatusNotInLibrary,
 	}
+}
+
+// tmdbGenreParamForMediaType translates movie<->TV TMDB genre IDs that differ
+// (Action/Adventure <-> 10759, Sci-Fi/Fantasy <-> 10765, War <-> 10768) so
+// Discover genre rows work seamlessly across All, Movies, and TV.
+func tmdbGenreParamForMediaType(genreID int, mt string) string {
+	if mt == "tv" {
+		switch genreID {
+		case 28, 12:
+			return "10759"
+		case 878, 14:
+			return "10765"
+		case 10752:
+			return "10768"
+		}
+	} else if mt == "movie" {
+		switch genreID {
+		case 10759:
+			return "28|12"
+		case 10765:
+			return "878|14"
+		case 10768:
+			return "10752"
+		}
+	}
+	return strconv.Itoa(genreID)
 }
 
 func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*DiscoverResult, error) {
@@ -255,42 +284,145 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 	params.Set("page", strconv.Itoa(page))
 	params.Set("language", "en-US")
 
-	// Current vs Future release filter (Discover tab toggle — supports all, movie, and tv)
+	// Current vs Future & Curated Sectioned Discover (supports all/movie/tv + region/language/major-budget filters)
 	releaseFilter := strings.ToLower(strings.TrimSpace(req.ReleaseFilter))
-	if releaseFilter == "current" || releaseFilter == "future" {
+	origLang := strings.ToLower(strings.TrimSpace(req.OrigLanguage))
+	originCountry := strings.ToUpper(strings.TrimSpace(req.OriginCountry))
+	if originCountry == "" && region != "" && region != "ALL" && req.MajorOnly {
+		originCountry = region
+	}
+	isGlobalRegion := region == "ALL"
+	tmdbRegion := region
+	if isGlobalRegion {
+		tmdbRegion = "US"
+	}
+
+	// Curated Trending section (supports orig_lang filtering + US/English major boost)
+	if section == "trending" && req.ProviderID == 0 && req.GenreID == 0 && releaseFilter != "future" {
+		reqMT := strings.ToLower(strings.TrimSpace(req.MediaType))
+		endpoint := "/trending/all/week"
+		fallbackType := "movie"
+		if reqMT == "movie" {
+			endpoint = "/trending/movie/week"
+			fallbackType = "movie"
+		} else if reqMT == "tv" {
+			endpoint = "/trending/tv/week"
+			fallbackType = "tv"
+		}
+		raw, err := p.doGet(ctx, endpoint, params, 10*time.Minute)
+		if err != nil {
+			return nil, err
+		}
+		var parsed tmdbListResponse
+		if err := json.Unmarshal(raw, &parsed); err != nil {
+			return nil, err
+		}
+		preferred := make([]DiscoverItem, 0, len(parsed.Results))
+		secondary := make([]DiscoverItem, 0, len(parsed.Results))
+		for _, r := range parsed.Results {
+			if r.MediaType == "person" {
+				continue
+			}
+			item := r.toDiscoverItem(fallbackType)
+			langMatch := origLang == "" || origLang == "all" || strings.EqualFold(r.OriginalLanguage, origLang)
+			if langMatch && (!req.MajorOnly || r.VoteCount >= 20 || r.Popularity >= 40) {
+				preferred = append(preferred, item)
+			} else if origLang == "" || origLang == "all" {
+				secondary = append(secondary, item)
+			}
+		}
+		items := append(preferred, secondary...)
+		return &DiscoverResult{
+			Section:      "trending",
+			Region:       region,
+			Page:         parsed.Page,
+			TotalPages:   parsed.TotalPages,
+			TotalResults: parsed.TotalResults,
+			Configured:   true,
+			Items:        items,
+		}, nil
+	}
+
+	// Curated Discover queries: current, future, popular, recent, upcoming
+	if releaseFilter == "current" || releaseFilter == "future" || section == "popular" || section == "recent" || section == "upcoming" {
 		now := time.Now().UTC()
 		today := now.Format("2006-01-02")
+		recentCutoff := now.AddDate(0, 0, -120).Format("2006-01-02")
 		tomorrow := now.AddDate(0, 0, 1).Format("2006-01-02")
 		futureHorizon := now.AddDate(1, 0, 0).Format("2006-01-02")
+
+		effectiveRelease := releaseFilter
+		if section == "upcoming" {
+			effectiveRelease = "future"
+		} else if effectiveRelease == "" {
+			effectiveRelease = "current"
+		}
 
 		fetchKind := func(mt string) (*tmdbListResponse, []DiscoverItem, error) {
 			qp := url.Values{}
 			qp.Set("page", strconv.Itoa(page))
 			qp.Set("language", "en-US")
+			if !isGlobalRegion && mt == "movie" {
+				qp.Set("region", tmdbRegion)
+			}
+			if origLang != "" && origLang != "all" {
+				qp.Set("with_original_language", origLang)
+			}
+			if originCountry != "" && originCountry != "ALL" {
+				qp.Set("with_origin_country", originCountry)
+			}
 			if req.ProviderID > 0 {
-				qp.Set("watch_region", region)
+				qp.Set("watch_region", tmdbRegion)
 				qp.Set("with_watch_providers", strconv.Itoa(req.ProviderID))
 				qp.Set("with_watch_monetization_types", "flatrate")
 			}
 			if req.GenreID > 0 {
-				qp.Set("with_genres", strconv.Itoa(req.GenreID))
+				qp.Set("with_genres", tmdbGenreParamForMediaType(req.GenreID, mt))
 			}
 			qp.Set("sort_by", "popularity.desc")
-			if releaseFilter == "current" {
-				if mt == "movie" {
-					qp.Set("primary_release_date.lte", today)
-					qp.Set("vote_count.gte", "15")
-				} else {
-					qp.Set("first_air_date.lte", today)
-					qp.Set("vote_count.gte", "10")
-				}
-			} else {
+
+			if effectiveRelease == "future" {
 				if mt == "movie" {
 					qp.Set("primary_release_date.gte", tomorrow)
 					qp.Set("primary_release_date.lte", futureHorizon)
 				} else {
 					qp.Set("first_air_date.gte", tomorrow)
 					qp.Set("first_air_date.lte", futureHorizon)
+				}
+			} else if section == "recent" {
+				if mt == "movie" {
+					qp.Set("primary_release_date.gte", recentCutoff)
+					qp.Set("primary_release_date.lte", today)
+					if req.MajorOnly {
+						qp.Set("vote_count.gte", "35")
+					} else {
+						qp.Set("vote_count.gte", "10")
+					}
+				} else {
+					qp.Set("first_air_date.gte", recentCutoff)
+					qp.Set("first_air_date.lte", today)
+					if req.MajorOnly {
+						qp.Set("vote_count.gte", "15")
+					} else {
+						qp.Set("vote_count.gte", "5")
+					}
+				}
+			} else {
+				// Popular or Current browse/genre
+				if mt == "movie" {
+					qp.Set("primary_release_date.lte", today)
+					if req.MajorOnly {
+						qp.Set("vote_count.gte", "80")
+					} else {
+						qp.Set("vote_count.gte", "15")
+					}
+				} else {
+					qp.Set("first_air_date.lte", today)
+					if req.MajorOnly {
+						qp.Set("vote_count.gte", "30")
+					} else {
+						qp.Set("vote_count.gte", "10")
+					}
 				}
 			}
 			raw, err := p.doGet(ctx, "/discover/"+mt, qp, 10*time.Minute)
@@ -352,7 +484,7 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 				totalResults += tParsed.TotalResults
 			}
 			return &DiscoverResult{
-				Section:      releaseFilter,
+				Section:      effectiveRelease,
 				Region:       region,
 				Page:         page,
 				TotalPages:   totalPages,
@@ -371,7 +503,7 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 			return nil, err
 		}
 		return &DiscoverResult{
-			Section:      releaseFilter,
+			Section:      effectiveRelease,
 			Region:       region,
 			Page:         parsed.Page,
 			TotalPages:   parsed.TotalPages,
