@@ -277,6 +277,9 @@
         {#if directorName}
           <span class="status-pill muted">{candidate.media_type === 'tv' ? 'Creator' : 'Director'}: {directorName}</span>
         {/if}
+        {#if details?.availability_label}
+          <span class="status-pill info">{details.availability_label}</span>
+        {/if}
         {#if details?.genres}
           {#each details.genres as g (g.id)}
             <span class="status-pill info">{g.name}</span>

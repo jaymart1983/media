@@ -3,12 +3,14 @@
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import {
     cachedImg,
+    CINEMA_THEMES,
     discoverCache,
     localStatusMeta,
     mediaStore,
     tmdbImageUrl,
     type CastMember,
     type CinemaLibraryItem,
+    type CinemaTheme,
     type ContinueWatchingItem,
     type DiscoverItem,
     type DiscoverMetaResponse,
@@ -25,8 +27,9 @@
 
   const TV_TOKEN_STORAGE_KEY = 'media.tv.token';
   const TV_CACHE_STORAGE_KEY = 'media.tv.snapshot.v1';
+  const TV_THEME_STORAGE_KEY = 'media.tv.theme.v1';
 
-  type TVTab = 'home' | 'tv' | 'movies' | 'discover';
+  type TVTab = 'search' | 'home' | 'tv' | 'movies' | 'discover';
 
   let tvToken = $state('');
   let paired = $state(false);
@@ -58,6 +61,131 @@
   let discoverItems = $state<DiscoverItem[]>([]);
   let loadingContent = $state(false);
   let platformDropdownOpen = $state(false);
+  let delayDropdownOpen = $state(false);
+  let navBarFocused = $state(true);
+  let themeId = $state('midnight');
+
+  // Search tab state (local library + TMDB Discover)
+  let searchQuery = $state('');
+  let searchRemoteItems = $state<DiscoverItem[]>([]);
+  let searchRemoteLoading = $state(false);
+  let searchTimer: number | null = null;
+
+  // Library Movies & TV single-row filter bar state
+  let movieQualityFilter = $state<'all' | '4k' | 'hd' | 'hdr'>('all');
+  let movieSortBy = $state<'recent' | 'title' | 'rating' | 'year'>('recent');
+  let movieGenreFilter = $state('');
+  let tvStatusFilter = $state<'all' | 'in_progress'>('all');
+  let tvSortBy = $state<'recent' | 'title' | 'rating' | 'year'>('recent');
+  let tvGenreFilter = $state('');
+  let libGenreModalOpen = $state(false);
+  let libSortModalOpen = $state(false);
+
+  const filteredMovies = $derived.by(() => {
+    let list = movies;
+    if (movieQualityFilter === '4k') list = list.filter((m) => (m.height || 0) >= 2000);
+    else if (movieQualityFilter === 'hd') list = list.filter((m) => (m.height || 0) < 2000);
+    else if (movieQualityFilter === 'hdr') list = list.filter((m) => Boolean(m.hdr));
+    if (movieGenreFilter) {
+      const gLow = movieGenreFilter.toLowerCase();
+      list = list.filter((m) => (m.genres || []).some((g) => g.toLowerCase() === gLow));
+    }
+    if (movieSortBy === 'title') return [...list].sort((a, b) => a.title.localeCompare(b.title));
+    if (movieSortBy === 'rating') return [...list].sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
+    if (movieSortBy === 'year') return [...list].sort((a, b) => (b.year || 0) - (a.year || 0));
+    return list;
+  });
+
+  const filteredShows = $derived.by(() => {
+    let list = shows;
+    if (tvStatusFilter === 'in_progress') {
+      list = list.filter((sh) => Boolean(sh.watch_progress && !sh.watch_progress.completed && sh.watch_progress.position_sec >= 30));
+    }
+    if (tvGenreFilter) {
+      const gLow = tvGenreFilter.toLowerCase();
+      list = list.filter((sh) => (sh.genres || []).some((g) => g.toLowerCase() === gLow));
+    }
+    if (tvSortBy === 'title') return [...list].sort((a, b) => a.title.localeCompare(b.title));
+    if (tvSortBy === 'rating') return [...list].sort((a, b) => (b.vote_average || 0) - (a.vote_average || 0));
+    if (tvSortBy === 'year') return [...list].sort((a, b) => (b.year || 0) - (a.year || 0));
+    return list;
+  });
+
+  const libraryMovieGenreNames = $derived.by(() => {
+    const s = new Set<string>();
+    for (const m of movies) for (const g of m.genres || []) if (g.trim()) s.add(g.trim());
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  });
+
+  const libraryTVGenreNames = $derived.by(() => {
+    const s = new Set<string>();
+    for (const sh of shows) for (const g of sh.genres || []) if (g.trim()) s.add(g.trim());
+    return Array.from(s).sort((a, b) => a.localeCompare(b));
+  });
+
+  const searchLocalMovies = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return movies
+      .filter(
+        (m) =>
+          m.title.toLowerCase().includes(q) ||
+          (m.director || '').toLowerCase().includes(q) ||
+          (m.genres || []).some((g) => g.toLowerCase().includes(q)) ||
+          (m.cast || []).some((c) => c.name.toLowerCase().includes(q))
+      )
+      .slice(0, 24);
+  });
+
+  const searchLocalShows = $derived.by(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return shows
+      .filter(
+        (sh) =>
+          sh.title.toLowerCase().includes(q) ||
+          (sh.director || '').toLowerCase().includes(q) ||
+          (sh.genres || []).some((g) => g.toLowerCase().includes(q)) ||
+          (sh.cast || []).some((c) => c.name.toLowerCase().includes(q))
+      )
+      .slice(0, 12);
+  });
+
+  function onSearchInput() {
+    if (searchTimer !== null) {
+      window.clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const q = searchQuery.trim();
+    if (q.length < 2) {
+      searchRemoteItems = [];
+      searchRemoteLoading = false;
+      return;
+    }
+    searchRemoteLoading = true;
+    searchTimer = window.setTimeout(() => {
+      searchTimer = null;
+      void tvFetch<DiscoverResult>(`/api/discover?q=${encodeURIComponent(q)}&page=1`)
+        .then((res) => {
+          if (searchQuery.trim() === q) {
+            searchRemoteItems = res.items || [];
+          }
+        })
+        .catch(() => {
+          if (searchQuery.trim() === q) searchRemoteItems = [];
+        })
+        .finally(() => {
+          if (searchQuery.trim() === q) searchRemoteLoading = false;
+        });
+    }, 300);
+  }
+
+  const activeTheme = $derived<CinemaTheme>(
+    CINEMA_THEMES.find((t) => t.id === themeId) || CINEMA_THEMES[0]
+  );
+  const themeStyle = $derived(
+    `--tv-bg:${activeTheme.bg};--tv-topbar:${activeTheme.topbar};--tv-subbar:${activeTheme.subbar};--tv-surface:${activeTheme.surface};--tv-card:${activeTheme.card};--tv-card-border:${activeTheme.cardBorder};--tv-card-focus-bg:${activeTheme.cardFocusBg};--tv-accent:${activeTheme.accent};--tv-accent-soft:${activeTheme.accentSoft};--tv-focus:${activeTheme.focus};`
+  );
 
   // Preview, Expand-In-Place Details, Actor Filter, Virtualized Movies Window, Settings & Smart Back state
   let focusedItem = $state<PreviewCandidate | null>(null);
@@ -83,17 +211,21 @@
   let previewDebounceTimer: number | null = null;
   let lastFocusedTileEl: HTMLElement | null = null;
   let leftScrollEl = $state<HTMLElement | null>(null);
-  let hasNativeBridge = $state(false);
 
   const MOVIE_EST_ROW_PX = 148;
-  const movieCols = $derived(Math.max(4, Math.min(8, mediaStore.uiPrefs.grid_columns || 6)));
-  const movieTotalRows = $derived(Math.ceil(movies.length / movieCols));
+  const hidePreviewPane = $derived(navBarFocused && !expandedItem);
+  const movieCols = $derived(
+    hidePreviewPane
+      ? Math.min(10, Math.max(6, (mediaStore.uiPrefs.grid_columns || 6) + 2))
+      : Math.max(4, Math.min(8, mediaStore.uiPrefs.grid_columns || 6))
+  );
+  const movieTotalRows = $derived(Math.ceil(filteredMovies.length / movieCols));
   const movieWinStartRow = $derived(Math.max(0, movieAnchorRow - 3));
   const movieWinEndRow = $derived(Math.min(movieTotalRows, movieAnchorRow + 7));
   const visibleMovies = $derived.by(() => {
     const startIdx = movieWinStartRow * movieCols;
-    const endIdx = Math.min(movies.length, movieWinEndRow * movieCols);
-    return movies.slice(startIdx, endIdx).map((m, offset) => ({ item: m, idx: startIdx + offset }));
+    const endIdx = Math.min(filteredMovies.length, movieWinEndRow * movieCols);
+    return filteredMovies.slice(startIdx, endIdx).map((m, offset) => ({ item: m, idx: startIdx + offset }));
   });
   const movieTopSpacerPx = $derived(movieWinStartRow * MOVIE_EST_ROW_PX);
   const movieBottomSpacerPx = $derived(Math.max(0, movieTotalRows - movieWinEndRow) * MOVIE_EST_ROW_PX);
@@ -110,7 +242,69 @@
     focusedItem = cand;
   }
 
+  function clearTileSelectionForNav() {
+    navBarFocused = true;
+    setFocusedImmediate(null);
+  }
+
+  function switchTabOnNavFocus(tab: TVTab) {
+    navBarFocused = true;
+    setFocusedImmediate(null);
+    if (expandedItem) expandedItem = null;
+    if (actorFilter) actorFilter = null;
+    if (activeTab !== tab) {
+      activeTab = tab;
+      if (tab === 'movies') movieAnchorRow = 0;
+      leftScrollEl?.scrollTo({ top: 0 });
+      if (tab === 'discover' && discoverItems.length === 0) {
+        void loadDiscover();
+      }
+    }
+  }
+
+  function activateTabAndFocusFirst(tab: TVTab) {
+    actorFilter = null;
+    expandedItem = null;
+    if (activeTab !== tab) {
+      activeTab = tab;
+      if (tab === 'movies') movieAnchorRow = 0;
+      leftScrollEl?.scrollTo({ top: 0 });
+      if (tab === 'discover' && discoverItems.length === 0) {
+        void loadDiscover();
+      }
+    }
+    navBarFocused = false;
+    if (tab === 'search') {
+      navBarFocused = false;
+      queueMicrotask(() => {
+        const inp = document.querySelector<HTMLInputElement>('[data-tv-search-input]');
+        inp?.focus();
+      });
+      return;
+    }
+    if (tab === 'home') {
+      if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
+      else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
+      else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
+    } else if (tab === 'tv') {
+      if (filteredShows.length > 0) setFocusedImmediate(fromShow(filteredShows[0]));
+    } else if (tab === 'movies') {
+      if (filteredMovies.length > 0) setFocusedImmediate(fromMovie(filteredMovies[0]));
+    } else if (tab === 'discover') {
+      if (discoverItems.length > 0) setFocusedImmediate(fromDiscover(discoverItems[0]));
+    }
+    queueMicrotask(() => {
+      const firstTile =
+        leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]') ||
+        leftScrollEl?.querySelector<HTMLElement>('[data-tv-focusable]');
+      if (firstTile) {
+        focusTVElement(firstTile);
+      }
+    });
+  }
+
   function scheduleFocusedItem(cand: PreviewCandidate) {
+    navBarFocused = false;
     selectedKey = cand.key;
     if (previewDebounceTimer !== null) {
       window.clearTimeout(previewDebounceTimer);
@@ -120,6 +314,15 @@
       previewDebounceTimer = null;
       focusedItem = cand;
     }, 180);
+  }
+
+  function selectTheme(id: string) {
+    themeId = id;
+    try {
+      localStorage.setItem(TV_THEME_STORAGE_KEY, id);
+    } catch {
+      // ignore storage errors
+    }
   }
 
   const visibleTVGenres = $derived.by<Genre[]>(() => {
@@ -259,6 +462,7 @@
   }
 
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
+    navBarFocused = false;
     lastFocusedTileEl = (ev?.currentTarget as HTMLElement | null) || (document.activeElement as HTMLElement | null);
     setFocusedImmediate(cand);
     expandedItem = cand;
@@ -385,6 +589,7 @@
 
   function openSettingsDrawer() {
     updateCheckMsg = '';
+    delayDropdownOpen = false;
     settingsOpen = true;
     queueMicrotask(() => {
       const first = document.querySelector<HTMLElement>('.tv-settings-drawer [data-tv-focusable]');
@@ -393,10 +598,29 @@
   }
 
   function closeSettingsDrawer() {
+    delayDropdownOpen = false;
     settingsOpen = false;
     queueMicrotask(() => {
       const gear = document.querySelector<HTMLElement>('[data-tv-gear]');
       gear?.focus();
+    });
+  }
+
+  function openDelayDropdown() {
+    delayDropdownOpen = true;
+    queueMicrotask(() => {
+      const active =
+        document.querySelector<HTMLElement>('.tv-delay-modal [data-tv-focusable].active') ||
+        document.querySelector<HTMLElement>('.tv-delay-modal [data-tv-focusable]');
+      active?.focus();
+    });
+  }
+
+  function closeDelayDropdown() {
+    delayDropdownOpen = false;
+    queueMicrotask(() => {
+      const btn = document.querySelector<HTMLElement>('[data-tv-delay-dropdown]');
+      btn?.focus();
     });
   }
 
@@ -441,7 +665,7 @@
   function triggerNativeUpdateCheck() {
     const bridge = (
       window as unknown as {
-        MediaTVBridge?: { checkForUpdate?: () => void; openServerSettings?: () => void };
+        MediaTVBridge?: { checkForUpdate?: () => void };
       }
     ).MediaTVBridge;
     if (bridge?.checkForUpdate) {
@@ -450,13 +674,6 @@
     } else {
       updateCheckMsg = 'Running in web browser (APK self-updater is active inside the Google TV app).';
     }
-  }
-
-  function triggerNativeServerSettings() {
-    const bridge = (
-      window as unknown as { MediaTVBridge?: { openServerSettings?: () => void } }
-    ).MediaTVBridge;
-    bridge?.openServerSettings?.();
   }
 
   function formattedPairCode(): string {
@@ -579,7 +796,7 @@
       if (snap.genreRows) genreRows = snap.genreRows;
       if (snap.movies) movies = snap.movies;
       if (snap.shows) shows = snap.shows;
-      if (!focusedItem) {
+      if (!navBarFocused && !focusedItem) {
         if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
         else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
         else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
@@ -631,7 +848,7 @@
       movies = libRes.movies || [];
       shows = libRes.shows || [];
       persistSnapshotToCache();
-      if (!focusedItem) {
+      if (!navBarFocused && !focusedItem) {
         if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
         else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
         else if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
@@ -706,6 +923,7 @@
   }
 
   function focusTopNav() {
+    clearTileSelectionForNav();
     queueMicrotask(() => {
       getActiveTopNavEl()?.focus({ preventScroll: true });
     });
@@ -725,6 +943,11 @@
 
   function focusTVElement(el: HTMLElement | null, rapid = false) {
     if (!el) return;
+    if (el.hasAttribute('data-tv-topbar')) {
+      clearTileSelectionForNav();
+    } else if (!el.hasAttribute('data-tv-subbar')) {
+      navBarFocused = false;
+    }
     el.focus({ preventScroll: true });
     if (el.closest('[data-tv-expanded-top-row]')) {
       scrollExpandedToTop();
@@ -743,8 +966,8 @@
   }
 
   function focusVirtualizedMovieIndex(nextIdx: number, rapid: boolean) {
-    if (movies.length === 0) return;
-    const clamped = Math.max(0, Math.min(movies.length - 1, nextIdx));
+    if (filteredMovies.length === 0) return;
+    const clamped = Math.max(0, Math.min(filteredMovies.length - 1, nextIdx));
     const targetRow = Math.floor(clamped / movieCols);
     if (Math.abs(targetRow - movieAnchorRow) >= 2) {
       movieAnchorRow = targetRow;
@@ -909,6 +1132,20 @@
   // 3. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
   // 4. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
+    if (libGenreModalOpen) {
+      libGenreModalOpen = false;
+      queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-genre-btn]')?.focus());
+      return 'handled';
+    }
+    if (libSortModalOpen) {
+      libSortModalOpen = false;
+      queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-sort-btn]')?.focus());
+      return 'handled';
+    }
+    if (delayDropdownOpen) {
+      closeDelayDropdown();
+      return 'handled';
+    }
     if (moreGenresOpen) {
       closeMoreGenresModal();
       return 'handled';
@@ -955,6 +1192,25 @@
   function handleTVKeydown(e: KeyboardEvent) {
     if (playingItemId) return;
 
+    const activeEl = document.activeElement as HTMLElement | null;
+    if (activeEl && activeEl.tagName === 'INPUT') {
+      if (e.key === 'Escape' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        focusTopNav();
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        const first = leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]');
+        if (first) {
+          navBarFocused = false;
+          focusTVElement(first);
+        }
+        return;
+      }
+      return;
+    }
+
     if (e.key === 'Backspace' || e.key === 'Escape') {
       e.preventDefault();
       handleSmartTVBack();
@@ -980,6 +1236,9 @@
 
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
+      document.querySelector('.tv-lib-genre-modal') ||
+      document.querySelector('.tv-lib-sort-modal') ||
+      document.querySelector('.tv-delay-modal') ||
       document.querySelector('.tv-more-genres-modal') ||
       document.querySelector('.tv-platform-modal') ||
       document.querySelector('.tv-settings-drawer');
@@ -1033,6 +1292,7 @@
         (zones.length > 0 ? getFocusableIn(zones[0])[0] : null) ||
         getFocusableIn(leftScrollEl)[0] ||
         null;
+      navBarFocused = false;
       focusTVElement(firstContent);
       return;
     }
@@ -1069,6 +1329,7 @@
         (zones.length > 0 ? getFocusableIn(zones[0])[0] : null) ||
         getFocusableIn(leftScrollEl)[0] ||
         null;
+      navBarFocused = false;
       focusTVElement(firstContent);
       return;
     }
@@ -1164,7 +1425,7 @@
         const idx = Number(active.getAttribute('data-movie-idx') ?? '-1');
         if (idx >= 0) {
           if (key === 'ArrowRight') {
-            if (idx + 1 < movies.length) focusVirtualizedMovieIndex(idx + 1, rapid);
+            if (idx + 1 < filteredMovies.length) focusVirtualizedMovieIndex(idx + 1, rapid);
             return;
           }
           if (key === 'ArrowLeft') {
@@ -1173,9 +1434,9 @@
           }
           if (key === 'ArrowDown') {
             const curRow = Math.floor(idx / movieCols);
-            const lastRow = Math.floor((movies.length - 1) / movieCols);
-            if (idx + movieCols < movies.length) focusVirtualizedMovieIndex(idx + movieCols, rapid);
-            else if (curRow < lastRow && idx < movies.length - 1) focusVirtualizedMovieIndex(movies.length - 1, rapid);
+            const lastRow = Math.floor((filteredMovies.length - 1) / movieCols);
+            if (idx + movieCols < filteredMovies.length) focusVirtualizedMovieIndex(idx + movieCols, rapid);
+            else if (curRow < lastRow && idx < filteredMovies.length - 1) focusVirtualizedMovieIndex(filteredMovies.length - 1, rapid);
             return;
           }
           if (key === 'ArrowUp') {
@@ -1183,7 +1444,8 @@
               focusVirtualizedMovieIndex(idx - movieCols, rapid);
             } else {
               const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
-              focusTVElement(toastFirst || getActiveTopNavEl(), rapid);
+              const subbarFirst = getFocusableIn(document.querySelector('.tv-subbar'))[0];
+              focusTVElement(toastFirst || subbarFirst || getActiveTopNavEl(), rapid);
             }
             return;
           }
@@ -1338,9 +1600,14 @@
 
   async function bootstrapTV() {
     pairOrigin = window.location.origin;
-    hasNativeBridge = Boolean(
-      (window as unknown as { MediaTVBridge?: unknown }).MediaTVBridge
-    );
+    try {
+      const savedTheme = localStorage.getItem(TV_THEME_STORAGE_KEY);
+      if (savedTheme && CINEMA_THEMES.some((t) => t.id === savedTheme)) {
+        themeId = savedTheme;
+      }
+    } catch {
+      // ignore
+    }
     const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
     tvToken = saved;
 
@@ -1388,7 +1655,7 @@
 
 <svelte:window onkeydown={handleTVKeydown} />
 
-<div class="tv-shell">
+<div class="tv-shell" style={themeStyle}>
   {#if checkingAuth}
     <div class="tv-center-panel">
       <p style="font-size:1.35rem;color:#94a3b8;">Connecting…</p>
@@ -1414,23 +1681,28 @@
       {/if}
     </div>
   {:else}
-    <!-- Flush, Flat, Sharp Top Bar: Left-Aligned Home | TV | Movies | Discover + Far-Right Settings Gear -->
+    <!-- Flush, Flat, Sharp Top Bar: Search | Home | TV | Movies | Discover + Far-Right Settings Gear -->
     <header class="tv-topbar">
       <nav class="tv-nav" aria-label="TV Navigation">
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'search' && !actorFilter}
+          data-tv-focusable
+          data-tv-topbar
+          onfocus={() => switchTabOnNavFocus('search')}
+          onclick={() => activateTabAndFocusFirst('search')}
+        >
+          🔍 Search
+        </button>
         <button
           type="button"
           class="tv-nav-tab"
           class:active={activeTab === 'home' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => {
-            actorFilter = null;
-            expandedItem = null;
-            activeTab = 'home';
-            leftScrollEl?.scrollTo({ top: 0 });
-            if (continueWatching.length > 0) setFocusedImmediate(fromMovie(continueWatching[0].item));
-            else if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
-          }}
+          onfocus={() => switchTabOnNavFocus('home')}
+          onclick={() => activateTabAndFocusFirst('home')}
         >
           Home
         </button>
@@ -1440,13 +1712,8 @@
           class:active={activeTab === 'tv' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => {
-            actorFilter = null;
-            expandedItem = null;
-            activeTab = 'tv';
-            leftScrollEl?.scrollTo({ top: 0 });
-            if (shows.length > 0) setFocusedImmediate(fromShow(shows[0]));
-          }}
+          onfocus={() => switchTabOnNavFocus('tv')}
+          onclick={() => activateTabAndFocusFirst('tv')}
         >
           TV
         </button>
@@ -1456,14 +1723,8 @@
           class:active={activeTab === 'movies' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => {
-            actorFilter = null;
-            expandedItem = null;
-            movieAnchorRow = 0;
-            activeTab = 'movies';
-            leftScrollEl?.scrollTo({ top: 0 });
-            if (movies.length > 0) setFocusedImmediate(fromMovie(movies[0]));
-          }}
+          onfocus={() => switchTabOnNavFocus('movies')}
+          onclick={() => activateTabAndFocusFirst('movies')}
         >
           Movies
         </button>
@@ -1473,14 +1734,8 @@
           class:active={activeTab === 'discover' && !actorFilter}
           data-tv-focusable
           data-tv-topbar
-          onclick={() => {
-            actorFilter = null;
-            expandedItem = null;
-            activeTab = 'discover';
-            leftScrollEl?.scrollTo({ top: 0 });
-            if (discoverItems.length === 0) void loadDiscover();
-            else setFocusedImmediate(fromDiscover(discoverItems[0]));
-          }}
+          onfocus={() => switchTabOnNavFocus('discover')}
+          onclick={() => activateTabAndFocusFirst('discover')}
         >
           Discover
         </button>
@@ -1495,6 +1750,7 @@
           data-tv-focusable
           data-tv-topbar
           data-tv-gear
+          onfocus={clearTileSelectionForNav}
           onclick={openSettingsDrawer}
         >
           ⚙
@@ -1502,8 +1758,144 @@
       </div>
     </header>
 
-    {#if activeTab === 'discover' && !actorFilter}
-      <!-- Clean Single-Row Discover Lower Menu Bar: All | Movies | TV | Current | Future | Genre ▾ | Platform ▾ -->
+    {#if activeTab === 'movies' && !actorFilter}
+      <!-- Clean Single-Row Movies Filter Bar -->
+      <div class="tv-subbar" role="toolbar" aria-label="Movies filters">
+        <div class="tv-subbar-group" role="group" aria-label="Quality">
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={movieQualityFilter === 'all'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { movieQualityFilter = 'all'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            All ({movies.length})
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={movieQualityFilter === '4k'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { movieQualityFilter = '4k'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            4K
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={movieQualityFilter === 'hd'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { movieQualityFilter = 'hd'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            HD
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={movieQualityFilter === 'hdr'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { movieQualityFilter = 'hdr'; movieAnchorRow = 0; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            HDR
+          </button>
+        </div>
+
+        <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="tv-sub-btn tv-sub-dropdown"
+          class:active={Boolean(movieGenreFilter)}
+          data-tv-focusable
+          data-tv-subbar
+          data-tv-lib-genre-btn
+          onclick={() => {
+            libGenreModalOpen = true;
+            queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-genre-modal [data-tv-focusable]')?.focus());
+          }}
+        >
+          {movieGenreFilter ? `Genre: ${movieGenreFilter} ▾` : 'All Genres ▾'}
+        </button>
+
+        <button
+          type="button"
+          class="tv-sub-btn tv-sub-dropdown tv-sub-right"
+          class:active={movieSortBy !== 'recent'}
+          data-tv-focusable
+          data-tv-subbar
+          data-tv-lib-sort-btn
+          onclick={() => {
+            libSortModalOpen = true;
+            queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
+          }}
+        >
+          Sort: {movieSortBy === 'recent' ? 'Recent' : movieSortBy === 'title' ? 'A–Z' : movieSortBy === 'rating' ? 'Top Rated' : 'Year'} ▾
+        </button>
+      </div>
+    {:else if activeTab === 'tv' && !actorFilter}
+      <!-- Clean Single-Row TV Filter Bar -->
+      <div class="tv-subbar" role="toolbar" aria-label="TV filters">
+        <div class="tv-subbar-group" role="group" aria-label="Status">
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={tvStatusFilter === 'all'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { tvStatusFilter = 'all'; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            All ({shows.length})
+          </button>
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={tvStatusFilter === 'in_progress'}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => { tvStatusFilter = 'in_progress'; leftScrollEl?.scrollTo({ top: 0 }); }}
+          >
+            In Progress
+          </button>
+        </div>
+
+        <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="tv-sub-btn tv-sub-dropdown"
+          class:active={Boolean(tvGenreFilter)}
+          data-tv-focusable
+          data-tv-subbar
+          data-tv-lib-genre-btn
+          onclick={() => {
+            libGenreModalOpen = true;
+            queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-genre-modal [data-tv-focusable]')?.focus());
+          }}
+        >
+          {tvGenreFilter ? `Genre: ${tvGenreFilter} ▾` : 'All Genres ▾'}
+        </button>
+
+        <button
+          type="button"
+          class="tv-sub-btn tv-sub-dropdown tv-sub-right"
+          class:active={tvSortBy !== 'recent'}
+          data-tv-focusable
+          data-tv-subbar
+          data-tv-lib-sort-btn
+          onclick={() => {
+            libSortModalOpen = true;
+            queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
+          }}
+        >
+          Sort: {tvSortBy === 'recent' ? 'Recent' : tvSortBy === 'title' ? 'A–Z' : tvSortBy === 'rating' ? 'Top Rated' : 'Year'} ▾
+        </button>
+      </div>
+    {:else if activeTab === 'discover' && !actorFilter}
+      <!-- Clean Single-Row Discover Lower Menu Bar: All | Movies | TV | Current | Future | Genre ▾ | Streaming Platforms ▾ -->
       <div class="tv-subbar" role="toolbar" aria-label="Discover filters">
         <div class="tv-subbar-group" role="group" aria-label="Type">
           <button
@@ -1605,7 +1997,7 @@
             data-tv-platform-dropdown
             onclick={openPlatformDropdown}
           >
-            {selectedPlatformObj ? `${selectedPlatformObj.name} ▾` : 'All Platforms ▾'}
+            {selectedPlatformObj ? `${selectedPlatformObj.name} ▾` : 'Streaming Platforms ▾'}
           </button>
         {/if}
       </div>
@@ -1635,12 +2027,16 @@
       </div>
     {/if}
 
-    <!-- Locked 16:9 2/3-Left Independent Scroll + Permanent 1/3-Right Preview Pane (Expands to 3/4) -->
+    <!-- Main Split Stage: Full-screen tiles when Nav Bar is focused; 2/3+1/3 when browsing; Full-Width Details when expanded -->
     <main class="tv-main">
-      <div class="tv-split-body" style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
+      <div
+        class="tv-split-body"
+        class:tv-fullscreen-grid={hidePreviewPane}
+        style="--cinema-cols:{movieCols};"
+      >
         <div
           class="tv-left-scroll"
-          class:tv-left-dimmed={Boolean(expandedItem)}
+          class:tv-left-behind={Boolean(expandedItem)}
           bind:this={leftScrollEl}
           onscroll={() => {
             if (activeTab === 'movies' && !actorFilter && leftScrollEl) {
@@ -1717,7 +2113,6 @@
                           {:else}
                             <div class="tv-poster-fallback">{m.title}</div>
                           {/if}
-                          <span class="tv-badge">{m.height && m.height >= 2000 ? '4K' : 'HD'}{m.hdr ? ' HDR' : ''}</span>
                         </div>
                         <div class="tv-card-title">{m.title}</div>
                       </button>
@@ -1747,7 +2142,6 @@
                           {:else}
                             <div class="tv-poster-fallback">{sh.title}</div>
                           {/if}
-                          <span class="tv-badge">{sh.episode_count} ep</span>
                         </div>
                         <div class="tv-card-title">{sh.title}</div>
                       </button>
@@ -1778,9 +2172,6 @@
                           {:else}
                             <div class="tv-poster-fallback">{item.title}</div>
                           {/if}
-                          {#if item.vote_average > 0}
-                            <span class="tv-badge">★ {item.vote_average.toFixed(1)}</span>
-                          {/if}
                         </div>
                         <div class="tv-card-title">{item.title}</div>
                         <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
@@ -1794,6 +2185,132 @@
                 <p class="tv-empty">No titles found for {actorFilter.actor.name}.</p>
               {/if}
             {/if}
+          {:else if activeTab === 'search'}
+            <section class="tv-section">
+              <div class="tv-search-box">
+                <input
+                  type="search"
+                  class="tv-search-input"
+                  placeholder="Type or use voice mic to search movies, TV, actors, genres…"
+                  bind:value={searchQuery}
+                  oninput={onSearchInput}
+                  onfocus={() => (navBarFocused = false)}
+                  data-tv-focusable
+                  data-tv-search-input
+                />
+                {#if searchQuery}
+                  <button
+                    type="button"
+                    class="tv-btn"
+                    data-tv-focusable
+                    onclick={() => {
+                      searchQuery = '';
+                      searchRemoteItems = [];
+                      document.querySelector<HTMLInputElement>('[data-tv-search-input]')?.focus();
+                    }}
+                  >
+                    Clear
+                  </button>
+                {/if}
+              </div>
+
+              {#if !searchQuery.trim()}
+                <p class="tv-empty">Select the search box above to type or speak a title, actor, or genre.</p>
+              {:else}
+                {#if searchLocalMovies.length > 0}
+                  <div class="tv-section" style="margin-top:0.75rem;">
+                    <h2>Movies in Your Library ({searchLocalMovies.length})</h2>
+                    <div class="cinema-grid">
+                      {#each searchLocalMovies as m (m.id)}
+                        {@const cand = fromMovie(m)}
+                        <button
+                          type="button"
+                          class="tv-card"
+                          class:selected={selectedKey === cand.key}
+                          data-tv-focusable
+                          onfocus={() => scheduleFocusedItem(cand)}
+                          onmouseenter={() => scheduleFocusedItem(cand)}
+                          onclick={(e) => openTileDetails(cand, e)}
+                        >
+                          <div class="tv-poster">
+                            {#if m.poster_url}
+                              <img use:cachedImg={tmdbImageUrl(m.poster_url, 'w185', tvToken)} alt={m.title} decoding="async" />
+                            {:else}
+                              <div class="tv-poster-fallback">{m.title}</div>
+                            {/if}
+                          </div>
+                          <div class="tv-card-title">{m.title}</div>
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+
+                {#if searchLocalShows.length > 0}
+                  <div class="tv-section" style="margin-top:0.75rem;">
+                    <h2>TV Shows in Your Library ({searchLocalShows.length})</h2>
+                    <div class="cinema-grid">
+                      {#each searchLocalShows as sh (sh.key)}
+                        {@const cand = fromShow(sh)}
+                        <button
+                          type="button"
+                          class="tv-card"
+                          class:selected={selectedKey === cand.key}
+                          data-tv-focusable
+                          onfocus={() => scheduleFocusedItem(cand)}
+                          onmouseenter={() => scheduleFocusedItem(cand)}
+                          onclick={(e) => openTileDetails(cand, e)}
+                        >
+                          <div class="tv-poster">
+                            {#if sh.poster_url}
+                              <img use:cachedImg={tmdbImageUrl(sh.poster_url, 'w185', tvToken)} alt={sh.title} decoding="async" />
+                            {:else}
+                              <div class="tv-poster-fallback">{sh.title}</div>
+                            {/if}
+                          </div>
+                          <div class="tv-card-title">{sh.title}</div>
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {/if}
+
+                {#if searchRemoteLoading}
+                  <p class="tv-empty" style="margin-top:0.6rem;">Searching TMDB catalog…</p>
+                {:else if searchRemoteItems.length > 0}
+                  <div class="tv-section" style="margin-top:0.75rem;">
+                    <h2>Discover Catalog ({searchRemoteItems.length})</h2>
+                    <div class="cinema-grid">
+                      {#each searchRemoteItems as item (`srch-${item.media_type}-${item.tmdb_id}`)}
+                        {@const st = localStatusMeta(item.local_status)}
+                        {@const cand = fromDiscover(item)}
+                        <button
+                          type="button"
+                          class="tv-card"
+                          class:selected={selectedKey === cand.key}
+                          data-tv-focusable
+                          onfocus={() => scheduleFocusedItem(cand)}
+                          onmouseenter={() => scheduleFocusedItem(cand)}
+                          onclick={(e) => openTileDetails(cand, e)}
+                        >
+                          <div class="tv-poster">
+                            {#if item.poster_url}
+                              <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                            {:else}
+                              <div class="tv-poster-fallback">{item.title}</div>
+                            {/if}
+                          </div>
+                          <div class="tv-card-title">{item.title}</div>
+                          <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+                {:else if searchLocalMovies.length === 0 && searchLocalShows.length === 0}
+                  <p class="tv-empty" style="margin-top:0.6rem;">No matches found for "{searchQuery}".</p>
+                {/if}
+              {/if}
+            </section>
           {:else if activeTab === 'home'}
             {#if continueWatching.length > 0}
               <section class="tv-section">
@@ -1850,7 +2367,6 @@
                         {:else}
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
-                        <span class="tv-badge">{m.height && m.height >= 2000 ? '4K' : 'HD'}{m.hdr ? ' HDR' : ''}</span>
                       </div>
                       <div class="tv-card-title">{m.title}</div>
                     </button>
@@ -1882,7 +2398,6 @@
                         {:else}
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
-                        <span class="tv-badge">{sh.episode_count} ep</span>
                       </div>
                       <div class="tv-card-title">{sh.title}</div>
                     </button>
@@ -1911,9 +2426,6 @@
                           <img use:cachedImg={tmdbImageUrl(tr.poster_url, 'w185', tvToken)} alt={tr.title} decoding="async" />
                         {:else}
                           <div class="tv-poster-fallback">{tr.title}</div>
-                        {/if}
-                        {#if tr.vote_average > 0}
-                          <span class="tv-badge">★ {tr.vote_average.toFixed(1)}</span>
                         {/if}
                       </div>
                       <div class="tv-card-title">{tr.title}</div>
@@ -1953,9 +2465,8 @@
             {/each}
           {:else if activeTab === 'tv'}
             <section class="tv-section">
-              <h2>TV Library ({shows.length})</h2>
               <div class="cinema-grid">
-                {#each shows as sh (sh.key)}
+                {#each filteredShows as sh (sh.key)}
                   {@const cand = fromShow(sh)}
                   <button
                     type="button"
@@ -1972,7 +2483,6 @@
                       {:else}
                         <div class="tv-poster-fallback">{sh.title}</div>
                       {/if}
-                      <span class="tv-badge">{sh.seasons.length}S · {sh.episode_count}E</span>
                     </div>
                     <div class="tv-card-title">{sh.title}</div>
                   </button>
@@ -1981,7 +2491,6 @@
             </section>
           {:else if activeTab === 'movies'}
             <section class="tv-section">
-              <h2>Movie Library ({movies.length})</h2>
               {#if movieTopSpacerPx > 0}
                 <div style="height:{movieTopSpacerPx}px;" aria-hidden="true"></div>
               {/if}
@@ -2009,7 +2518,6 @@
                       {:else}
                         <div class="tv-poster-fallback">{m.title}</div>
                       {/if}
-                      <span class="tv-badge">{m.height && m.height >= 2000 ? '4K' : 'HD'}{m.hdr ? ' HDR' : ''}</span>
                     </div>
                     <div class="tv-card-title">{m.title}</div>
                   </button>
@@ -2040,9 +2548,6 @@
                       {:else}
                         <div class="tv-poster-fallback">{item.title}</div>
                       {/if}
-                      {#if item.vote_average > 0}
-                        <span class="tv-badge">★ {item.vote_average.toFixed(1)}</span>
-                      {/if}
                     </div>
                     <div class="tv-card-title">{item.title}</div>
                     <div class="tv-card-sub">{item.year || 'TBA'} · {st.label}</div>
@@ -2053,10 +2558,11 @@
           {/if}
         </div>
 
-        <!-- Permanent Right 1/3 Preview Pane that Smoothly Expands In-Place (GPU-only transition) -->
+        <!-- Right 1/3 Preview Pane (Hidden when Nav Bar focused; smoothly expands full-width below nav bar with continuous trailer!) -->
         <div
           class="tv-right-pane"
           class:expanded={Boolean(expandedItem)}
+          class:tv-preview-hidden={hidePreviewPane}
           onfocusin={(e) => {
             const target = e.target as HTMLElement | null;
             if (!target) return;
@@ -2074,7 +2580,7 @@
             dark={true}
             fillHeight={true}
             expanded={Boolean(expandedItem)}
-            paused={Boolean(playingItemId) || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
+            paused={Boolean(playingItemId) || hidePreviewPane || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
             onPlayItem={(id, fromZero = false) => {
               playStartFromZero = fromZero;
               playingItemId = id;
@@ -2161,21 +2667,21 @@
   </div>
 {/if}
 
-<!-- D-Pad-Friendly Streaming Platform Dropdown Modal -->
+<!-- D-Pad-Friendly Streaming Platforms Dropdown Modal -->
 {#if platformDropdownOpen}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <div
     class="tv-overlay-backdrop"
     role="dialog"
     aria-modal="true"
-    aria-label="Select streaming platform"
+    aria-label="Streaming platforms"
     tabindex={-1}
     onclick={(e) => {
       if (e.target === e.currentTarget) closePlatformDropdown();
     }}
   >
     <div class="tv-more-genres-modal tv-platform-modal">
-      <h2 style="margin:0;font-size:1.15rem;">Streaming Platform</h2>
+      <h2 style="margin:0;font-size:1.15rem;">Streaming Platforms</h2>
       <div class="tv-dropdown-grid">
         <button
           type="button"
@@ -2188,7 +2694,7 @@
             void loadDiscover();
           }}
         >
-          All Platforms
+          All Streaming Platforms
         </button>
         {#each discoverProviders as prov (prov.id)}
           <button
@@ -2203,6 +2709,141 @@
             }}
           >
             {prov.name}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Library Movies/TV Genre Dropdown Modal -->
+{#if libGenreModalOpen}
+  {@const genreOpts = activeTab === 'tv' ? libraryTVGenreNames : libraryMovieGenreNames}
+  {@const curGenre = activeTab === 'tv' ? tvGenreFilter : movieGenreFilter}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Filter by genre"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) {
+        libGenreModalOpen = false;
+        queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-genre-btn]')?.focus());
+      }
+    }}
+  >
+    <div class="tv-more-genres-modal tv-lib-genre-modal">
+      <h2 style="margin:0;font-size:1.15rem;">Select Genre</h2>
+      <div class="tv-dropdown-grid">
+        <button
+          type="button"
+          class="tv-chip"
+          class:active={!curGenre}
+          data-tv-focusable
+          onclick={() => {
+            if (activeTab === 'tv') tvGenreFilter = '';
+            else { movieGenreFilter = ''; movieAnchorRow = 0; }
+            libGenreModalOpen = false;
+            leftScrollEl?.scrollTo({ top: 0 });
+            queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-genre-btn]')?.focus());
+          }}
+        >
+          All Genres
+        </button>
+        {#each genreOpts as g (g)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={curGenre === g}
+            data-tv-focusable
+            onclick={() => {
+              if (activeTab === 'tv') tvGenreFilter = g;
+              else { movieGenreFilter = g; movieAnchorRow = 0; }
+              libGenreModalOpen = false;
+              leftScrollEl?.scrollTo({ top: 0 });
+              queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-genre-btn]')?.focus());
+            }}
+          >
+            {g}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Library Movies/TV Sort Dropdown Modal -->
+{#if libSortModalOpen}
+  {@const curSort = activeTab === 'tv' ? tvSortBy : movieSortBy}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Sort library"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) {
+        libSortModalOpen = false;
+        queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-sort-btn]')?.focus());
+      }
+    }}
+  >
+    <div class="tv-more-genres-modal tv-lib-sort-modal">
+      <h2 style="margin:0;font-size:1.15rem;">Sort By</h2>
+      <div class="tv-dropdown-grid">
+        {#each [['recent', 'Recently Added'], ['title', 'Title (A–Z)'], ['rating', 'Top Rated'], ['year', 'Release Year']] as [val, label] (val)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={curSort === val}
+            data-tv-focusable
+            onclick={() => {
+              if (activeTab === 'tv') tvSortBy = val as typeof tvSortBy;
+              else { movieSortBy = val as typeof movieSortBy; movieAnchorRow = 0; }
+              libSortModalOpen = false;
+              leftScrollEl?.scrollTo({ top: 0 });
+              queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-sort-btn]')?.focus());
+            }}
+          >
+            {label}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Trailer Countdown Delay Dropdown Modal (1–10s) -->
+{#if delayDropdownOpen}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Trailer countdown delay"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeDelayDropdown();
+    }}
+  >
+    <div class="tv-more-genres-modal tv-delay-modal">
+      <h2 style="margin:0;font-size:1.15rem;">Trailer Countdown Delay</h2>
+      <div class="tv-dropdown-grid">
+        {#each [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as sec (sec)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={mediaStore.uiPrefs.trailer_delay_sec === sec}
+            data-tv-focusable
+            onclick={() => {
+              void mediaStore.saveUIPrefs({ trailer_delay_sec: sec }, tvToken);
+              closeDelayDropdown();
+            }}
+          >
+            {sec} {sec === 1 ? 'second' : 'seconds'}
           </button>
         {/each}
       </div>
@@ -2242,35 +2883,35 @@
           >
             {mediaStore.uiPrefs.autoplay_trailers ? 'Auto-Play: ON' : 'Auto-Play: OFF'}
           </button>
-          <button
-            type="button"
-            class="tv-btn"
-            disabled={mediaStore.uiPrefs.trailer_delay_sec <= 1}
-            data-tv-focusable
-            onclick={() =>
-              void mediaStore.saveUIPrefs(
-                { trailer_delay_sec: Math.max(1, mediaStore.uiPrefs.trailer_delay_sec - 1) },
-                tvToken
-              )}
-          >
-            −1s
-          </button>
-          <span style="font-weight:700;min-width:68px;text-align:center;">
-            Delay: {mediaStore.uiPrefs.trailer_delay_sec}s
-          </span>
-          <button
-            type="button"
-            class="tv-btn"
-            disabled={mediaStore.uiPrefs.trailer_delay_sec >= 30}
-            data-tv-focusable
-            onclick={() =>
-              void mediaStore.saveUIPrefs(
-                { trailer_delay_sec: Math.min(30, mediaStore.uiPrefs.trailer_delay_sec + 1) },
-                tvToken
-              )}
-          >
-            +1s
-          </button>
+          {#if mediaStore.uiPrefs.autoplay_trailers}
+            <button
+              type="button"
+              class="tv-btn"
+              data-tv-focusable
+              data-tv-delay-dropdown
+              onclick={openDelayDropdown}
+            >
+              Countdown Delay: {Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5))}s ▾
+            </button>
+          {/if}
+        </div>
+      </section>
+
+      <section class="tv-settings-group">
+        <h3>App Theme</h3>
+        <div class="tv-theme-grid">
+          {#each CINEMA_THEMES as th (th.id)}
+            <button
+              type="button"
+              class="tv-theme-btn"
+              class:active={themeId === th.id}
+              data-tv-focusable
+              onclick={() => selectTheme(th.id)}
+            >
+              <span class="tv-theme-swatch" style="background:{th.swatch};"></span>
+              <span>{th.name}</span>
+            </button>
+          {/each}
         </div>
       </section>
 
@@ -2303,16 +2944,11 @@
           <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeUpdateCheck}>
             Check for APK Update
           </button>
-          {#if hasNativeBridge}
-            <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeServerSettings}>
-              Change Server URL
-            </button>
-          {/if}
           {#if tvToken}
             <button
               type="button"
               class="tv-btn"
-              style="background:rgba(220,38,38,0.25);border-color:#ef4444;"
+              style="background:#450a0a;border-color:#ef4444;"
               data-tv-focusable
               onclick={unpairTV}
             >
@@ -2351,7 +2987,7 @@
     height: 100vh;
     height: 100dvh;
     overflow: hidden;
-    background: #070b14;
+    background: var(--tv-bg, #070b14);
     color: #f8fafc;
     display: flex;
     flex-direction: column;
@@ -2374,10 +3010,9 @@
     letter-spacing: 0.22em;
     padding: 1rem 2.2rem;
     border-radius: 20px;
-    background: rgba(124, 58, 237, 0.2);
-    border: 2px solid #7c3aed;
+    background: var(--tv-accent-soft, #2e1065);
+    border: 2px solid var(--tv-accent, #7c3aed);
     color: #fff;
-    box-shadow: 0 0 40px rgba(124, 58, 237, 0.35);
   }
 
   /* Flush, flat, sharp top navigation bar — opaque for zero GPU alpha-blending overhead */
@@ -2386,7 +3021,7 @@
     margin: 0;
     padding: 0;
     border: none;
-    background: #050812;
+    background: var(--tv-topbar, #050812);
     display: flex;
     align-items: stretch;
     justify-content: space-between;
@@ -2402,34 +3037,33 @@
 
   .tv-nav-tab {
     margin: 0;
-    padding: 0.68rem 1.3rem;
+    padding: 0.65rem 1.2rem;
     border: none;
     border-radius: 0;
     background: transparent;
     color: #cbd5e1;
     font: inherit;
-    font-size: 1rem;
+    font-size: 0.98rem;
     font-weight: 600;
     cursor: pointer;
     position: relative;
-    transition: background 120ms ease, color 120ms ease;
   }
 
   .tv-nav-tab.active {
     color: #ffffff;
-    box-shadow: inset 0 -3px 0 #7c3aed;
+    box-shadow: inset 0 -3px 0 var(--tv-accent, #7c3aed);
   }
 
   .tv-nav-tab:hover {
-    background: rgba(148, 163, 184, 0.12);
+    background: var(--tv-card-focus-bg, #1e293b);
     color: #ffffff;
   }
 
   .tv-nav-tab:focus-visible {
     outline: none;
-    background: rgba(56, 189, 248, 0.22);
+    background: var(--tv-card-focus-bg, #1e293b);
     color: #ffffff;
-    box-shadow: inset 0 -3px 0 #38bdf8;
+    box-shadow: inset 0 -3px 0 var(--tv-focus, #38bdf8);
   }
 
   .tv-topbar-actions {
@@ -2440,22 +3074,22 @@
   }
 
   .tv-gear-btn {
-    padding: 0.68rem 1.25rem;
+    padding: 0.65rem 1.25rem;
     font-size: 1.2rem;
     line-height: 1;
   }
 
-  /* Clean Single-Row Discover Lower Menu Bar */
+  /* Clean Single-Row Lower Filter Bar (Movies, TV, Discover) */
   .tv-subbar {
     flex-shrink: 0;
     display: flex;
     align-items: center;
     flex-wrap: nowrap;
     gap: 0.45rem;
-    padding: 0.36rem 0.95rem;
-    background: rgba(11, 17, 32, 0.94);
-    border-top: 1px solid rgba(148, 163, 184, 0.14);
-    border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    padding: 0.34rem 0.95rem;
+    background: var(--tv-subbar, #0b1120);
+    border-top: 1px solid var(--tv-card-border, #1e293b);
+    border-bottom: 1px solid var(--tv-card-border, #1e293b);
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -2470,7 +3104,7 @@
   .tv-subbar-sep {
     width: 1px;
     height: 18px;
-    background: rgba(148, 163, 184, 0.24);
+    background: var(--tv-card-border, #334155);
     margin: 0 0.2rem;
     flex-shrink: 0;
   }
@@ -2480,34 +3114,33 @@
     border-radius: 8px;
     background: transparent;
     color: #cbd5e1;
-    padding: 0.28rem 0.68rem;
+    padding: 0.26rem 0.66rem;
     font: inherit;
     font-size: 0.84rem;
     font-weight: 600;
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 90ms ease-out, color 90ms ease-out, border-color 90ms ease-out;
   }
 
   .tv-sub-btn:hover {
-    background: rgba(148, 163, 184, 0.14);
+    background: var(--tv-card-focus-bg, #1e293b);
     color: #ffffff;
   }
 
   .tv-sub-btn.active {
-    background: #7c3aed;
+    background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .tv-sub-dropdown {
-    background: rgba(30, 41, 59, 0.85);
-    border-color: rgba(148, 163, 184, 0.24);
+    background: var(--tv-card, #111827);
+    border-color: var(--tv-card-border, #334155);
   }
 
   .tv-sub-dropdown.active {
-    background: #7c3aed;
-    border-color: #7c3aed;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
   }
 
   .tv-sub-right {
@@ -2516,8 +3149,7 @@
 
   .tv-sub-btn:focus-visible {
     outline: none;
-    border-color: #38bdf8;
-    box-shadow: 0 0 0 2px #38bdf8;
+    border-color: var(--tv-focus, #38bdf8);
     color: #ffffff;
   }
 
@@ -2529,23 +3161,86 @@
     overflow-y: auto;
   }
 
-  .tv-btn {
-    background: rgba(30, 41, 59, 0.75);
-    color: #f1f5f9;
-    border: 2px solid transparent;
-    border-radius: 12px;
-    padding: 0.55rem 1.15rem;
+  .tv-search-box {
+    display: flex;
+    gap: 0.6rem;
+    align-items: center;
+    margin-bottom: 0.75rem;
+  }
+
+  .tv-search-input {
+    flex: 1;
+    min-width: 0;
+    background: var(--tv-card, #111827);
+    color: #f8fafc;
+    border: 2px solid var(--tv-card-border, #334155);
+    border-radius: 10px;
+    padding: 0.62rem 0.95rem;
     font: inherit;
-    font-size: 0.96rem;
+    font-size: 1rem;
+  }
+
+  .tv-search-input:focus {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+  }
+
+  .tv-theme-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+
+  .tv-theme-btn {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.5rem 0.7rem;
+    border-radius: 10px;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-card-border, #334155);
+    color: #f1f5f9;
+    font: inherit;
+    font-size: 0.85rem;
     font-weight: 600;
     cursor: pointer;
-    transition: transform 120ms ease, border-color 120ms ease, box-shadow 120ms ease;
+    text-align: left;
+  }
+
+  .tv-theme-btn.active {
+    border-color: var(--tv-accent, #7c3aed);
+    background: var(--tv-accent-soft, #2e1065);
+  }
+
+  .tv-theme-btn:focus-visible {
+    outline: none;
+    border-color: var(--tv-focus, #38bdf8);
+  }
+
+  .tv-theme-swatch {
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    flex-shrink: 0;
+    border: 1px solid #f8fafc;
+  }
+
+  .tv-btn {
+    background: var(--tv-card, #1e293b);
+    color: #f1f5f9;
+    border: 2px solid var(--tv-card-border, #334155);
+    border-radius: 10px;
+    padding: 0.5rem 1.05rem;
+    font: inherit;
+    font-size: 0.92rem;
+    font-weight: 600;
+    cursor: pointer;
   }
 
   .tv-chip {
-    background: rgba(30, 41, 59, 0.75);
+    background: var(--tv-card, #1e293b);
     color: #e2e8f0;
-    border: 2px solid rgba(148, 163, 184, 0.22);
+    border: 2px solid var(--tv-card-border, #334155);
     border-radius: 999px;
     padding: 0.35rem 0.85rem;
     font: inherit;
@@ -2556,8 +3251,8 @@
 
   .tv-chip.active,
   .tv-btn-primary {
-    background: #7c3aed;
-    border-color: #7c3aed;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
     color: #fff;
   }
 
@@ -2565,8 +3260,8 @@
   .tv-chip:focus-visible,
   .tv-card:focus-visible {
     outline: none;
-    border-color: #38bdf8;
-    background: #1e293b;
+    border-color: var(--tv-focus, #38bdf8);
+    background: var(--tv-card-focus-bg, #1e293b);
   }
 
   .tv-main {
@@ -2578,7 +3273,7 @@
     flex-direction: column;
   }
 
-  /* Locked 2/3 Left + 1/3 Right Cinema Split — NEVER collapses even at 960x540 Chromecast HD */
+  /* 2/3 Left + 1/3 Right Cinema Split — switches to Full-Screen 1-column when Nav Bar is focused */
   .tv-split-body {
     position: relative;
     flex: 1;
@@ -2587,6 +3282,11 @@
     grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
     gap: 0.9rem;
     overflow: hidden;
+  }
+
+  .tv-split-body.tv-fullscreen-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
   }
 
   .tv-left-scroll {
@@ -2599,17 +3299,16 @@
     display: flex;
     flex-direction: column;
     gap: 0.9rem;
-    transition: opacity 160ms ease;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
 
-  .tv-left-dimmed {
-    opacity: 0.24;
+  .tv-left-behind {
+    visibility: hidden;
     pointer-events: none;
   }
 
-  /* Permanent full-height 1/3 right pane — expands cleanly to 3/4 (75%) across full grid container */
+  /* Permanent right 1/3 pane -> smoothly expands FULL WIDTH below top nav bar without unmounting <video> */
   .tv-right-pane {
     grid-column: 2;
     height: 100%;
@@ -2618,27 +3317,16 @@
     contain: layout paint;
   }
 
+  .tv-right-pane.tv-preview-hidden {
+    display: none;
+  }
+
   .tv-right-pane.expanded {
     grid-column: 1 / -1;
     position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    left: auto;
-    width: 75%;
+    inset: 0;
+    width: 100%;
     z-index: 25;
-    animation: tvExpandGPU 150ms ease-out;
-  }
-
-  @keyframes tvExpandGPU {
-    from {
-      opacity: 0.85;
-      transform: translate3d(28px, 0, 0);
-    }
-    to {
-      opacity: 1;
-      transform: translate3d(0, 0, 0);
-    }
   }
 
   .tv-actor-banner {
@@ -2648,8 +3336,8 @@
     gap: 0.75rem;
     padding: 0.65rem 0.85rem;
     border-radius: 12px;
-    background: rgba(15, 23, 42, 0.9);
-    border: 1px solid rgba(124, 58, 237, 0.45);
+    background: var(--tv-surface, #0b1120);
+    border: 2px solid var(--tv-accent, #7c3aed);
   }
 
   .tv-actor-banner-info {
@@ -2664,7 +3352,7 @@
     height: 46px;
     border-radius: 999px;
     object-fit: cover;
-    border: 2px solid rgba(124, 58, 237, 0.55);
+    border: 2px solid var(--tv-accent, #7c3aed);
     flex-shrink: 0;
   }
 
@@ -2684,8 +3372,8 @@
   }
 
   .tv-card {
-    background: #111827;
-    border: 2px solid #1e293b;
+    background: var(--tv-card, #111827);
+    border: 2px solid var(--tv-card-border, #1e293b);
     border-radius: 6px;
     overflow: hidden;
     padding: 0;
@@ -2696,14 +3384,14 @@
   }
 
   .tv-card.selected {
-    border-color: #a78bfa;
+    border-color: var(--tv-accent, #a78bfa);
   }
 
   /* ~25% shorter poster tiles (8:9 instead of 2:3) — opaque solid fallback for Mali-G31 speed */
   .tv-poster {
     position: relative;
     aspect-ratio: 8 / 9;
-    background: #17192f;
+    background: var(--tv-surface, #17192f);
     overflow: hidden;
   }
 

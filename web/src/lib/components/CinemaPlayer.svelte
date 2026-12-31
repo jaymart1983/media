@@ -417,9 +417,11 @@
         // Native Media3/ExoPlayer decodes embedded MKV/MP4 subtitles (including PGS & SRT) directly from the stream.
         // Passing external sidecar .vtt URLs forces ExoPlayer to block/retry on server-side extraction before starting playback.
         const subsJson = '[]';
-        // Native Media3/ExoPlayer supports Direct Play MKV/HEVC/EAC3 5.1 natively!
+        // Use Direct Play for native <=1080p H.264 MP4/WebM; use Intel QSV 1080p HLS for 4K/MKV/HEVC
+        // so 1080p Chromecast HD devices start playback smoothly in ~2s instead of stalling on 4K MKVs!
+        const playUrl = absUrl(data.prefer_direct ? data.direct_play_url : currentStreamURL());
         bridge.play(
-          absUrl(data.direct_play_url),
+          playUrl,
           displayTitle(),
           resumeSec,
           headersJson,
