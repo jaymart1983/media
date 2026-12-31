@@ -506,13 +506,185 @@
     focusTopNav();
   }
 
+  function getActiveTopNavEl(): HTMLElement | null {
+    return (
+      document.querySelector<HTMLElement>('.tv-topbar [data-tv-topbar].active') ||
+      document.querySelector<HTMLElement>('.tv-topbar [data-tv-focusable]')
+    );
+  }
+
   function focusTopNav() {
     queueMicrotask(() => {
-      const activeNav =
-        document.querySelector<HTMLElement>('[data-tv-topbar].active') ||
-        document.querySelector<HTMLElement>('[data-tv-topbar]');
-      activeNav?.focus();
+      getActiveTopNavEl()?.focus({ preventScroll: true });
     });
+  }
+
+  function isFocusableVisible(el: HTMLElement): boolean {
+    return el.offsetParent !== null && !el.hasAttribute('disabled');
+  }
+
+  function getFocusableIn(root: ParentNode | null): HTMLElement[] {
+    if (!root) return [];
+    return Array.from(root.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
+      isFocusableVisible
+    );
+  }
+
+  function focusTVElement(el: HTMLElement | null) {
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (el.closest('[data-tv-expanded-top-row]')) {
+      scrollExpandedToTop();
+    } else if (leftScrollEl && leftScrollEl.contains(el)) {
+      smoothScrollContainerToCenter(leftScrollEl, el);
+    } else {
+      const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
+      if (expScroll && expScroll.contains(el)) {
+        smoothScrollContainerToCenter(expScroll, el);
+      }
+      const targetStrip = el.closest<HTMLElement>('[data-tv-horiz-strip]');
+      if (targetStrip) {
+        scrollHorizStripToCenter(targetStrip, el);
+      }
+    }
+  }
+
+  function getGridColumnCount(grid: HTMLElement, tiles: HTMLElement[]): number {
+    const tpl = window.getComputedStyle(grid).gridTemplateColumns;
+    if (tpl && tpl !== 'none') {
+      const cols = tpl.trim().split(/\s+/).filter(Boolean).length;
+      if (cols >= 1) return cols;
+    }
+    if (tiles.length >= 2) {
+      const firstTop = tiles[0].getBoundingClientRect().top;
+      let count = 1;
+      for (let i = 1; i < tiles.length; i++) {
+        if (Math.abs(tiles[i].getBoundingClientRect().top - firstTop) <= 8) count++;
+        else break;
+      }
+      if (count >= 1) return count;
+    }
+    return Math.max(1, mediaStore.uiPrefs.grid_columns || 5);
+  }
+
+  function getLeftScrollZones(): HTMLElement[] {
+    if (!leftScrollEl) return [];
+    return Array.from(
+      leftScrollEl.querySelectorAll<HTMLElement>('.tv-filters, .tv-genre-row, .cinema-grid')
+    ).filter((zone) => getFocusableIn(zone).length > 0);
+  }
+
+  function pickClosestInVisualBand(
+    items: HTMLElement[],
+    refX: number,
+    preferBottom: boolean
+  ): HTMLElement | null {
+    if (items.length === 0) return null;
+    const measured = items.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { el, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    const edgeY = preferBottom
+      ? Math.max(...measured.map((m) => m.y))
+      : Math.min(...measured.map((m) => m.y));
+    const band = measured.filter((m) => Math.abs(m.y - edgeY) <= 16);
+    band.sort((a, b) => Math.abs(a.x - refX) - Math.abs(b.x - refX));
+    return band[0]?.el || items[preferBottom ? items.length - 1 : 0];
+  }
+
+  function pickWrappedRowNeighbor(
+    rowItems: HTMLElement[],
+    active: HTMLElement,
+    dir: 'up' | 'down'
+  ): HTMLElement | null {
+    const aRect = active.getBoundingClientRect();
+    const ax = aRect.left + aRect.width / 2;
+    const candidates = rowItems
+      .filter((el) => el !== active)
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        return { el, x: r.left + r.width / 2, y: r.top + r.height / 2, top: r.top, bottom: r.bottom };
+      })
+      .filter((m) => (dir === 'down' ? m.top >= aRect.bottom - 4 : m.bottom <= aRect.top + 4));
+    if (candidates.length === 0) return null;
+    const nearestY =
+      dir === 'down'
+        ? Math.min(...candidates.map((m) => m.y))
+        : Math.max(...candidates.map((m) => m.y));
+    const line = candidates.filter((m) => Math.abs(m.y - nearestY) <= 16);
+    line.sort((a, b) => Math.abs(a.x - ax) - Math.abs(b.x - ax));
+    return line[0]?.el || null;
+  }
+
+  function focusExpandedPrimary() {
+    scrollExpandedToTop();
+    const primary =
+      document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+      document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-top-action]') ||
+      getFocusableIn(document.querySelector('.tv-right-pane'))[0] ||
+      null;
+    focusTVElement(primary);
+  }
+
+  function getExpandedGroups(): HTMLElement[] {
+    const pane = document.querySelector('.tv-right-pane');
+    if (!pane) return [];
+    return Array.from(
+      pane.querySelectorAll<HTMLElement>(
+        '[data-tv-expanded-top-row], .expanded-section .preview-badges, .expanded-episodes, [data-tv-horiz-strip]'
+      )
+    ).filter((group) => getFocusableIn(group).length > 0);
+  }
+
+  function spatialFallbackWithin(
+    scope: ParentNode,
+    active: HTMLElement | null,
+    key: 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight'
+  ) {
+    const candidates = getFocusableIn(scope);
+    if (candidates.length === 0) return;
+    if (!active || !candidates.includes(active)) {
+      focusTVElement(candidates[0]);
+      return;
+    }
+
+    const aRect = active.getBoundingClientRect();
+    const ax = aRect.left + aRect.width / 2;
+    const ay = aRect.top + aRect.height / 2;
+    let best: HTMLElement | null = null;
+    let bestScore = Infinity;
+
+    for (const el of candidates) {
+      if (el === active) continue;
+      const r = el.getBoundingClientRect();
+      const dx = r.left + r.width / 2 - ax;
+      const dy = r.top + r.height / 2 - ay;
+
+      let primary = 0;
+      let secondary = 0;
+      if (key === 'ArrowRight' && dx > 12) {
+        primary = dx;
+        secondary = Math.abs(dy);
+      } else if (key === 'ArrowLeft' && dx < -12) {
+        primary = -dx;
+        secondary = Math.abs(dy);
+      } else if (key === 'ArrowDown' && dy > 12) {
+        primary = dy;
+        secondary = Math.abs(dx);
+      } else if (key === 'ArrowUp' && dy < -12) {
+        primary = -dy;
+        secondary = Math.abs(dx);
+      } else {
+        continue;
+      }
+
+      const score = primary + secondary * 2.4;
+      if (score < bestScore) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    focusTVElement(best);
   }
 
   // Exact 3-level Chromecast / Android TV Back-Button Hierarchy:
@@ -554,7 +726,7 @@
     return 'handled';
   }
 
-  // 10-foot D-pad spatial navigation (ArrowUp/Down/Left/Right + Backspace/Escape)
+  // 100% Deterministic Zone-Aware 10-foot D-pad Navigation
   function handleTVKeydown(e: KeyboardEvent) {
     if (playingItemId) return;
 
@@ -564,131 +736,296 @@
       return;
     }
 
-    if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
+    if (
+      e.key !== 'ArrowUp' &&
+      e.key !== 'ArrowDown' &&
+      e.key !== 'ArrowLeft' &&
+      e.key !== 'ArrowRight'
+    ) {
+      return;
+    }
+    const key = e.key;
     exitPromptVisible = false;
+    e.preventDefault();
 
     const active = document.activeElement as HTMLElement | null;
 
-    // Dedicated Expanded Details D-pad rules:
-    // 1. Up from top action row -> active Top Nav tab
-    // 2. Down from Top Nav -> Expanded Details top action row + scrollTop = 0
-    // 3. Left/Right inside horizontal Cast / Similar strips -> exact sibling nav + smooth horizontal scroll
-    if (expandedItem && !moreGenresOpen && !settingsOpen) {
-      if (e.key === 'ArrowUp' && active?.closest('[data-tv-expanded-top-row]')) {
-        e.preventDefault();
-        scrollExpandedToTop();
-        focusTopNav();
-        return;
-      }
-      if (e.key === 'ArrowDown' && active?.hasAttribute('data-tv-topbar')) {
-        e.preventDefault();
-        scrollExpandedToTop();
-        const primary =
-          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
-          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-top-action]') ||
-          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
-        primary?.focus({ preventScroll: true });
-        return;
-      }
-      const horizStrip = active?.closest<HTMLElement>('[data-tv-horiz-strip]');
-      if (horizStrip && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-        const items = Array.from(horizStrip.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
-          (el) => el.offsetParent !== null && !el.hasAttribute('disabled')
-        );
-        const idx = active ? items.indexOf(active) : -1;
-        if (idx >= 0) {
-          const nextIdx = e.key === 'ArrowRight' ? idx + 1 : idx - 1;
-          if (nextIdx >= 0 && nextIdx < items.length) {
-            e.preventDefault();
-            items[nextIdx].focus({ preventScroll: true });
-            scrollHorizStripToCenter(horizStrip, items[nextIdx]);
-          }
-          return;
-        }
-      }
-    }
-
-    const scope: Element | Document =
+    // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
+    const modalScope =
       document.querySelector('.tv-more-genres-modal') ||
-      document.querySelector('.tv-settings-drawer') ||
-      (expandedItem && !active?.hasAttribute('data-tv-topbar')
-        ? document.querySelector('.tv-right-pane')
-        : null) ||
-      document.querySelector('.tv-shell') ||
-      document;
-    const candidates = Array.from(scope.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter((el) => {
-      if (el.offsetParent === null || el.hasAttribute('disabled')) return false;
-      if (expandedItem && leftScrollEl?.contains(el)) return false;
-      return true;
-    });
-    if (candidates.length === 0) return;
-
-    if (!active || !candidates.includes(active)) {
-      e.preventDefault();
-      candidates[0].focus({ preventScroll: true });
-      if (leftScrollEl && leftScrollEl.contains(candidates[0])) {
-        smoothScrollContainerToCenter(leftScrollEl, candidates[0]);
-      }
+      document.querySelector('.tv-settings-drawer');
+    if (modalScope) {
+      spatialFallbackWithin(modalScope, active, key);
       return;
     }
 
-    e.preventDefault();
-    const aRect = active.getBoundingClientRect();
-    const ax = aRect.left + aRect.width / 2;
-    const ay = aRect.top + aRect.height / 2;
+    // 1. Top Nav Bar Zone (.tv-topbar: Home | TV | Movies | Discover | ⚙ Settings)
+    const topbar = document.querySelector<HTMLElement>('.tv-topbar');
+    if (topbar && active && topbar.contains(active)) {
+      const navItems = getFocusableIn(topbar);
+      const idx = navItems.indexOf(active);
+      if (key === 'ArrowRight') {
+        if (idx >= 0 && idx + 1 < navItems.length) {
+          focusTVElement(navItems[idx + 1]);
+        }
+        return;
+      }
+      if (key === 'ArrowLeft') {
+        if (idx > 0) {
+          focusTVElement(navItems[idx - 1]);
+        }
+        return;
+      }
+      if (key === 'ArrowUp') {
+        return;
+      }
+      // ArrowDown from Top Nav -> Expanded Details top row, Ready toast, or first content item
+      if (expandedItem) {
+        focusExpandedPrimary();
+        return;
+      }
+      const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+      if (toastFirst) {
+        focusTVElement(toastFirst);
+        return;
+      }
+      const zones = getLeftScrollZones();
+      const firstContent =
+        (zones.length > 0 ? getFocusableIn(zones[0])[0] : null) ||
+        getFocusableIn(leftScrollEl)[0] ||
+        null;
+      focusTVElement(firstContent);
+      return;
+    }
 
-    let best: HTMLElement | null = null;
-    let bestScore = Infinity;
+    // 2. Expanded Details Pane (.tv-right-pane when expanded)
+    if (expandedItem) {
+      const rightPane = document.querySelector<HTMLElement>('.tv-right-pane');
+      if (!rightPane || !active || !rightPane.contains(active)) {
+        focusExpandedPrimary();
+        return;
+      }
+      const groups = getExpandedGroups();
+      const group = groups.find((g) => g.contains(active)) || null;
+      if (!group) {
+        spatialFallbackWithin(rightPane, active, key);
+        return;
+      }
+      const gIdx = groups.indexOf(group);
+      const items = getFocusableIn(group);
+      const idx = items.indexOf(active);
+      const isVerticalList = group.classList.contains('expanded-episodes');
 
-    for (const el of candidates) {
-      if (el === active) continue;
-      const r = el.getBoundingClientRect();
-      const bx = r.left + r.width / 2;
-      const by = r.top + r.height / 2;
-      const dx = bx - ax;
-      const dy = by - ay;
-
-      let primary = 0;
-      let secondary = 0;
-      if (e.key === 'ArrowRight' && dx > 12) {
-        primary = dx;
-        secondary = Math.abs(dy);
-      } else if (e.key === 'ArrowLeft' && dx < -12) {
-        primary = -dx;
-        secondary = Math.abs(dy);
-      } else if (e.key === 'ArrowDown' && dy > 12) {
-        primary = dy;
-        secondary = Math.abs(dx);
-      } else if (e.key === 'ArrowUp' && dy < -12) {
-        primary = -dy;
-        secondary = Math.abs(dx);
-      } else {
-        continue;
+      if (key === 'ArrowLeft' || key === 'ArrowRight') {
+        if (!isVerticalList && idx >= 0) {
+          const nextIdx = key === 'ArrowRight' ? idx + 1 : idx - 1;
+          if (nextIdx >= 0 && nextIdx < items.length) {
+            focusTVElement(items[nextIdx]);
+          }
+        }
+        return;
       }
 
-      const score = primary + secondary * 2.4;
-      if (score < bestScore) {
-        bestScore = score;
-        best = el;
+      if (key === 'ArrowDown') {
+        if (isVerticalList && idx >= 0 && idx + 1 < items.length) {
+          focusTVElement(items[idx + 1]);
+          return;
+        }
+        if (gIdx + 1 < groups.length) {
+          focusTVElement(getFocusableIn(groups[gIdx + 1])[0] || null);
+        }
+        return;
+      }
+
+      if (key === 'ArrowUp') {
+        if (isVerticalList && idx > 0) {
+          focusTVElement(items[idx - 1]);
+          return;
+        }
+        if (gIdx > 0) {
+          const prevGroup = groups[gIdx - 1];
+          const prevItems = getFocusableIn(prevGroup);
+          const target = prevGroup.classList.contains('expanded-episodes')
+            ? prevItems[prevItems.length - 1]
+            : prevItems[0];
+          focusTVElement(target || null);
+        } else {
+          scrollExpandedToTop();
+          focusTVElement(getActiveTopNavEl());
+        }
+        return;
       }
     }
 
-    if (best) {
-      best.focus({ preventScroll: true });
-      if (best.closest('[data-tv-expanded-top-row]')) {
-        scrollExpandedToTop();
-      } else if (leftScrollEl && leftScrollEl.contains(best)) {
-        smoothScrollContainerToCenter(leftScrollEl, best);
-      } else {
-        const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
-        if (expScroll && expScroll.contains(best)) {
-          smoothScrollContainerToCenter(expScroll, best);
-        }
-        const targetStrip = best.closest<HTMLElement>('[data-tv-horiz-strip]');
-        if (targetStrip) {
-          scrollHorizStripToCenter(targetStrip, best);
-        }
+    // 3. Ready Toast Bar (.tv-toast)
+    const toast = active?.closest<HTMLElement>('.tv-toast');
+    if (toast && active) {
+      const items = getFocusableIn(toast);
+      const idx = items.indexOf(active);
+      if (key === 'ArrowRight') {
+        if (idx >= 0 && idx + 1 < items.length) focusTVElement(items[idx + 1]);
+        return;
       }
+      if (key === 'ArrowLeft') {
+        if (idx > 0) focusTVElement(items[idx - 1]);
+        return;
+      }
+      if (key === 'ArrowUp') {
+        focusTVElement(getActiveTopNavEl());
+        return;
+      }
+      if (key === 'ArrowDown') {
+        const zones = getLeftScrollZones();
+        focusTVElement((zones.length > 0 ? getFocusableIn(zones[0])[0] : null) || null);
+        return;
+      }
+    }
+
+    // 4. Poster Grid Zone (.cinema-grid inside .tv-left-scroll)
+    const grid = active?.closest<HTMLElement>('.cinema-grid');
+    if (grid && active) {
+      const tiles = getFocusableIn(grid);
+      const idx = tiles.indexOf(active);
+      if (idx < 0) return;
+      const cols = getGridColumnCount(grid, tiles);
+      const zones = getLeftScrollZones();
+      const zIdx = zones.indexOf(grid);
+
+      if (key === 'ArrowRight') {
+        if (idx + 1 < tiles.length) {
+          focusTVElement(tiles[idx + 1]);
+        } else if (zIdx >= 0 && zIdx + 1 < zones.length) {
+          const nextZone = zones[zIdx + 1];
+          if (nextZone.classList.contains('cinema-grid')) {
+            focusTVElement(getFocusableIn(nextZone)[0] || null);
+          }
+        }
+        return;
+      }
+
+      if (key === 'ArrowLeft') {
+        if (idx - 1 >= 0) {
+          focusTVElement(tiles[idx - 1]);
+        } else if (zIdx > 0) {
+          const prevZone = zones[zIdx - 1];
+          if (prevZone.classList.contains('cinema-grid')) {
+            const prevTiles = getFocusableIn(prevZone);
+            focusTVElement(prevTiles[prevTiles.length - 1] || null);
+          }
+        }
+        return;
+      }
+
+      if (key === 'ArrowDown') {
+        const curRow = Math.floor(idx / cols);
+        const lastRow = Math.floor((tiles.length - 1) / cols);
+        if (idx + cols < tiles.length) {
+          focusTVElement(tiles[idx + cols]);
+        } else if (curRow < lastRow && idx < tiles.length - 1) {
+          focusTVElement(tiles[tiles.length - 1]);
+        } else if (zIdx >= 0 && zIdx + 1 < zones.length) {
+          focusTVElement(getFocusableIn(zones[zIdx + 1])[0] || null);
+        }
+        return;
+      }
+
+      if (key === 'ArrowUp') {
+        if (idx - cols >= 0) {
+          focusTVElement(tiles[idx - cols]);
+        } else if (zIdx > 0) {
+          const prevZone = zones[zIdx - 1];
+          const prevItems = getFocusableIn(prevZone);
+          if (prevZone.classList.contains('cinema-grid')) {
+            const prevCols = getGridColumnCount(prevZone, prevItems);
+            const prevLastRowStart = Math.floor((prevItems.length - 1) / prevCols) * prevCols;
+            const col = idx % cols;
+            focusTVElement(prevItems[Math.min(prevLastRowStart + col, prevItems.length - 1)] || null);
+          } else {
+            const aRect = active.getBoundingClientRect();
+            const ax = aRect.left + aRect.width / 2;
+            focusTVElement(pickClosestInVisualBand(prevItems, ax, true));
+          }
+        } else {
+          const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+          focusTVElement(toastFirst || getActiveTopNavEl());
+        }
+        return;
+      }
+    }
+
+    // 5. Horizontal Chip / Filter / Genre Rows (.tv-filters, .tv-genre-row, [data-tv-row])
+    const horizRow = active?.closest<HTMLElement>('.tv-filters, .tv-genre-row, [data-tv-row]');
+    if (horizRow && active) {
+      const rowItems = getFocusableIn(horizRow);
+      const idx = rowItems.indexOf(active);
+      if (idx < 0) return;
+
+      if (key === 'ArrowRight') {
+        if (idx + 1 < rowItems.length) {
+          focusTVElement(rowItems[idx + 1]);
+        }
+        return;
+      }
+
+      if (key === 'ArrowLeft') {
+        if (idx - 1 >= 0) {
+          focusTVElement(rowItems[idx - 1]);
+        }
+        return;
+      }
+
+      const zones = getLeftScrollZones();
+      const zIdx = zones.indexOf(horizRow);
+      const aRect = active.getBoundingClientRect();
+      const ax = aRect.left + aRect.width / 2;
+
+      if (key === 'ArrowDown') {
+        const wrappedDown = pickWrappedRowNeighbor(rowItems, active, 'down');
+        if (wrappedDown) {
+          focusTVElement(wrappedDown);
+          return;
+        }
+        if (zIdx >= 0 && zIdx + 1 < zones.length) {
+          const nextZone = zones[zIdx + 1];
+          const nextItems = getFocusableIn(nextZone);
+          if (nextZone.classList.contains('cinema-grid')) {
+            focusTVElement(nextItems[0] || null);
+          } else {
+            focusTVElement(pickClosestInVisualBand(nextItems, ax, false));
+          }
+        }
+        return;
+      }
+
+      if (key === 'ArrowUp') {
+        const wrappedUp = pickWrappedRowNeighbor(rowItems, active, 'up');
+        if (wrappedUp) {
+          focusTVElement(wrappedUp);
+          return;
+        }
+        if (zIdx > 0) {
+          const prevZone = zones[zIdx - 1];
+          const prevItems = getFocusableIn(prevZone);
+          focusTVElement(pickClosestInVisualBand(prevItems, ax, true));
+        } else {
+          const toastFirst = getFocusableIn(document.querySelector('.tv-toast'))[0];
+          focusTVElement(toastFirst || getActiveTopNavEl());
+        }
+        return;
+      }
+    }
+
+    // 6. No active zone yet (e.g. initial load / pairing screen / body focus)
+    if (!paired) {
+      spatialFallbackWithin(document.querySelector('.tv-shell') || document, active, key);
+      return;
+    }
+    if (key === 'ArrowDown') {
+      const zones = getLeftScrollZones();
+      const first = (zones.length > 0 ? getFocusableIn(zones[0])[0] : null) || getActiveTopNavEl();
+      focusTVElement(first);
+    } else {
+      focusTVElement(getActiveTopNavEl());
     }
   }
 
@@ -1106,7 +1443,7 @@
             </section>
           {:else if activeTab === 'discover'}
             <section class="tv-section">
-              <div style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.65rem;">
+              <div class="tv-filters" style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;margin-bottom:0.65rem;">
                 <button
                   type="button"
                   class="tv-btn"
@@ -1160,7 +1497,7 @@
               </div>
 
               {#if discoverProviders.length > 0}
-                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
+                <div class="tv-filters" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.6rem;">
                   <button
                     type="button"
                     class="tv-chip"
@@ -1192,7 +1529,7 @@
 
               <!-- Unified Genre Chip Row: All + Quick Genres + More ▾ (remaining TMDB genres only, ZERO "YOUR GENRES:" label) -->
               {#if quickTVGenres.length > 0 || remainingTVGenres.length > 0}
-                <div style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;align-items:center;" role="group" aria-label="Filter by genre">
+                <div class="tv-genre-row" style="display:flex;flex-wrap:wrap;gap:0.4rem;margin-bottom:0.75rem;align-items:center;" role="group" aria-label="Filter by genre">
                   <button
                     type="button"
                     class="tv-chip"
