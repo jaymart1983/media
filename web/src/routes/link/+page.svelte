@@ -115,6 +115,12 @@
     }
   }
 
+  function formatPairCodeInput(raw: string): string {
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (clean.length > 3) return `${clean.slice(0, 3)}-${clean.slice(3)}`;
+    return clean;
+  }
+
   async function approveTVPair(e: SubmitEvent) {
     e.preventDefault();
     pairBusy = true;
@@ -325,10 +331,17 @@
             class="mwap-input"
             required
             maxlength={7}
-            placeholder="ABC-DEF"
-            bind:value={pairCodeInput}
-            style="font-size:1.25rem;letter-spacing:0.2em;text-transform:uppercase;font-weight:700;"
+            spellcheck={false}
             autocomplete="off"
+            autocapitalize="characters"
+            placeholder="ABC-DEF"
+            value={pairCodeInput}
+            oninput={(e) => {
+              const formatted = formatPairCodeInput((e.currentTarget as HTMLInputElement).value);
+              pairCodeInput = formatted;
+              (e.currentTarget as HTMLInputElement).value = formatted;
+            }}
+            style="font-size:1.25rem;letter-spacing:0.2em;text-transform:uppercase;font-weight:700;"
           />
         </div>
         <div style="display:flex;flex-direction:column;gap:0.3rem;">

@@ -168,12 +168,31 @@
       ''
   );
 
+  function handleModalKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    }
+  }
+
   $effect(() => {
     void loadRichDetails(candidate);
   });
 </script>
 
-<div class="detail-backdrop" role="dialog" aria-modal="true" aria-label={candidate.title}>
+<svelte:window onkeydown={handleModalKeydown} />
+
+<!-- svelte-ignore a11y_click_events_have_key_events -->
+<div
+  class="detail-backdrop"
+  role="dialog"
+  aria-modal="true"
+  aria-label={candidate.title}
+  tabindex={-1}
+  onclick={(e) => {
+    if (e.target === e.currentTarget) onClose();
+  }}
+>
   <div class="detail-sheet">
     <div class="detail-hero">
       {#if trailerPlaying && trailerUrl}
@@ -193,14 +212,6 @@
         />
       {/if}
       <div class="detail-hero-fade"></div>
-      <button
-        type="button"
-        class="detail-close-btn"
-        data-tv-focusable
-        onclick={onClose}
-      >
-        ✕ Close
-      </button>
     </div>
 
     <div class="detail-content">
@@ -442,22 +453,6 @@
     pointer-events: none;
   }
 
-  .detail-close-btn {
-    position: absolute;
-    top: 0.9rem;
-    right: 0.9rem;
-    background: rgba(2, 6, 23, 0.82);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.4);
-    border-radius: 10px;
-    padding: 0.42rem 0.8rem;
-    font: inherit;
-    font-size: 0.84rem;
-    font-weight: 700;
-    cursor: pointer;
-  }
-
-  .detail-close-btn:focus-visible,
   .ep-row-btn:focus-visible,
   .similar-card:focus-visible {
     outline: 2px solid #38bdf8;
