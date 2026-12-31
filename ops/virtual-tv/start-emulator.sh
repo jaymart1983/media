@@ -8,7 +8,18 @@ EMU_WIDTH="${EMU_WIDTH:-1920}"
 EMU_HEIGHT="${EMU_HEIGHT:-1080}"
 EMU_DPI="${EMU_DPI:-320}"
 
-mkdir -p /root/.android/avd
+mkdir -p /root/.android/avd /root/.android/avd/adb-keys
+
+# Persist ADB keypair across container recreates & pre-generate BEFORE emulator boots so
+# the Android TV emulator auto-authorizes our ADB key with zero prompts!
+export ADB_VENDOR_KEYS=/root/.android/avd/adb-keys
+if [ ! -f /root/.android/avd/adb-keys/adbkey ]; then
+  adb keygen /root/.android/avd/adb-keys/adbkey
+fi
+cp -f /root/.android/avd/adb-keys/adbkey /root/.android/adbkey
+cp -f /root/.android/avd/adb-keys/adbkey.pub /root/.android/adbkey.pub
+chmod 600 /root/.android/adbkey /root/.android/avd/adb-keys/adbkey
+adb start-server || true
 
 # Create persistent Android TV 1080p AVD if it does not yet exist
 if [ ! -d "/root/.android/avd/${AVD_NAME}.avd" ]; then
