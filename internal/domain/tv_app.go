@@ -171,57 +171,189 @@ func (s *Service) mintSignedAPKDownloadToken(codeID string, ttl time.Duration) s
 	return base64.RawURLEncoding.EncodeToString([]byte(payload)) + "." + sig
 }
 
-func (s *Service) verifySignedAPKDownloadToken(token string) bool {
+type tvProvisionClaim struct {
+	CodeID      string
+	Code        string
+	CodeHash    string
+	ClaimSecret string
+	UserID      string
+	DeviceName  string
+	ServerURL   string
+	ExpiresAt   time.Time
+	Used        bool
+}
+
+type tvProvisionStore struct {
+	mu       sync.Mutex
+	byCodeID map[string]*tvProvisionClaim
+	byHash   map[string]*tvProvisionClaim
+	bySecret map[string]*tvProvisionClaim
+}
+
+func newTVProvisionStore() *tvProvisionStore {
+	return &tvProvisionStore{
+		byCodeID: make(map[string]*tvProvisionClaim),
+		byHash:   make(map[string]*tvProvisionClaim),
+		bySecret: make(map[string]*tvProvisionClaim),
+	}
+}
+
+func (p *tvProvisionStore) put(c *tvProvisionClaim) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now().UTC()
+	for id, old := range p.byCodeID {
+		if now.After(old.ExpiresAt) || old.Used {
+			delete(p.byCodeID, id)
+			delete(p.byHash, old.CodeHash)
+			delete(p.bySecret, old.ClaimSecret)
+		}
+	}
+	cp := *c
+	p.byCodeID[cp.CodeID] = &cp
+	if cp.CodeHash != "" {
+		p.byHash[cp.CodeHash] = &cp
+	}
+	if cp.ClaimSecret != "" {
+		p.bySecret[cp.ClaimSecret] = &cp
+	}
+}
+
+func (p *tvProvisionStore) getByCodeID(codeID string) (*tvProvisionClaim, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c, ok := p.byCodeID[codeID]
+	if !ok || c.Used || time.Now().UTC().After(c.ExpiresAt) {
+		return nil, false
+	}
+	cp := *c
+	return &cp, true
+}
+
+func (p *tvProvisionStore) revokeByCodeID(codeID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c, ok := p.byCodeID[codeID]; ok {
+		c.Used = true
+		delete(p.byCodeID, codeID)
+		delete(p.byHash, c.CodeHash)
+		delete(p.bySecret, c.ClaimSecret)
+	}
+}
+
+func (p *tvProvisionStore) consume(code, claimSecret string) (*tvProvisionClaim, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now().UTC()
+	var c *tvProvisionClaim
+	if strings.TrimSpace(claimSecret) != "" {
+		if hit, ok := p.bySecret[strings.TrimSpace(claimSecret)]; ok {
+			if strings.TrimSpace(code) == "" || subtle.ConstantTimeCompare([]byte(hit.Code), []byte(strings.TrimSpace(code))) == 1 {
+				c = hit
+			}
+		}
+	} else if strings.TrimSpace(code) != "" {
+		if hit, ok := p.byHash[hashAppDownloadCode(code)]; ok {
+			c = hit
+		}
+	}
+	if c == nil || c.Used || now.After(c.ExpiresAt) {
+		return nil, false
+	}
+	c.Used = true
+	cp := *c
+	delete(p.byCodeID, c.CodeID)
+	delete(p.byHash, c.CodeHash)
+	delete(p.bySecret, c.ClaimSecret)
+	return &cp, true
+}
+
+func (s *Service) publicBaseURL(r *http.Request) string {
+	for _, envKey := range []string{"MEDIA_PUBLIC_URL", "PUBLIC_BASE_URL"} {
+		if v := strings.TrimRight(strings.TrimSpace(os.Getenv(envKey)), "/"); v != "" {
+			return v
+		}
+	}
+	if r == nil {
+		return ""
+	}
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = strings.TrimSpace(r.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if proto == "" {
+		if r.TLS != nil || (!strings.HasPrefix(host, "localhost") && !strings.HasPrefix(host, "127.0.0.1")) {
+			proto = "https"
+		} else {
+			proto = "http"
+		}
+	}
+	return proto + "://" + host
+}
+
+func (s *Service) parseSignedAPKDownloadToken(token string) (string, bool) {
 	tok := strings.TrimSpace(token)
 	if tok == "" {
-		return false
+		return "", false
 	}
 	// 1. Try AEAD SecretBox token if present
 	if !strings.Contains(tok, ".") && s.resolver != nil && s.resolver.box != nil {
 		rawEnc, err := base64.RawURLEncoding.DecodeString(tok)
 		if err != nil {
-			return false
+			return "", false
 		}
 		plain, err := s.resolver.box.Decrypt(string(rawEnc))
 		if err != nil || !strings.HasPrefix(plain, "apk-dl-v1:") {
-			return false
+			return "", false
 		}
 		fields := strings.Split(strings.TrimPrefix(plain, "apk-dl-v1:"), ".")
 		if len(fields) != 2 {
-			return false
+			return "", false
 		}
 		expUnix, err := strconv.ParseInt(fields[1], 10, 64)
-		return err == nil && time.Now().UTC().Unix() <= expUnix
+		if err != nil || time.Now().UTC().Unix() > expUnix {
+			return "", false
+		}
+		return fields[0], true
 	}
 
 	// 2. Fallback HMAC-SHA256 signed token
 	parts := strings.Split(tok, ".")
 	if len(parts) != 2 {
-		return false
+		return "", false
 	}
 	rawPayload, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return false
+		return "", false
 	}
 	gotSig, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return false
+		return "", false
 	}
 	mac := hmac.New(sha256.New, s.signingKeyBytes())
 	_, _ = mac.Write([]byte("apk-dl-v1:" + string(rawPayload)))
 	wantSig := mac.Sum(nil)
 	if subtle.ConstantTimeCompare(gotSig, wantSig) != 1 {
-		return false
+		return "", false
 	}
 	fields := strings.Split(string(rawPayload), ".")
 	if len(fields) != 2 {
-		return false
+		return "", false
 	}
 	expUnix, err := strconv.ParseInt(fields[1], 10, 64)
-	if err != nil {
-		return false
+	if err != nil || time.Now().UTC().Unix() > expUnix {
+		return "", false
 	}
-	return time.Now().UTC().Unix() <= expUnix
+	return fields[0], true
+}
+
+func (s *Service) verifySignedAPKDownloadToken(token string) bool {
+	_, ok := s.parseSignedAPKDownloadToken(token)
+	return ok
 }
 
 func (s *Service) registerTVAppRoutes(
@@ -461,13 +593,29 @@ func (s *Service) serveAPKFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleCreateAppDownloadCode(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DeviceName string `json:"device_name"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	devName := strings.TrimSpace(in.DeviceName)
+	if devName == "" {
+		devName = "Living Room TV"
+	}
+
 	code, err := generate4DigitCode()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to generate code")
 		return
 	}
+	claimSecret, err := generateRandomToken("clm_", 20)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to mint claim secret")
+		return
+	}
+
+	uid := userIDFromReq(r)
 	rec := &TVAppDownloadCode{
-		UserID:    userIDFromReq(r),
+		UserID:    uid,
 		CodeHash:  hashAppDownloadCode(code),
 		Status:    "active",
 		ExpiresAt: time.Now().UTC().Add(appDownloadCodeTTL),
@@ -476,9 +624,22 @@ func (s *Service) handleCreateAppDownloadCode(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.provisionClaims != nil {
+		s.provisionClaims.put(&tvProvisionClaim{
+			CodeID:      rec.ID,
+			Code:        code,
+			CodeHash:    rec.CodeHash,
+			ClaimSecret: claimSecret,
+			UserID:      uid,
+			DeviceName:  devName,
+			ServerURL:   s.publicBaseURL(r),
+			ExpiresAt:   time.Now().UTC().Add(30 * time.Minute),
+		})
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":            rec.ID,
 		"code":          code,
+		"device_name":   devName,
 		"expires_at":    rec.ExpiresAt,
 		"download_page": "/app",
 	})
@@ -494,13 +655,17 @@ func (s *Service) handleListAppDownloadCodes(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Service) handleRevokeAppDownloadCode(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.RevokeTVAppDownloadCode(r.Context(), r.PathValue("id"), userIDFromReq(r)); err != nil {
+	codeID := r.PathValue("id")
+	if err := s.store.RevokeTVAppDownloadCode(r.Context(), codeID, userIDFromReq(r)); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "download code not found")
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if s.provisionClaims != nil {
+		s.provisionClaims.revokeByCodeID(codeID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -566,9 +731,41 @@ func (s *Service) handleRedeemAppDownloadCode(w http.ResponseWriter, r *http.Req
 
 func (s *Service) handleSignedAPKDownload(w http.ResponseWriter, r *http.Request) {
 	tok := strings.TrimSpace(r.URL.Query().Get("token"))
-	if !s.verifySignedAPKDownloadToken(tok) {
+	codeID, ok := s.parseSignedAPKDownloadToken(tok)
+	if !ok {
 		writeJSONError(w, http.StatusForbidden, "Download link is invalid or expired. Generate a new 4-digit code on /link.")
 		return
+	}
+	apkPath, err := s.ensureCachedAPK(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "TV APK is not yet published or reachable: "+err.Error())
+		return
+	}
+	// If an active provisioning claim exists for this 4-digit code, stamp the server URL +
+	// approved link code right into the APK Signing Block (preserving v2/v3 signature!) so
+	// the TV app connects and links automatically on first launch.
+	if s.provisionClaims != nil {
+		if claim, found := s.provisionClaims.getByCodeID(codeID); found {
+			serverURL := claim.ServerURL
+			if serverURL == "" {
+				serverURL = s.publicBaseURL(r)
+			}
+			if serverURL != "" {
+				if stamped, stampErr := StampAPKFileProvisioning(apkPath, APKProvisionPayload{
+					ServerURL:   serverURL,
+					LinkCode:    claim.Code,
+					ClaimSecret: claim.ClaimSecret,
+					DeviceName:  claim.DeviceName,
+				}); stampErr == nil {
+					w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+					w.Header().Set("Content-Disposition", `attachment; filename="media-tv-latest.apk"`)
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Content-Length", strconv.Itoa(len(stamped)))
+					_, _ = w.Write(stamped)
+					return
+				}
+			}
+		}
 	}
 	s.serveAPKFile(w, r)
 }

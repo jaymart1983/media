@@ -93,9 +93,10 @@ func (s *Service) requireMediaOrTVAuth(next http.HandlerFunc) http.Handler {
 }
 
 func (s *Service) registerTVPairingRoutes(mux *http.ServeMux, reqAuth func(http.HandlerFunc) http.Handler) {
-	// Unauthenticated 10-foot TV pairing start & poll endpoints
+	// Unauthenticated 10-foot TV pairing start, poll & unified 4-digit claim endpoints
 	mux.HandleFunc("POST /api/tv/pair/start", s.handleTVPairStart)
 	mux.HandleFunc("GET /api/tv/pair/poll", s.handleTVPairPoll)
+	mux.HandleFunc("POST /api/tv/pair/claim", s.handleTVPairClaim)
 
 	// Authenticated phone/browser approval & device management
 	mux.Handle("POST /api/tv/pair/approve", reqAuth(s.handleTVPairApprove))
@@ -190,6 +191,106 @@ func (s *Service) handleTVPairPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"status": pc.Status})
+}
+
+// handleTVPairClaim redeems a unified 4-digit code (either automatically from a stamped APK's
+// embedded claim_secret on first launch, or entered directly by the user on /tv) and issues a
+// paired TV device token immediately.
+func (s *Service) handleTVPairClaim(w http.ResponseWriter, r *http.Request) {
+	ip := clientIPFromReq(r)
+	now := time.Now().UTC()
+	if blocked, retrySec := s.appLimiter.isBlocked(ip, now); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+		writeJSONError(w, http.StatusTooManyRequests, "Too many failed attempts. Please wait and generate a new 4-digit code on /link.")
+		return
+	}
+
+	var in struct {
+		Code        string `json:"code"`
+		ClaimSecret string `json:"claim_secret"`
+		DeviceName  string `json:"device_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid claim payload")
+		return
+	}
+	digits := strings.TrimSpace(in.Code)
+	secret := strings.TrimSpace(in.ClaimSecret)
+	if secret == "" && len(digits) != 4 {
+		s.appLimiter.recordFailure(ip, now)
+		writeJSONError(w, http.StatusBadRequest, "enter the 4-digit code generated on /link")
+		return
+	}
+
+	var (
+		claim *tvProvisionClaim
+		ok    bool
+	)
+	if s.provisionClaims != nil {
+		claim, ok = s.provisionClaims.consume(digits, secret)
+	}
+	if !ok {
+		// Fallback: if the server restarted after the 4-digit code was created on /link, check active DB code
+		if secret == "" && len(digits) == 4 {
+			if rec, err := s.store.GetActiveTVAppDownloadCodeByHash(r.Context(), hashAppDownloadCode(digits)); err == nil && rec != nil {
+				usedAt := now
+				rec.Status = "used"
+				rec.UsedAt = &usedAt
+				_ = s.store.UpdateTVAppDownloadCode(r.Context(), rec)
+				claim = &tvProvisionClaim{
+					CodeID:     rec.ID,
+					Code:       digits,
+					UserID:     rec.UserID,
+					DeviceName: "Living Room TV",
+				}
+				ok = true
+			}
+		}
+	}
+	if !ok || claim == nil {
+		s.appLimiter.recordFailure(ip, now)
+		writeJSONError(w, http.StatusUnauthorized, "Invalid, expired, or already used 4-digit code. Generate a fresh code on /link.")
+		return
+	}
+	// Mark matching DB download code as used too if it wasn't already used via /app download
+	if secret == "" && claim.CodeHash != "" {
+		if rec, err := s.store.GetActiveTVAppDownloadCodeByHash(r.Context(), claim.CodeHash); err == nil && rec != nil {
+			usedAt := now
+			rec.Status = "used"
+			rec.UsedAt = &usedAt
+			_ = s.store.UpdateTVAppDownloadCode(r.Context(), rec)
+		}
+	}
+	s.appLimiter.clearIP(ip)
+
+	rawTok, err := generateRandomToken("media_tv_", 32)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "failed to mint TV token")
+		return
+	}
+	devName := strings.TrimSpace(in.DeviceName)
+	if devName == "" {
+		devName = claim.DeviceName
+	}
+	if devName == "" {
+		devName = "Living Room TV"
+	}
+	dev := &TVDevice{
+		UserID:     claim.UserID,
+		DeviceName: devName,
+		TokenHash:  hashTVToken(rawTok),
+	}
+	if err := s.store.CreateTVDevice(r.Context(), dev); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"device_token": rawTok,
+		"device_name":  dev.DeviceName,
+		"device":       dev,
+	})
 }
 
 func (s *Service) handleTVPairApprove(w http.ResponseWriter, r *http.Request) {

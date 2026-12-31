@@ -11,6 +11,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -32,6 +33,12 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class MainActivity : AppCompatActivity() {
 
@@ -77,12 +84,149 @@ class MainActivity : AppCompatActivity() {
             launchTVMode(normalized)
         }
 
-        val savedUrl = prefs.getString(KEY_SERVER_URL, null)
-        if (savedUrl.isNullOrBlank()) {
+        val embedded = readEmbeddedProvisioning()
+        var savedUrl = prefs.getString(KEY_SERVER_URL, null)
+        val savedToken = prefs.getString(KEY_TV_TOKEN, "").orEmpty()
+
+        if (savedUrl.isNullOrBlank() && embedded != null && embedded.serverUrl.isNotBlank()) {
+            val normalizedEmbedded = normalizeServerUrl(embedded.serverUrl)
+            if (normalizedEmbedded != null) {
+                savedUrl = normalizedEmbedded
+                prefs.edit().putString(KEY_SERVER_URL, normalizedEmbedded).apply()
+            }
+        }
+
+        val needsAutoClaim =
+            !savedUrl.isNullOrBlank() &&
+                savedToken.isBlank() &&
+                embedded != null &&
+                embedded.claimSecret.isNotBlank() &&
+                prefs.getString(KEY_CLAIMED_SECRET, "") != embedded.claimSecret
+
+        if (needsAutoClaim && embedded != null && !savedUrl.isNullOrBlank()) {
+            val targetUrl = savedUrl
+            claimEmbeddedProvisioningAndLaunch(targetUrl, embedded)
+        } else if (savedUrl.isNullOrBlank()) {
             showSetupScreen("")
         } else {
             launchTVMode(savedUrl)
         }
+    }
+
+    private data class EmbeddedProvision(
+        val serverUrl: String,
+        val linkCode: String,
+        val claimSecret: String,
+        val deviceName: String
+    )
+
+    private fun readEmbeddedProvisioning(): EmbeddedProvision? {
+        return try {
+            val apkPath = applicationInfo?.sourceDir ?: return null
+            val file = File(apkPath)
+            if (!file.exists() || file.length() < 64) return null
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLen = raf.length()
+                val searchWindow = minOf(fileLen, 65557L).toInt()
+                val tail = ByteArray(searchWindow)
+                raf.seek(fileLen - searchWindow)
+                raf.readFully(tail)
+
+                var cdOffset = -1L
+                for (i in (searchWindow - 22) downTo 0) {
+                    if (tail[i] == 0x50.toByte() &&
+                        tail[i + 1] == 0x4b.toByte() &&
+                        tail[i + 2] == 0x05.toByte() &&
+                        tail[i + 3] == 0x06.toByte()
+                    ) {
+                        val bb = ByteBuffer.wrap(tail, i, 22).order(ByteOrder.LITTLE_ENDIAN)
+                        val commentLen = bb.getShort(20).toInt() and 0xffff
+                        if (i + 22 + commentLen == searchWindow) {
+                            cdOffset = bb.getInt(16).toLong() and 0xffffffffL
+                            break
+                        }
+                    }
+                }
+                if (cdOffset < 32L || cdOffset >= fileLen) return null
+
+                val footer = ByteArray(24)
+                raf.seek(cdOffset - 24L)
+                raf.readFully(footer)
+                val magic = String(footer, 8, 16, Charsets.US_ASCII)
+                if (magic != "APK Sig Block 42") return null
+
+                val sizeOfBlock = ByteBuffer.wrap(footer, 0, 8).order(ByteOrder.LITTLE_ENDIAN).long
+                if (sizeOfBlock < 24L || sizeOfBlock > cdOffset - 8L || sizeOfBlock > 16L * 1024L * 1024L) {
+                    return null
+                }
+                val pairsLen = (sizeOfBlock - 24L).toInt()
+                val blockStart = cdOffset - sizeOfBlock - 8L
+                val pairs = ByteArray(pairsLen)
+                raf.seek(blockStart + 8L)
+                raf.readFully(pairs)
+
+                var pos = 0
+                while (pos + 12 <= pairsLen) {
+                    val hdr = ByteBuffer.wrap(pairs, pos, 12).order(ByteOrder.LITTLE_ENDIAN)
+                    val pairLen = hdr.getLong(0)
+                    val pairId = hdr.getInt(8)
+                    if (pairLen < 4L || pos + 8L + pairLen > pairsLen.toLong()) break
+                    val valLen = (pairLen - 4L).toInt()
+                    if (pairId == APK_PROVISION_BLOCK_ID && valLen > 0) {
+                        val rawJson = String(pairs, pos + 12, valLen, Charsets.UTF_8)
+                        val obj = JSONObject(rawJson)
+                        return EmbeddedProvision(
+                            serverUrl = obj.optString("server_url", "").trim(),
+                            linkCode = obj.optString("link_code", "").trim(),
+                            claimSecret = obj.optString("claim_secret", "").trim(),
+                            deviceName = obj.optString("device_name", "").trim()
+                        )
+                    }
+                    pos += 8 + pairLen.toInt()
+                }
+                null
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun claimEmbeddedProvisioningAndLaunch(serverUrl: String, prov: EmbeddedProvision) {
+        Thread {
+            try {
+                val url = URL("$serverUrl/api/tv/pair/claim")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                val body = JSONObject().apply {
+                    put("code", prov.linkCode)
+                    put("claim_secret", prov.claimSecret)
+                    put("device_name", prov.deviceName.ifBlank { Build.MODEL ?: "Google TV" })
+                }.toString()
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode in 200..299) {
+                    val respText = conn.inputStream.bufferedReader().use { it.readText() }
+                    val respObj = JSONObject(respText)
+                    val token = respObj.optString("device_token", "").trim()
+                    if (token.isNotBlank()) {
+                        prefs.edit()
+                            .putString(KEY_TV_TOKEN, token)
+                            .putString(KEY_CLAIMED_SECRET, prov.claimSecret)
+                            .apply()
+                    }
+                }
+                conn.disconnect()
+            } catch (_: Throwable) {
+                // Fall back to launching /tv even if offline
+            }
+            runOnUiThread {
+                launchTVMode(serverUrl)
+            }
+        }.start()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -494,6 +638,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getProvisionedToken(): String {
+            return prefs.getString(KEY_TV_TOKEN, "").orEmpty().trim()
+        }
+
+        @JavascriptInterface
         fun onPaired(tvToken: String) {
             val clean = tvToken.trim()
             if (clean.isEmpty()) return
@@ -561,6 +710,8 @@ class MainActivity : AppCompatActivity() {
         private const val PREFS_NAME = "media_tv_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_TV_TOKEN = "tv_device_token"
+        private const val KEY_CLAIMED_SECRET = "claimed_provision_secret"
+        private const val APK_PROVISION_BLOCK_ID = 0x4d454449
         private const val APPS_CACHE_TTL_MS = 60_000L
 
         private val PREFERRED_PACKAGES = listOf(

@@ -138,9 +138,9 @@
 
     {#if downloadUrl}
       <div class="app-success-box">
-        <strong style="color:#4ade80;font-size:1.15rem;">Code verified! Starting download…</strong>
+        <strong style="color:#4ade80;font-size:1.15rem;">Code verified! Starting auto-linked download…</strong>
         <p style="margin:0;color:#cbd5e1;font-size:0.95rem;">
-          If the download does not start automatically in Downloader or your TV browser, click below:
+          Your server URL &amp; link code are embedded inside this APK — once installed, open Media and it will connect automatically. If the download did not start, click below:
         </p>
         <a href={downloadUrl} download={filename} class="app-btn app-btn-primary" data-app-focusable>
           ⬇ Download {filename}

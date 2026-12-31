@@ -41,6 +41,7 @@
   }
 
   interface MediaTVBridgeAPI {
+    getProvisionedToken?: () => string;
     onPaired?: (t: string) => void;
     checkForUpdate?: () => void;
     openServerSettings?: () => void;
@@ -105,12 +106,15 @@
   let paired = $state(false);
   let checkingAuth = $state(true);
 
-  // Pairing flow state
+  // Pairing / 4-digit Link Code state
   let pairCode = $state('');
   let pollSecret = $state('');
   let pairStatus = $state<'idle' | 'pending' | 'expired' | 'error'>('idle');
   let pairOrigin = $state('');
   let pairError = $state('');
+  let claimDigits = $state('');
+  let claimBusy = $state(false);
+  const claimKeypad = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Clear', '0', '⌫'];
 
   // Active 4-tab 10-foot Cinema UI state (ZERO admin controls, ZERO brand logo clutter)
   let activeTab = $state<TVTab>('home');
@@ -1349,6 +1353,57 @@
     });
   }
 
+  async function submit4DigitLinkCode() {
+    if (claimBusy || claimDigits.length !== 4) return;
+    claimBusy = true;
+    pairError = '';
+    try {
+      const res = await fetch('/api/tv/pair/claim', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: claimDigits,
+          device_name: 'Living Room TV'
+        })
+      });
+      const data = (await res.json()) as { ok?: boolean; device_token?: string; error?: string };
+      if (!res.ok || !data.device_token) {
+        pairError = data.error || `HTTP ${res.status}`;
+        claimDigits = '';
+        return;
+      }
+      tvToken = data.device_token;
+      localStorage.setItem(TV_TOKEN_STORAGE_KEY, tvToken);
+      notifyNativeBridgePaired(tvToken);
+      paired = true;
+      connectTVStream();
+      await loadAllTabs();
+    } catch {
+      pairError = 'Network error linking TV. Try again.';
+      claimDigits = '';
+    } finally {
+      claimBusy = false;
+    }
+  }
+
+  function pressClaimKey(k: string) {
+    pairError = '';
+    if (k === 'Clear') {
+      claimDigits = '';
+      return;
+    }
+    if (k === '⌫') {
+      claimDigits = claimDigits.slice(0, -1);
+      return;
+    }
+    if (claimDigits.length < 4 && /^[0-9]$/.test(k)) {
+      claimDigits = claimDigits + k;
+      if (claimDigits.length === 4) {
+        void submit4DigitLinkCode();
+      }
+    }
+  }
+
   function unpairTV() {
     settingsOpen = false;
     stopPolling();
@@ -1357,9 +1412,10 @@
       sseSource = null;
     }
     tvToken = '';
+    claimDigits = '';
+    pairError = '';
     localStorage.removeItem(TV_TOKEN_STORAGE_KEY);
     paired = false;
-    void startPairing();
   }
 
   function hydrateSnapshotFromCache() {
@@ -2521,7 +2577,14 @@
     } catch {
       // ignore
     }
-    const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
+    let saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
+    if (!saved) {
+      const provisioned = getTVBridge()?.getProvisionedToken?.() || '';
+      if (provisioned) {
+        saved = provisioned;
+        localStorage.setItem(TV_TOKEN_STORAGE_KEY, provisioned);
+      }
+    }
     tvToken = saved;
 
     try {
@@ -2543,7 +2606,9 @@
       tvToken = '';
     }
     checkingAuth = false;
-    await startPairing();
+    queueMicrotask(() => {
+      document.querySelector<HTMLElement>('.tv-claim-keypad [data-tv-focusable]')?.focus();
+    });
   }
 
   $effect(() => {
@@ -2594,23 +2659,32 @@
     </div>
   {:else if !paired}
     <div class="tv-center-panel">
-      <h1 style="margin:0;font-size:2.2rem;">Pair this TV</h1>
-      <p style="margin:0;font-size:1.15rem;color:#cbd5e1;max-width:600px;text-align:center;">
-        On your phone or computer, open <strong style="color:#a78bfa;">{pairOrigin}/link</strong> and enter this 6-character code:
+      <h1 style="margin:0;font-size:2rem;">Link this TV</h1>
+      <p style="margin:0;font-size:1.05rem;color:#cbd5e1;max-width:560px;text-align:center;">
+        Open <strong style="color:#a78bfa;">{pairOrigin}/link</strong> on your phone or computer, generate a <strong>4-digit code</strong>, and enter it below:
       </p>
 
-      {#if pairCode}
-        <div class="tv-pair-code">{formattedPairCode()}</div>
+      <div class="tv-pair-code" aria-label="4-digit link code">
+        {claimDigits.padEnd(4, '•').split('').join(' ')}
+      </div>
+
+      {#if pairError}
+        <p style="margin:0;color:#fca5a5;font-size:0.95rem;">{pairError}</p>
       {/if}
 
-      {#if pairStatus === 'expired' || pairStatus === 'error'}
-        <p style="color:#fca5a5;">{pairError || 'Code expired. Generate a fresh code below.'}</p>
-        <button type="button" class="tv-btn tv-btn-primary" data-tv-focusable onclick={() => void startPairing()}>
-          Generate New Code
-        </button>
-      {:else}
-        <p style="color:#94a3b8;font-size:0.98rem;">Waiting for approval from your phone or browser…</p>
-      {/if}
+      <div class="tv-claim-keypad" role="group" aria-label="4-digit link keypad">
+        {#each claimKeypad as k (k)}
+          <button
+            type="button"
+            class="tv-btn tv-claim-key"
+            disabled={claimBusy}
+            data-tv-focusable
+            onclick={() => pressClaimKey(k)}
+          >
+            {k}
+          </button>
+        {/each}
+      </div>
     </div>
   {:else}
     <!-- Flush, Flat, Sharp Top Bar: Search | Home | TV | Movies | Discover + Far-Right Settings Gear -->
@@ -4461,14 +4535,27 @@
   }
 
   .tv-pair-code {
-    font-size: clamp(2.8rem, 7vw, 4.8rem);
+    font-size: clamp(2.4rem, 6vw, 3.6rem);
     font-weight: 800;
     letter-spacing: 0.22em;
-    padding: 1rem 2.2rem;
-    border-radius: 20px;
+    padding: 0.65rem 1.8rem;
+    border-radius: 16px;
     background: var(--tv-accent-soft, #2e1065);
     border: 2px solid var(--tv-accent, #7c3aed);
     color: #fff;
+  }
+
+  .tv-claim-keypad {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(76px, 92px));
+    gap: 0.45rem;
+  }
+
+  .tv-claim-key {
+    min-height: 44px;
+    font-size: 1.05rem;
+    font-weight: 700;
+    text-align: center;
   }
 
   /* Flush, flat, sharp top navigation bar — opaque for zero GPU alpha-blending overhead */

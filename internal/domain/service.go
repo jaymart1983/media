@@ -63,8 +63,9 @@ type Service struct {
 	libCacheAt     time.Time
 	libMoviesSnap  []CinemaLibraryItem
 	libTVEpsSnap   []CinemaLibraryItem
-	appLimiter     *appRedeemRateLimiter
-	adbJobs        *adbJobStore
+	appLimiter      *appRedeemRateLimiter
+	provisionClaims *tvProvisionStore
+	adbJobs         *adbJobStore
 	audit          AuditEngine
 	broker         *sse.Broker
 	notifySvc      *notify.Service
@@ -151,8 +152,9 @@ func NewService(opts Options) *Service {
 		imgCache:       imgCache,
 		deepLinks:      deepLinks,
 		nzbCheckCache:  make(map[string]nzbCheckCacheEntry),
-		appLimiter:     newAppRedeemRateLimiter(),
-		adbJobs:        newADBJobStore(),
+		appLimiter:      newAppRedeemRateLimiter(),
+		provisionClaims: newTVProvisionStore(),
+		adbJobs:         newADBJobStore(),
 		audit:          audit,
 		broker:         opts.Broker,
 		notifySvc:      opts.NotifySvc,

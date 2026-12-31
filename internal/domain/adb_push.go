@@ -131,7 +131,8 @@ func (s *Service) handleADBStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleADBPush(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Target string `json:"target"`
+		Target     string `json:"target"`
+		DeviceName string `json:"device_name"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid ADB push payload")
@@ -147,6 +148,37 @@ func (s *Service) handleADBPush(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Mint an auto-provisioning claim so the pushed APK automatically connects & links on launch!
+	var provision *APKProvisionPayload
+	if serverURL := s.publicBaseURL(r); serverURL != "" && s.provisionClaims != nil {
+		if code, cErr := generate4DigitCode(); cErr == nil {
+			if secret, sErr := generateRandomToken("clm_", 20); sErr == nil {
+				devName := strings.TrimSpace(in.DeviceName)
+				if devName == "" {
+					devName = "Living Room TV"
+				}
+				uid := userIDFromReq(r)
+				codeID := uuid.NewString()
+				s.provisionClaims.put(&tvProvisionClaim{
+					CodeID:      codeID,
+					Code:        code,
+					CodeHash:    hashAppDownloadCode(code),
+					ClaimSecret: secret,
+					UserID:      uid,
+					DeviceName:  devName,
+					ServerURL:   serverURL,
+					ExpiresAt:   time.Now().UTC().Add(30 * time.Minute),
+				})
+				provision = &APKProvisionPayload{
+					ServerURL:   serverURL,
+					LinkCode:    code,
+					ClaimSecret: secret,
+					DeviceName:  devName,
+				}
+			}
+		}
+	}
+
 	job := &ADBPushJob{
 		ID:        uuid.NewString(),
 		Target:    target,
@@ -157,7 +189,7 @@ func (s *Service) handleADBPush(w http.ResponseWriter, r *http.Request) {
 	s.adbJobs.set(job)
 	s.broadcastADBJob(job)
 
-	go s.executeADBPush(job)
+	go s.executeADBPush(job, provision)
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"job": job})
 }
@@ -177,7 +209,7 @@ func (s *Service) broadcastADBJob(job *ADBPushJob) {
 	}
 }
 
-func (s *Service) executeADBPush(job *ADBPushJob) {
+func (s *Service) executeADBPush(job *ADBPushJob, provision *APKProvisionPayload) {
 	update := func(stage, msg, out string) {
 		job.Stage = stage
 		job.Message = msg
@@ -196,6 +228,17 @@ func (s *Service) executeADBPush(job *ADBPushJob) {
 	if err != nil {
 		update("failed", "Could not fetch latest APK: "+err.Error(), "")
 		return
+	}
+
+	installPath := apkPath
+	if provision != nil && provision.ServerURL != "" {
+		if stampedBytes, stampErr := StampAPKFileProvisioning(apkPath, *provision); stampErr == nil {
+			tmpPath := filepath.Join(os.TempDir(), "media-tv-stamped-"+job.ID+".apk")
+			if wErr := os.WriteFile(tmpPath, stampedBytes, 0o600); wErr == nil {
+				installPath = tmpPath
+				defer func() { _ = os.Remove(tmpPath) }()
+			}
+		}
 	}
 
 	keyDir := resolveADBKeyDir()
@@ -236,12 +279,12 @@ func (s *Service) executeADBPush(job *ADBPushJob) {
 		return
 	}
 
-	update("installing", "Pushing & installing media-tv-latest.apk onto "+job.Target+"…", "")
-	instOut, instErr := runADBCommand(ctx, keyDir, "-s", job.Target, "install", "-r", apkPath)
+	update("installing", "Pushing & installing auto-linked media-tv-latest.apk onto "+job.Target+"…", "")
+	instOut, instErr := runADBCommand(ctx, keyDir, "-s", job.Target, "install", "-r", installPath)
 	if instErr != nil || !strings.Contains(instOut, "Success") {
 		update("failed", "ADB install failed on "+job.Target, instOut)
 		return
 	}
 
-	update("installed", "Installed Media TV successfully! Launch 'Media' on your Chromecast and pair on /link.", instOut)
+	update("installed", "Installed & auto-linked Media TV successfully! Launch 'Media' on your Chromecast.", instOut)
 }

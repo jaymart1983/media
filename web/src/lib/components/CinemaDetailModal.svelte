@@ -1597,7 +1597,7 @@
     display: flex;
     gap: 0.7rem;
     overflow-x: auto;
-    padding-bottom: 0.3rem;
+    padding-bottom: 0.55rem;
   }
 
   .cast-card {
@@ -1640,7 +1640,7 @@
 
   .similar-card {
     flex: 0 0 112px;
-    padding: 0;
+    padding: 0 0 0.35rem;
     background: transparent;
     border: 2px solid transparent;
     border-radius: 10px;
@@ -1649,7 +1649,7 @@
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
+    gap: 0.32rem;
   }
 
   .similar-card:focus-visible {
@@ -1675,7 +1675,7 @@
   .similar-title {
     font-size: 0.76rem;
     font-weight: 600;
-    line-height: 1.2;
+    line-height: 1.25;
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
@@ -1698,15 +1698,15 @@
     }
   }
 
-  /* Mobile / Phone PWA: symmetric borders on all 4 sides, clean clearance above bottom tab bar */
-  @media (max-width: 680px) {
+  /* Mobile / Phone PWA (matches AppShell 820px breakpoint): symmetric borders on all 4 sides & clean clearance above bottom tab bar */
+  @media (max-width: 820px) {
     .detail-backdrop {
       align-items: stretch;
       padding:
-        calc(0.6rem + env(safe-area-inset-top, 0px))
-        0.6rem
-        calc(4.65rem + env(safe-area-inset-bottom, 0px))
-        0.6rem;
+        calc(0.65rem + env(safe-area-inset-top, 0px))
+        0.65rem
+        calc(84px + env(safe-area-inset-bottom, 0px))
+        0.65rem;
     }
 
     .detail-sheet {
@@ -1721,7 +1721,7 @@
     }
 
     .detail-content {
-      padding: 0.9rem 0.95rem 1.25rem;
+      padding: 0.9rem 0.95rem 2rem;
       gap: 0.8rem;
     }
 
