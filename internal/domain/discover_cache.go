@@ -26,41 +26,35 @@ const (
 )
 
 // crossRefSnapshot is an immutable in-memory index used by Discover so enrichment
-// NEVER performs live HTTP requests to Plex, Sonarr, or Radarr on the request path.
+// resolves 100% natively from local PostgreSQL state (<1ms, zero external HTTP calls).
 type crossRefSnapshot struct {
 	libByTMDB      map[string]string // "movie:123" -> library_item_id
 	libByTitleYear map[string]string // normalized title|year -> library_item_id
 	watchlistKeys  map[string]bool   // "movie:123" -> true
-	activeDLKeys   map[string]string // "movie:123" -> stage
+	activeDLKeys   map[string]string // "movie:123" -> detail
 	reqMap         map[string]MediaRequest
-	plexInv        *LibraryInventory
-	arrSnap        *AcquisitionSnapshot
 	updatedAt      time.Time
 }
 
-// LibraryCrossRefIndex maintains a background-refreshed in-memory cross-reference snapshot.
+// LibraryCrossRefIndex maintains a background-refreshed in-memory cross-reference snapshot
+// backed 100% natively by core.library_items, core.usenet_jobs, core.download_activities, and core.watchlist_items.
 type LibraryCrossRefIndex struct {
-	store       Store
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	logger      *slog.Logger
+	store  Store
+	logger *slog.Logger
 
 	mu      sync.RWMutex
 	snap    *crossRefSnapshot
 	localMu sync.Mutex
-	remMu   sync.Mutex
 }
 
-// NewLibraryCrossRefIndex constructs an empty in-memory cross-reference index.
-func NewLibraryCrossRefIndex(store Store, library LibraryProvider, acquisition AcquisitionProvider, logger *slog.Logger) *LibraryCrossRefIndex {
+// NewLibraryCrossRefIndex constructs an empty in-memory native cross-reference index.
+func NewLibraryCrossRefIndex(store Store, logger *slog.Logger) *LibraryCrossRefIndex {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &LibraryCrossRefIndex{
-		store:       store,
-		library:     library,
-		acquisition: acquisition,
-		logger:      logger,
+		store:  store,
+		logger: logger,
 		snap: &crossRefSnapshot{
 			libByTMDB:      make(map[string]string),
 			libByTitleYear: make(map[string]string),
@@ -71,11 +65,10 @@ func NewLibraryCrossRefIndex(store Store, library LibraryProvider, acquisition A
 	}
 }
 
-// Start launches periodic 2-minute background refresh of local DB + Plex/Sonarr/Radarr snapshots.
+// Start launches periodic 2-minute background refresh of the native local DB snapshot.
 func (idx *LibraryCrossRefIndex) Start(ctx context.Context) {
 	go func() {
 		idx.RefreshLocal(ctx)
-		idx.RefreshRemote(ctx)
 
 		ticker := time.NewTicker(2 * time.Minute)
 		defer ticker.Stop()
@@ -85,18 +78,17 @@ func (idx *LibraryCrossRefIndex) Start(ctx context.Context) {
 				return
 			case <-ticker.C:
 				idx.RefreshLocal(ctx)
-				idx.RefreshRemote(ctx)
 			}
 		}
 	}()
 }
 
-// InvalidateLocal immediately refreshes the fast DB-backed index in the background (or inline if quick).
+// InvalidateLocal immediately refreshes the fast DB-backed index in the background.
 func (idx *LibraryCrossRefIndex) InvalidateLocal() {
 	go idx.RefreshLocal(context.Background())
 }
 
-// RefreshLocal rebuilds the local DB portion (library_items, watchlist, activities, requests) in milliseconds.
+// RefreshLocal rebuilds the native index (library_items, usenet_jobs, download_activities, watchlist, requests) in milliseconds.
 func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 	idx.localMu.Lock()
 	defer idx.localMu.Unlock()
@@ -104,6 +96,7 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 	items, _ := idx.store.ListLibraryItems(ctx, "all", "", 20000)
 	wl, _ := idx.store.ListWatchlistItems(ctx, "all")
 	acts, _ := idx.store.ListDownloadActivities(ctx, 100)
+	usenetJobs, _ := idx.store.ListUsenetJobs(ctx, 100)
 	reqs, _ := idx.store.ListRequests(ctx, 200)
 
 	libByTMDB := make(map[string]string, len(items))
@@ -122,9 +115,14 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 		wlKeys[w.MediaType+":"+strconv.Itoa(w.TMDBID)] = true
 	}
 	activeDL := make(map[string]string)
+	for _, j := range usenetJobs {
+		if j.TMDBID > 0 && j.Status != "completed" && j.Status != "failed" && j.Status != "cancelled" {
+			activeDL[j.MediaType+":"+strconv.Itoa(j.TMDBID)] = "Native Usenet: " + j.Status
+		}
+	}
 	for _, a := range acts {
-		if a.Stage != "ready" && a.Stage != "failed" {
-			activeDL[a.MediaType+":"+strconv.Itoa(a.TMDBID)] = a.Stage
+		if a.TMDBID > 0 && a.Stage != "ready" && a.Stage != "failed" {
+			activeDL[a.MediaType+":"+strconv.Itoa(a.TMDBID)] = "Pipeline: " + a.Stage
 		}
 	}
 	reqMap := make(map[string]MediaRequest, len(reqs))
@@ -139,52 +137,20 @@ func (idx *LibraryCrossRefIndex) RefreshLocal(ctx context.Context) {
 		watchlistKeys:  wlKeys,
 		activeDLKeys:   activeDL,
 		reqMap:         reqMap,
-		plexInv:        idx.snap.plexInv,
-		arrSnap:        idx.snap.arrSnap,
 		updatedAt:      time.Now().UTC(),
 	}
 	idx.snap = next
 	idx.mu.Unlock()
 }
 
-// RefreshRemote refreshes cached Plex + Sonarr/Radarr status off the HTTP request path.
-func (idx *LibraryCrossRefIndex) RefreshRemote(ctx context.Context) {
-	idx.remMu.Lock()
-	defer idx.remMu.Unlock()
-
-	rCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-
-	var inv *LibraryInventory
-	var acq *AcquisitionSnapshot
-	var wg sync.WaitGroup
-	if idx.library != nil && idx.library.Configured(rCtx) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			inv, _ = idx.library.Inventory(rCtx)
-		}()
+func normalizeTitleYearKey(mediaType, title string, year int) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		}
 	}
-	if idx.acquisition != nil && idx.acquisition.Configured(rCtx) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			acq, _ = idx.acquisition.StatusSnapshot(rCtx)
-		}()
-	}
-	wg.Wait()
-
-	idx.mu.Lock()
-	cp := *idx.snap
-	if inv != nil {
-		cp.plexInv = inv
-	}
-	if acq != nil {
-		cp.arrSnap = acq
-	}
-	cp.updatedAt = time.Now().UTC()
-	idx.snap = &cp
-	idx.mu.Unlock()
+	return fmt.Sprintf("%s|%s|%d", strings.ToLower(strings.TrimSpace(mediaType)), b.String(), year)
 }
 
 func (idx *LibraryCrossRefIndex) snapshot() *crossRefSnapshot {
@@ -237,20 +203,24 @@ func (s *crossRefSnapshot) resolve(mediaType string, tmdbID int, title string, y
 		}
 	}
 
-	// 2. Active download pipeline
-	if stage, ok := s.activeDLKeys[key]; ok {
-		return LocalStatusDownloading, "Pipeline: " + stage, ""
+	// 2. Active Native Usenet / download pipeline
+	if detail, ok := s.activeDLKeys[key]; ok {
+		return LocalStatusDownloading, detail, ""
 	}
 
-	// 3. Cached Plex / Radarr / Sonarr / Requests
-	st, det := resolveLocalStatus(mediaType, tmdbID, title, year, s.plexInv, s.arrSnap, s.reqMap)
-	if st != LocalStatusNotInLibrary {
-		return st, det, ""
-	}
-
-	// 4. Auto-download watchlist
+	// 3. Auto-download watchlist
 	if s.watchlistKeys[key] {
 		return LocalStatusMonitored, "On Auto-Download Watchlist", ""
+	}
+
+	// 4. Local MediaRequest record fallback
+	if r, ok := s.reqMap[key]; ok {
+		switch r.Status {
+		case "available", "ready":
+			return LocalStatusInLibrary, "Available in local library", ""
+		case "downloading", "searching", "unpacking", "transcoding", "moving":
+			return LocalStatusDownloading, "Downloading via Native Usenet", ""
+		}
 	}
 
 	return LocalStatusNotInLibrary, "", ""

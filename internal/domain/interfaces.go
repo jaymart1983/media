@@ -7,7 +7,6 @@ import (
 )
 
 // CatalogProvider abstracts external movie/TV discovery & metadata catalogs.
-// V1 implements TMDB Watch Providers; Phase 2 can add alternative catalogs without UI/DB changes.
 type CatalogProvider interface {
 	Name() string
 	Configured(ctx context.Context) bool
@@ -18,32 +17,8 @@ type CatalogProvider interface {
 	Genres(ctx context.Context, mediaType string) ([]Genre, error)
 }
 
-// LibraryProvider abstracts the media server library (V1: Plex; Phase 2: native HLS / Jellyfin).
-type LibraryProvider interface {
-	Name() string
-	Configured(ctx context.Context) bool
-	Health(ctx context.Context) LibraryHealth
-	Inventory(ctx context.Context) (*LibraryInventory, error)
-	RefreshLibrary(ctx context.Context, sectionKey string) error
-	ProxyPoster(ctx context.Context, plexPath string) ([]byte, string, error)
-}
-
-// AcquisitionProvider abstracts title requests, downloaders, and *arr queues.
-// V1 implements Radarr + Sonarr + NZBGet; Phase 2 can plug in direct Newznab/Prowlarr.
-type AcquisitionProvider interface {
-	Name() string
-	Configured(ctx context.Context) bool
-	StatusSnapshot(ctx context.Context) (*AcquisitionSnapshot, error)
-	ListProfilesAndFolders(ctx context.Context, mediaType string) (*ArrOptions, error)
-	RequestTitle(ctx context.Context, req RequestTitleInput) (*RequestTitleResult, error)
-	TriggerSearch(ctx context.Context, service string, externalID int) error
-	TriggerRefresh(ctx context.Context, service string, path string) error
-	BlocklistAndReplace(ctx context.Context, service string, externalID int, fileID int) (string, error)
-	NZBGetAction(ctx context.Context, action string, nzbID int) error
-}
-
 // TranscodeEngine abstracts file probing, rule evaluation, and hardware/CPU transcoding.
-// V1 implements ffmpeg/ffprobe with Intel QSV (hevc_qsv) and CPU libx265 fallback.
+// Implements ffmpeg/ffprobe with Intel QSV (hevc_qsv) and CPU libx265 fallback.
 type TranscodeEngine interface {
 	Name() string
 	Capabilities(ctx context.Context) TranscodeCapabilities

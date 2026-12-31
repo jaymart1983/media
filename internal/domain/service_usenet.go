@@ -3,7 +3,6 @@ package domain
 import (
 	"context"
 	"encoding/json"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -95,9 +94,10 @@ type MonitoredSeries struct {
 	UpdatedAt        time.Time              `json:"updated_at,omitempty"`
 }
 
-// InteractiveSearchParams specifies filters for *arr-grade Interactive NZB Search.
+// InteractiveSearchParams specifies filters for Native Newznab Interactive Release Search.
 type InteractiveSearchParams struct {
 	Query     string
+	Year      int
 	MediaType string // all | movie | tv
 	TMDBID    int
 	IMDBID    string
@@ -1043,21 +1043,9 @@ func (s *Service) RefreshUsenetPool(ctx context.Context) {
 	s.usenetMgr.Pool().SpeedLimiter().SetLimitKBPS(cfg.UsenetSpeedLimitKBPS)
 }
 
-// ActiveDownloadEngine resolves the active acquisition backend: native_usenet | nzbget | arr.
-func (p *CinemaPipeline) ActiveDownloadEngine(ctx context.Context) string {
-	cfg := p.resolver.Resolve(ctx)
-	switch cfg.DownloadEngine {
-	case "native_usenet", "nzbget", "arr":
-		return cfg.DownloadEngine
-	}
-	// Auto mode: prefer native_usenet whenever >= 1 enabled Usenet server is configured
-	if p.usenetMgr != nil && p.usenetMgr.Pool().ServerCount() > 0 {
-		return "native_usenet"
-	}
-	if cfg.NZBGetURL != "" {
-		return "nzbget"
-	}
-	return "arr"
+// ActiveDownloadEngine always returns "native_usenet" (100% Built-in Native Go Usenet Engine).
+func (p *CinemaPipeline) ActiveDownloadEngine(_ context.Context) string {
+	return "native_usenet"
 }
 
 // -----------------------------------------------------------------------------
@@ -1290,8 +1278,8 @@ func containsStringFold(list []string, target string) bool {
 	return false
 }
 
-// SearchInteractive queries all enabled Newznab indexers with rich movie/tv/season/episode/ID params
-// and scores every result against the active QualityProfile and ReleaseBlocklist.
+// SearchInteractive queries all enabled Newznab indexers in parallel using ID-first + clean title/year fallback,
+// caches briefly in memory (90s) when extraBlacklist is empty, and scores every result against QualityProfile & blocklist.
 func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSearchParams, prof *QualityProfile, blEntries []ReleaseBlocklistEntry, extraBlacklist []string) ([]InteractiveRelease, error) {
 	indexers := c.ResolveIndexers(ctx)
 	enabled := make([]NewznabIndexer, 0, len(indexers))
@@ -1302,6 +1290,34 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 	}
 	if len(enabled) == 0 {
 		return nil, fmt.Errorf("no Newznab indexers configured")
+	}
+
+	profID := ""
+	if prof != nil {
+		profID = prof.ID
+	}
+	cacheKey := ""
+	if len(extraBlacklist) == 0 {
+		cacheKey = fmt.Sprintf("%s|%d|%s|%d|%d|%d|%s|%s|%d|%s",
+			strings.ToLower(strings.TrimSpace(p.MediaType)),
+			p.TMDBID,
+			strings.ToLower(strings.TrimSpace(p.IMDBID)),
+			p.TVDBID,
+			p.Season,
+			p.Episode,
+			strings.ToLower(strings.TrimSpace(p.Query)),
+			strings.ToLower(strings.TrimSpace(p.Category)),
+			p.Year,
+			profID,
+		)
+		c.cacheMu.RLock()
+		if ent, ok := c.searchCache[cacheKey]; ok && time.Now().Before(ent.expiresAt) {
+			cp := make([]InteractiveRelease, len(ent.releases))
+			copy(cp, ent.releases)
+			c.cacheMu.RUnlock()
+			return cp, nil
+		}
+		c.cacheMu.RUnlock()
 	}
 
 	blSet := make(map[string]bool, len(blEntries)*2+len(extraBlacklist))
@@ -1319,17 +1335,36 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 		}
 	}
 
+	type ixOutcome struct {
+		rels []NewznabRelease
+		err  error
+	}
+	outcomes := make([]ixOutcome, len(enabled))
+	var wg sync.WaitGroup
+	for i, ix := range enabled {
+		wg.Add(1)
+		go func(idx int, indexer NewznabIndexer) {
+			defer wg.Done()
+			ixCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			rels, err := c.searchIndexerWithFallback(ixCtx, indexer, p)
+			outcomes[idx] = ixOutcome{rels: rels, err: err}
+		}(i, ix)
+	}
+	wg.Wait()
+
 	seen := make(map[string]bool)
 	all := make([]InteractiveRelease, 0)
 	var lastErr error
+	anySuccess := false
 
-	for _, ix := range enabled {
-		rels, err := c.searchIndexerInteractive(ctx, ix, p)
-		if err != nil {
-			lastErr = err
+	for _, out := range outcomes {
+		if out.err != nil {
+			lastErr = out.err
 			continue
 		}
-		for _, r := range rels {
+		anySuccess = true
+		for _, r := range out.rels {
 			key := strings.ToLower(strings.TrimSpace(r.Title)) + "|" + strings.ToLower(r.IndexerName)
 			if strings.TrimSpace(r.Title) == "" || seen[key] {
 				continue
@@ -1339,7 +1374,7 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 		}
 	}
 
-	if len(all) == 0 && lastErr != nil {
+	if len(all) == 0 && !anySuccess && lastErr != nil {
 		return nil, lastErr
 	}
 	sort.Slice(all, func(i, j int) bool {
@@ -1348,121 +1383,26 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 		}
 		return all[i].SizeBytes > all[j].SizeBytes
 	})
-	return all, nil
-}
 
-func (c *NewznabClient) searchIndexerInteractive(ctx context.Context, ix NewznabIndexer, p InteractiveSearchParams) ([]NewznabRelease, error) {
-	apiURL := ix.BaseURL
-	if !strings.HasSuffix(strings.ToLower(apiURL), "/api") {
-		apiURL += "/api"
-	}
-	params := url.Values{}
-	params.Set("apikey", ix.APIKey)
-	params.Set("limit", "60")
-
-	mt := strings.ToLower(strings.TrimSpace(p.MediaType))
-	switch mt {
-	case "tv":
-		params.Set("t", "tvsearch")
-		cat := strings.TrimSpace(p.Category)
-		if cat == "" {
-			cat = "5000"
-		}
-		params.Set("cat", cat)
-		if p.TMDBID > 0 {
-			params.Set("tmdbid", strconv.Itoa(p.TMDBID))
-		}
-		if p.TVDBID > 0 {
-			params.Set("tvdbid", strconv.Itoa(p.TVDBID))
-		}
-		if p.IMDBID != "" {
-			params.Set("imdbid", strings.TrimPrefix(strings.TrimSpace(p.IMDBID), "tt"))
-		}
-		if p.Season > 0 {
-			params.Set("season", strconv.Itoa(p.Season))
-		}
-		if p.Episode > 0 {
-			params.Set("ep", strconv.Itoa(p.Episode))
-		}
-		if q := strings.TrimSpace(p.Query); q != "" {
-			params.Set("q", q)
-		}
-	case "movie":
-		params.Set("t", "movie")
-		cat := strings.TrimSpace(p.Category)
-		if cat == "" {
-			cat = "2000"
-		}
-		params.Set("cat", cat)
-		if p.TMDBID > 0 {
-			params.Set("tmdbid", strconv.Itoa(p.TMDBID))
-		}
-		if p.IMDBID != "" {
-			params.Set("imdbid", strings.TrimPrefix(strings.TrimSpace(p.IMDBID), "tt"))
-		}
-		if q := strings.TrimSpace(p.Query); q != "" {
-			params.Set("q", q)
-		}
-	default:
-		params.Set("t", "search")
-		if cat := strings.TrimSpace(p.Category); cat != "" {
-			params.Set("cat", cat)
-		} else if ix.Categories != "" {
-			params.Set("cat", ix.Categories)
-		}
-		if q := strings.TrimSpace(p.Query); q != "" {
-			params.Set("q", q)
-		}
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"?"+params.Encode(), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/rss+xml, application/xml, text/xml")
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("indexer %s: %w", ix.Name, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("indexer %s HTTP %d", ix.Name, resp.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-
-	var rss newznabRSS
-	if err := xml.Unmarshal(raw, &rss); err != nil {
-		return nil, fmt.Errorf("parse newznab xml from %s: %w", ix.Name, err)
-	}
-
-	out := make([]NewznabRelease, 0, len(rss.Channel.Items))
-	for _, it := range rss.Channel.Items {
-		link := strings.TrimSpace(it.Enclosure.URL)
-		if link == "" {
-			link = strings.TrimSpace(it.Link)
-		}
-		if link == "" {
-			continue
-		}
-		sz := it.Enclosure.Length
-		for _, a := range it.Attrs {
-			if strings.EqualFold(a.Name, "size") && sz == 0 {
-				sz, _ = strconv.ParseInt(a.Value, 10, 64)
+	if cacheKey != "" && anySuccess {
+		cp := make([]InteractiveRelease, len(all))
+		copy(cp, all)
+		c.cacheMu.Lock()
+		if len(c.searchCache) > 256 {
+			now := time.Now()
+			for k, v := range c.searchCache {
+				if now.After(v.expiresAt) {
+					delete(c.searchCache, k)
+				}
 			}
 		}
-		out = append(out, NewznabRelease{
-			GUID:        strings.TrimSpace(it.GUID),
-			Title:       strings.TrimSpace(it.Title),
-			Link:        link,
-			IndexerName: ix.Name,
-			SizeBytes:   sz,
-			PubDate:     strings.TrimSpace(it.PubDate),
-		})
+		c.searchCache[cacheKey] = cachedSearchEntry{
+			expiresAt: time.Now().Add(90 * time.Second),
+			releases:  cp,
+		}
+		c.cacheMu.Unlock()
 	}
-	return out, nil
+	return all, nil
 }
 
 // -----------------------------------------------------------------------------
@@ -1640,12 +1580,16 @@ func (s *Service) registerUsenetRoutes(
 func (s *Service) handleUsenetStatus(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	stats, queue, history := s.usenetMgr.StatusSnapshot(ctx)
-	cfg := s.resolver.Resolve(ctx)
-	engineMode := s.pipeline.ActiveDownloadEngine(ctx)
+	srvs := s.ResolveUsenetServers(ctx)
+	serverNames := make([]string, 0, len(srvs))
+	for _, srv := range srvs {
+		if srv.Enabled {
+			serverNames = append(serverNames, srv.Name)
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"engine_mode":           engineMode,
-		"configured_engine":     cfg.DownloadEngine,
+		"engine_mode":           "native_usenet",
 		"paused":                stats.Paused,
 		"speed_bps":             stats.SpeedBPS,
 		"speed_limit_kbps":      stats.SpeedLimitKBPS,
@@ -1656,37 +1600,16 @@ func (s *Service) handleUsenetStatus(w http.ResponseWriter, r *http.Request) {
 		"active_jobs":           stats.ActiveJobs,
 		"queued_jobs":           stats.QueuedJobs,
 		"servers_count":         stats.ServersCount,
-		"nzbget_configured":     cfg.NZBGetURL != "",
+		"server_names":          serverNames,
 		"queue":                 queue,
 		"history":               history,
 	})
 }
 
-func (s *Service) handleUsenetSetEngine(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		EngineMode string `json:"engine_mode"` // native_usenet | nzbget | arr | ""
-	}
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "invalid engine payload")
-		return
-	}
-	mode := strings.ToLower(strings.TrimSpace(in.EngineMode))
-	if mode != "" && mode != "native_usenet" && mode != "nzbget" && mode != "arr" {
-		writeJSONError(w, http.StatusBadRequest, "engine_mode must be native_usenet, nzbget, arr, or empty (auto)")
-		return
-	}
-	if mode == "" {
-		_ = s.resolver.SaveOverrides(r.Context(), nil, []string{"download_engine"}, userIDFromReq(r))
-	} else {
-		if err := s.resolver.SaveOverrides(r.Context(), map[string]string{"download_engine": mode}, nil, userIDFromReq(r)); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
+func (s *Service) handleUsenetSetEngine(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                true,
-		"engine_mode":       s.pipeline.ActiveDownloadEngine(r.Context()),
-		"configured_engine": mode,
+		"ok":          true,
+		"engine_mode": "native_usenet",
 	})
 }
 
@@ -1876,11 +1799,13 @@ func (s *Service) handleInteractiveNewznabSearch(w http.ResponseWriter, r *http.
 	q := r.URL.Query()
 	tmdbID, _ := strconv.Atoi(q.Get("tmdb_id"))
 	tvdbID, _ := strconv.Atoi(q.Get("tvdb_id"))
+	year, _ := strconv.Atoi(q.Get("year"))
 	season, _ := strconv.Atoi(q.Get("season"))
 	episode, _ := strconv.Atoi(q.Get("episode"))
 
 	params := InteractiveSearchParams{
 		Query:     strings.TrimSpace(q.Get("q")),
+		Year:      year,
 		MediaType: strings.ToLower(strings.TrimSpace(q.Get("media_type"))),
 		TMDBID:    tmdbID,
 		IMDBID:    strings.TrimSpace(q.Get("imdb_id")),

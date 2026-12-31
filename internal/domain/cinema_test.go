@@ -25,39 +25,37 @@ func TestNewznabReleaseScorerAndSearch(t *testing.T) {
 		t.Fatalf("unexpected parsed metadata: %+v", best)
 	}
 
-	// Mock Newznab RSS XML + NZBGet append
-	var appendedURL string
+	// Mock Newznab RSS XML: pass 1 (tmdbid) returns 0, pass 2 (clean title + year fallback) returns releases!
+	var sawIDQuery, sawTitleFallback bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/indexer/api"):
+		if strings.HasPrefix(r.URL.Path, "/indexer/api") {
 			w.Header().Set("Content-Type", "application/xml")
-			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
-			<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
-			  <channel>
-			    <item>
-			      <title>Prism.Horizon.2026.HDCAM.KORSUB-BAD</title>
-			      <guid>bad-1</guid>
-			      <enclosure url="https://idx.example/bad.nzb" length="1200000000"/>
-			    </item>
-			    <item>
-			      <title>Prism.Horizon.2026.2160p.WEB-DL.DDP5.1.HEVC-GOOD</title>
-			      <guid>good-1</guid>
-			      <enclosure url="https://idx.example/good.nzb" length="9500000000"/>
-			    </item>
-			  </channel>
-			</rss>`))
-		case r.URL.Path == "/nzbget/jsonrpc":
-			var rpc struct {
-				Method string `json:"method"`
-				Params []any  `json:"params"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&rpc)
-			if rpc.Method == "append" && len(rpc.Params) >= 2 {
-				appendedURL, _ = rpc.Params[1].(string)
-				_ = json.NewEncoder(w).Encode(map[string]any{"result": 55})
+			if r.URL.Query().Get("tmdbid") != "" {
+				sawIDQuery = true
+				// Simulate indexer that doesn't have TMDB ID mapped yet
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>`))
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"result": true})
+			if strings.Contains(strings.ToLower(r.URL.Query().Get("q")), "prism horizon 2026") {
+				sawTitleFallback = true
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+				<rss version="2.0" xmlns:newznab="http://www.newznab.com/DTD/2010/feeds/attributes/">
+				  <channel>
+				    <item>
+				      <title>Prism.Horizon.2026.HDCAM.KORSUB-BAD</title>
+				      <guid>bad-1</guid>
+				      <enclosure url="https://idx.example/bad.nzb" length="1200000000"/>
+				    </item>
+				    <item>
+				      <title>Prism.Horizon.2026.2160p.WEB-DL.DDP5.1.HEVC-GOOD</title>
+				      <guid>good-1</guid>
+				      <enclosure url="https://idx.example/good.nzb" length="9500000000"/>
+				    </item>
+				  </channel>
+				</rss>`))
+				return
+			}
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel></channel></rss>`))
 		}
 	}))
 	defer srv.Close()
@@ -65,7 +63,6 @@ func TestNewznabReleaseScorerAndSearch(t *testing.T) {
 	store := NewMemoryStore()
 	box, _ := NewSecretBox("", []byte("0123456789abcdef0123456789abcdef"))
 	resolver := NewSettingsResolver(store, box)
-	_ = resolver.SaveOverrides(context.Background(), map[string]string{"nzbget_url": srv.URL + "/nzbget"}, nil, "admin")
 
 	client := NewNewznabClient(store, resolver, box, srv.Client())
 	if err := client.SaveIndexer(context.Background(), &NewznabIndexer{
@@ -76,14 +73,12 @@ func TestNewznabReleaseScorerAndSearch(t *testing.T) {
 		t.Fatalf("SaveIndexer: %v", err)
 	}
 
-	rels, err := client.SearchAll(context.Background(), "movie", 101, "Prism Horizon", 2026, nil)
+	rels, err := client.SearchAll(context.Background(), "movie", 101, "Prism: Horizon", 2026, nil)
 	if err != nil || len(rels) != 1 || rels[0].GUID != "good-1" {
-		t.Fatalf("expected only good-1 release after CAM rejection, got %+v err=%v", rels, err)
+		t.Fatalf("expected only good-1 release after ID->title+year fallback & CAM rejection, got %+v err=%v", rels, err)
 	}
-
-	nzbID, err := client.NZBGetAppend(context.Background(), rels[0].Title+".nzb", rels[0].Link, "Movies")
-	if err != nil || nzbID != 55 || appendedURL != "https://idx.example/good.nzb" {
-		t.Fatalf("NZBGetAppend failed: id=%d url=%q err=%v", nzbID, appendedURL, err)
+	if !sawIDQuery || !sawTitleFallback {
+		t.Fatalf("expected both ID query (%v) and title+year fallback (%v)", sawIDQuery, sawTitleFallback)
 	}
 }
 

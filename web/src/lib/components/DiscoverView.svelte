@@ -45,6 +45,7 @@
 
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
+  let openDetailWithNzb = $state(false);
   let playingItemId = $state<string | null>(null);
   let playStartFromZero = $state(false);
   let actionNotice = $state('');
@@ -645,7 +646,14 @@
         item={focusedItem}
         onDownload={(it) => void quickDownload(it)}
         onWatchlist={(it) => void quickWatchlist(it)}
-        onMoreInfo={(it) => (detailItem = it)}
+        onPickNZB={(it) => {
+          openDetailWithNzb = true;
+          detailItem = it;
+        }}
+        onMoreInfo={(it) => {
+          openDetailWithNzb = false;
+          detailItem = it;
+        }}
       />
     </div>
   </div>
@@ -654,13 +662,21 @@
 {#if detailItem}
   <CinemaDetailModal
     candidate={detailItem}
-    onClose={() => (detailItem = null)}
+    initialOpenNzbPicker={openDetailWithNzb}
+    onClose={() => {
+      openDetailWithNzb = false;
+      detailItem = null;
+    }}
     onPlayItem={(id, fromZero = false) => {
+      openDetailWithNzb = false;
       detailItem = null;
       playStartFromZero = fromZero;
       playingItemId = id;
     }}
-    onSelectSimilar={(next) => (detailItem = next)}
+    onSelectSimilar={(next) => {
+      openDetailWithNzb = false;
+      detailItem = next;
+    }}
   />
 {/if}
 

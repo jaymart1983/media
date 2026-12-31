@@ -40,13 +40,12 @@ type WorkerState struct {
 
 // TranscodeManager coordinates library scanning, queued transcode workers, cancellation, and SSE updates.
 type TranscodeManager struct {
-	store       Store
-	resolver    *SettingsResolver
-	engine      TranscodeEngine
-	library     LibraryProvider
-	acquisition AcquisitionProvider
-	broker      *sse.Broker
-	logger      *slog.Logger
+	store         Store
+	resolver      *SettingsResolver
+	engine        TranscodeEngine
+	broker        *sse.Broker
+	logger        *slog.Logger
+	onFileUpdated func(file *MediaFile)
 
 	mu          sync.Mutex
 	paused      bool
@@ -64,8 +63,6 @@ func NewTranscodeManager(
 	store Store,
 	resolver *SettingsResolver,
 	engine TranscodeEngine,
-	library LibraryProvider,
-	acquisition AcquisitionProvider,
 	broker *sse.Broker,
 	logger *slog.Logger,
 ) *TranscodeManager {
@@ -76,14 +73,17 @@ func NewTranscodeManager(
 		store:       store,
 		resolver:    resolver,
 		engine:      engine,
-		library:     library,
-		acquisition: acquisition,
 		broker:      broker,
 		logger:      logger,
 		concurrency: 1,
 		activeJobs:  make(map[string]context.CancelFunc),
 		wakeCh:      make(chan struct{}, 1),
 	}
+}
+
+// SetOnFileUpdated registers a native post-transcode callback to sync core.library_items & cross-ref cache.
+func (m *TranscodeManager) SetOnFileUpdated(fn func(file *MediaFile)) {
+	m.onFileUpdated = fn
 }
 
 func (m *TranscodeManager) State() WorkerState {
@@ -270,8 +270,9 @@ func (m *TranscodeManager) runJob(ctx context.Context, job *TranscodeJob, cancel
 	_ = m.store.UpdateTranscodeJob(context.Background(), job)
 	m.broadcast("transcode.job_updated", job)
 
-	// Re-index updated file and notify Plex / Sonarr / Radarr on real transcode completion.
+	// Re-index updated file natively into core.media_files & core.library_items on transcode completion.
 	if job.Mode == JobModeExecute && !outcome.Skipped && outcome.UpdatedProbe != nil {
+		oldPath := file.FilePath
 		file.FilePath = outcome.OutputPath
 		file.FileName = filepath.Base(outcome.OutputPath)
 		file.SizeBytes = outcome.OutputBytes
@@ -293,11 +294,27 @@ func (m *TranscodeManager) runJob(ctx context.Context, job *TranscodeJob, cancel
 		file.NeedsTranscode = needs
 		_ = m.store.UpsertMediaFile(context.Background(), file)
 
-		if m.library != nil {
-			_ = m.library.RefreshLibrary(context.Background(), "")
+		// Directly update matching local core.library_items entry
+		if items, err := m.store.ListLibraryItems(context.Background(), "all", "", 50000); err == nil {
+			for i := range items {
+				if items[i].FilePath == oldPath || items[i].FilePath == outcome.OutputPath || (items[i].FileID != "" && items[i].FileID == file.ID) {
+					items[i].FileID = file.ID
+					items[i].FilePath = file.FilePath
+					items[i].SizeBytes = file.SizeBytes
+					items[i].DurationSec = file.DurationSec
+					items[i].VideoCodec = file.VideoCodec
+					items[i].Width = file.Width
+					items[i].Height = file.Height
+					items[i].HDR = file.HDR
+					items[i].AudioCodec = file.AudioCodec
+					items[i].AudioChannels = file.AudioChannels
+					_ = m.store.UpsertLibraryItem(context.Background(), &items[i])
+					break
+				}
+			}
 		}
-		if m.acquisition != nil {
-			_ = m.acquisition.TriggerRefresh(context.Background(), "", outcome.OutputPath)
+		if m.onFileUpdated != nil {
+			m.onFileUpdated(file)
 		}
 	}
 }

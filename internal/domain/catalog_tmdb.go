@@ -381,7 +381,7 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 		}, nil
 	}
 
-	// Blockbuster Watchlist Discovery: upcoming/theatrical major releases deduplicated against Plex/Radarr.
+	// Blockbuster Watchlist Discovery: upcoming/theatrical major releases cross-referenced natively against local library.
 	if section == "blockbusters" {
 		now := time.Now().UTC()
 		params.Set("region", region)

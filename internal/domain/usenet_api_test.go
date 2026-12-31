@@ -227,4 +227,18 @@ func TestUsenetAPIEndpointsLifecycle(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Upcoming Cinema Release") {
 		t.Fatalf("calendar status=%d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 9. ActiveDownloadEngine ALWAYS returns native_usenet and POST /api/requests routes natively (0 fallback)
+	if eng := svc.pipeline.ActiveDownloadEngine(context.Background()); eng != "native_usenet" {
+		t.Fatalf("expected ActiveDownloadEngine=native_usenet, got %q", eng)
+	}
+	reqBody := `{"tmdb_id":999999,"media_type":"movie","title":"The Further Mis-Adventures of Cliff Booth","year":2026}`
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/requests", strings.NewReader(reqBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/requests status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"target_service":"native_usenet"`) {
+		t.Fatalf("expected native_usenet target_service in /api/requests, got %s", rec.Body.String())
+	}
 }

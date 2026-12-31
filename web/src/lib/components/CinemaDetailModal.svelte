@@ -1,5 +1,6 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
+  import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
   import {
     discoverCache,
     formatBytes,
@@ -10,6 +11,7 @@
     tmdbImageUrl,
     type CastMember,
     type DiscoverItem,
+    type InteractiveRelease,
     type PreviewCandidate,
     type TitleDetails,
     type TVShowGroup
@@ -18,6 +20,7 @@
   let {
     candidate,
     tvToken = '',
+    initialOpenNzbPicker = false,
     onClose,
     onPlayItem,
     onSelectSimilar,
@@ -25,6 +28,7 @@
   }: {
     candidate: PreviewCandidate;
     tvToken?: string;
+    initialOpenNzbPicker?: boolean;
     onClose: () => void;
     onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
@@ -36,6 +40,51 @@
   let actionBusy = $state(false);
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let activeSeasonIdx = $state(0);
+
+  // Web/PWA-only async NZB availability check + inline release picker (never runs on /tv)
+  let nzbChecking = $state(false);
+  let nzbChecked = $state(false);
+  let nzbError = $state('');
+  let nzbReleases = $state<InteractiveRelease[]>([]);
+  let nzbPickerOpen = $state(false);
+
+  const nzbQualifiedCount = $derived(
+    nzbReleases.filter((r) => !r.rejected && !r.is_blocklisted).length
+  );
+
+  async function checkNzbAvailability(target: PreviewCandidate, forceRefresh = false) {
+    if (tvToken || !target.tmdb_id || target.tmdb_id <= 0) return;
+    const cacheKey = `${target.media_type}:${target.tmdb_id}`;
+    if (!forceRefresh) {
+      const cached = discoverCache.getNZBReleases(cacheKey);
+      if (cached !== null) {
+        nzbReleases = cached;
+        nzbChecked = true;
+        nzbError = '';
+        return;
+      }
+    }
+    nzbChecking = true;
+    nzbError = '';
+    try {
+      const qs = new URLSearchParams({
+        media_type: target.media_type,
+        tmdb_id: String(target.tmdb_id),
+        q: target.title
+      });
+      if (target.year && target.year > 0) qs.set('year', String(target.year));
+      const res = await apiFetch<{ releases: InteractiveRelease[] }>(`/api/newznab/search?${qs.toString()}`);
+      const list = res.releases || [];
+      discoverCache.setNZBReleases(cacheKey, list);
+      nzbReleases = list;
+      nzbChecked = true;
+    } catch (e) {
+      nzbError = e instanceof Error ? e.message : 'Unable to check Newznab indexers';
+      nzbChecked = true;
+    } finally {
+      nzbChecking = false;
+    }
+  }
 
   const showGroup = $derived<TVShowGroup | undefined>(candidate.show_group);
 
@@ -189,7 +238,15 @@
   }
 
   $effect(() => {
-    void loadRichDetails(candidate);
+    const target = candidate;
+    nzbPickerOpen = Boolean(initialOpenNzbPicker && !tvToken);
+    nzbReleases = [];
+    nzbChecked = false;
+    nzbError = '';
+    void loadRichDetails(target);
+    if (!tvToken && target.tmdb_id > 0) {
+      void checkNzbAvailability(target);
+    }
   });
 </script>
 
@@ -247,6 +304,47 @@
               {actionBusy ? 'Starting…' : '⬇ Download'}
             </button>
           {/if}
+          {#if !tvToken && candidate.tmdb_id > 0}
+            <button
+              type="button"
+              class="nzb-avail-btn"
+              class:available={nzbChecked && nzbQualifiedCount > 0}
+              class:active={nzbPickerOpen}
+              onclick={() => {
+                nzbPickerOpen = !nzbPickerOpen;
+                if (nzbPickerOpen && !nzbChecked && !nzbChecking) {
+                  void checkNzbAvailability(candidate);
+                }
+              }}
+              title="Inspect & pick available Usenet NZB releases"
+            >
+              {#if nzbChecking}
+                <span class="nzb-spinner" aria-hidden="true"></span>
+                <span>Checking NZBs…</span>
+              {:else if nzbQualifiedCount > 0}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>NZB · {nzbQualifiedCount} available</span>
+              {:else if nzbReleases.length > 0}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>NZB · {nzbReleases.length} filtered</span>
+              {:else}
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 3v12" />
+                  <path d="m7 10 5 5 5-5" />
+                  <path d="M5 20h14" />
+                </svg>
+                <span>No NZBs yet</span>
+              {/if}
+            </button>
+          {/if}
           {#if !details?.in_watchlist && !playableId && candidate.tmdb_id > 0}
             <button
               type="button"
@@ -294,6 +392,23 @@
         >
           {feedback.text}
         </div>
+      {/if}
+
+      {#if !tvToken && nzbPickerOpen && candidate.tmdb_id > 0}
+        <NZBReleasePicker
+          title={details?.title || candidate.title}
+          mediaType={details?.media_type || candidate.media_type}
+          tmdbId={details?.tmdb_id || candidate.tmdb_id}
+          year={details?.year || candidate.year || 0}
+          posterUrl={details?.poster_url || candidate.poster_url || ''}
+          releases={nzbReleases}
+          loading={nzbChecking}
+          error={nzbError}
+          onRefresh={() => void checkNzbAvailability(candidate, true)}
+          onGrabbed={(relTitle) => {
+            feedback = { tone: 'ok', text: `Grabbed "${relTitle}" via Native Usenet Engine!` };
+          }}
+        />
       {/if}
 
       {#if details?.overview || candidate.overview}
@@ -568,5 +683,46 @@
     text-align: left;
     font: inherit;
     cursor: pointer;
+  }
+
+  .nzb-avail-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.42rem 0.78rem;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(30, 41, 59, 0.72);
+    color: #cbd5e1;
+    font: inherit;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .nzb-avail-btn:hover {
+    border-color: #38bdf8;
+    color: #f8fafc;
+  }
+  .nzb-avail-btn.available {
+    border-color: rgba(16, 185, 129, 0.65);
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+  }
+  .nzb-avail-btn.active {
+    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.38);
+  }
+  .nzb-spinner {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    border: 2px solid rgba(148, 163, 184, 0.35);
+    border-top-color: #38bdf8;
+    animation: nzbSpin 0.8s linear infinite;
+  }
+  @keyframes nzbSpin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

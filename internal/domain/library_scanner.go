@@ -29,7 +29,7 @@ func shouldSkipMediaDir(name string) bool {
 	case "@eadir", "recycle", "$recycle.bin", "system volume information", "lost+found":
 		return true
 	}
-	if strings.HasPrefix(lower, ".trash") || strings.Contains(lower, "recycle") || lower == "tdarr_cache" {
+	if strings.HasPrefix(lower, ".trash") || strings.Contains(lower, "recycle") {
 		return true
 	}
 	return false

@@ -37,7 +37,7 @@ func DetectCAMTSRelease(filename, releaseGroup, qualityName string) (bool, strin
 	return false, ""
 }
 
-// IsPreDigitalRelease checks Radarr release-window metadata to detect files grabbed before digital/physical release.
+// IsPreDigitalRelease checks release-window metadata to detect files grabbed before digital/physical release.
 func IsPreDigitalRelease(status, inCinemas, digitalRelease, physicalRelease string, now time.Time) (bool, string) {
 	parseDate := func(raw string) (time.Time, bool) {
 		raw = strings.TrimSpace(raw)
@@ -62,7 +62,7 @@ func IsPreDigitalRelease(status, inCinemas, digitalRelease, physicalRelease stri
 	}
 	if strings.EqualFold(status, "inCinemas") || strings.EqualFold(status, "announced") {
 		if !hasDig && !hasPhys {
-			return true, fmt.Sprintf("Radarr status is %q with no digital/physical release date yet", status)
+			return true, fmt.Sprintf("Release status is %q with no digital/physical release date yet", status)
 		}
 	}
 	if cin, hasCin := parseDate(inCinemas); hasCin && !hasDig && !hasPhys {

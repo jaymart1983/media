@@ -2,7 +2,7 @@ package domain
 
 import "time"
 
-// Local availability statuses computed by cross-referencing Plex + Sonarr + Radarr + local requests.
+// Local availability statuses computed natively from core.library_items, core.usenet_jobs, and core.watchlist_items.
 const (
 	LocalStatusInLibrary    = "in_library"
 	LocalStatusDownloading  = "downloading"
@@ -38,17 +38,14 @@ const (
 	FlagCorruptFile         = "corrupt_file"
 )
 
-// Audit fix actions.
+// Audit fix actions (100% native).
 const (
-	FixActionNone           = "none"
-	FixActionQueueTranscode = "queue_transcode"
-	FixActionFixSubtitles   = "fix_subtitles"
-	FixActionReplaceRelease = "act_replace"
-	FixActionSonarrSearch   = "sonarr_search"
-	FixActionRadarrSearch   = "radarr_search"
-	FixActionNZBGetResume   = "nzbget_resume"
-	FixActionNZBGetRetry    = "nzbget_retry"
-	FixActionPlexScan       = "plex_scan"
+	FixActionNone                  = "none"
+	FixActionQueueTranscode        = "queue_transcode"
+	FixActionFixSubtitles          = "fix_subtitles"
+	FixActionUsenetRetry           = "usenet_retry"
+	FixActionUsenetBlocklistRegrab = "usenet_blocklist_regrab"
+	FixActionUsenetResume          = "usenet_resume"
 )
 
 // StreamingProvider represents a TMDB Watch Provider filter chip.
@@ -163,8 +160,7 @@ type TitleDetails struct {
 	LocalStatus       string               `json:"local_status"`
 	LocalDetail    string               `json:"local_detail,omitempty"`
 	CanRequest      bool                 `json:"can_request"`
-	RequestService  string               `json:"request_service,omitempty"` // newznab | radarr | sonarr
-	ArrOptions      *ArrOptions          `json:"arr_options,omitempty"`
+	RequestService  string               `json:"request_service,omitempty"` // native_usenet
 	TrailerKey      string               `json:"trailer_key,omitempty"`
 	TrailerName     string               `json:"trailer_name,omitempty"`
 	TrailerEmbedURL string               `json:"trailer_embed_url,omitempty"`
@@ -173,28 +169,7 @@ type TitleDetails struct {
 	WatchProgress   *WatchProgress       `json:"watch_progress,omitempty"`
 }
 
-// ArrQualityProfile represents a Radarr or Sonarr quality profile.
-type ArrQualityProfile struct {
-	ID   int    `json:"id"`
-	Name string `json:"name"`
-}
-
-// ArrRootFolder represents a Radarr or Sonarr root folder.
-type ArrRootFolder struct {
-	ID        int    `json:"id"`
-	Path      string `json:"path"`
-	FreeSpace int64  `json:"free_space"`
-}
-
-// ArrOptions holds available profiles and root folders for 1-tap requests.
-type ArrOptions struct {
-	Service         string              `json:"service"` // radarr | sonarr
-	Configured      bool                `json:"configured"`
-	QualityProfiles []ArrQualityProfile `json:"quality_profiles"`
-	RootFolders     []ArrRootFolder     `json:"root_folders"`
-}
-
-// RequestTitleInput is the payload for requesting a movie or TV series.
+// RequestTitleInput is the payload for requesting a movie or TV series via Native Usenet.
 type RequestTitleInput struct {
 	TMDBID           int    `json:"tmdb_id"`
 	MediaType        string `json:"media_type"` // movie | tv
@@ -206,14 +181,6 @@ type RequestTitleInput struct {
 	QualityProfileID int    `json:"quality_profile_id"`
 	RootFolderPath   string `json:"root_folder_path"`
 	SearchNow        bool   `json:"search_now"`
-}
-
-// RequestTitleResult is returned by AcquisitionProvider.RequestTitle.
-type RequestTitleResult struct {
-	Service    string `json:"service"`
-	ExternalID int    `json:"external_id"`
-	Status     string `json:"status"`
-	Message    string `json:"message"`
 }
 
 // MediaRequest is a persisted request row in core.media_requests.
@@ -233,113 +200,6 @@ type MediaRequest struct {
 	ErrorMessage     string    `json:"error_message,omitempty"`
 	CreatedAt        time.Time `json:"created_at"`
 	UpdatedAt        time.Time `json:"updated_at"`
-}
-
-// LibraryHealth summarizes Plex connection and library status.
-type LibraryHealth struct {
-	Configured    bool             `json:"configured"`
-	Reachable     bool             `json:"reachable"`
-	ServerName    string           `json:"server_name,omitempty"`
-	Version       string           `json:"version,omitempty"`
-	TotalItems    int              `json:"total_items"`
-	Sections      []LibrarySection `json:"sections,omitempty"`
-	RecentlyAdded []LibraryItem    `json:"recently_added,omitempty"`
-	Error         string           `json:"error,omitempty"`
-}
-
-// LibrarySection describes one Plex library section.
-type LibrarySection struct {
-	Key   string `json:"key"`
-	Title string `json:"title"`
-	Type  string `json:"type"` // movie | show
-	Count int    `json:"count"`
-}
-
-// LibraryItem represents a movie or show known to Plex.
-type LibraryItem struct {
-	RatingKey       string `json:"rating_key"`
-	Title           string `json:"title"`
-	Year            int    `json:"year"`
-	Type            string `json:"type"` // movie | tv
-	TMDBID          int    `json:"tmdb_id,omitempty"`
-	IMDBID          string `json:"imdb_id,omitempty"`
-	AddedAt         int64  `json:"added_at,omitempty"`
-	DurationMinutes int    `json:"duration_minutes,omitempty"`
-	ThumbPath       string `json:"thumb_path,omitempty"`
-	PosterURL       string `json:"poster_url,omitempty"`
-}
-
-// LibraryInventory is an indexed snapshot of Plex holdings for fast lookup.
-type LibraryInventory struct {
-	MoviesByTMDB map[int]LibraryItem
-	TVByTMDB     map[int]LibraryItem
-	ByTitleYear  map[string]LibraryItem
-	Health       LibraryHealth
-}
-
-// ArrItemStatus holds Radarr/Sonarr status for one TMDB title.
-type ArrItemStatus struct {
-	TMDBID          int
-	ExternalID      int
-	Title           string
-	Monitored       bool
-	HasFile         bool
-	Downloading     bool
-	MissingCount    int
-	Service         string // radarr | sonarr
-	Path            string
-	Status          string // announced | inCinemas | released
-	InCinemas       string
-	DigitalRelease  string
-	PhysicalRelease string
-	RuntimeMinutes  int
-	MovieFileID     int
-	FilePath        string
-	ReleaseGroup    string
-	QualityName     string
-	VideoCodec      string
-}
-
-// QueueProblem represents a stuck, failed, or stalled queue/history item.
-type QueueProblem struct {
-	Service   string `json:"service"` // nzbget | sonarr | radarr
-	ID        int    `json:"id"`
-	Title     string `json:"title"`
-	Status    string `json:"status"`
-	Reason    string `json:"reason"`
-	FixAction string `json:"fix_action"`
-}
-
-// HealthIssue represents a Radarr/Sonarr health check or root folder warning.
-type HealthIssue struct {
-	Service string `json:"service"`
-	Type    string `json:"type"`
-	Message string `json:"message"`
-}
-
-// AcquisitionSnapshot aggregates Radarr, Sonarr, and NZBGet state for discovery cross-ref and auditing.
-type AcquisitionSnapshot struct {
-	RadarrConfigured  bool                     `json:"radarr_configured"`
-	RadarrReachable   bool                     `json:"radarr_reachable"`
-	RadarrError       string                   `json:"radarr_error,omitempty"`
-	RadarrMovieCount  int                      `json:"radarr_movie_count"`
-	RadarrMissing     int                      `json:"radarr_missing"`
-	SonarrConfigured  bool                     `json:"sonarr_configured"`
-	SonarrReachable   bool                     `json:"sonarr_reachable"`
-	SonarrError       string                   `json:"sonarr_error,omitempty"`
-	SonarrSeriesCount int                      `json:"sonarr_series_count"`
-	SonarrMissing     int                      `json:"sonarr_missing"`
-	NZBGetConfigured  bool                     `json:"nzbget_configured"`
-	NZBGetReachable   bool                     `json:"nzbget_reachable"`
-	NZBGetError       string                   `json:"nzbget_error,omitempty"`
-	NZBGetPaused      bool                     `json:"nzbget_paused"`
-	NZBGetQueueCount  int                      `json:"nzbget_queue_count"`
-	MoviesByTMDB      map[int]ArrItemStatus    `json:"-"`
-	TVByTMDB          map[int]ArrItemStatus    `json:"-"`
-	QueueProblems     []QueueProblem           `json:"queue_problems,omitempty"`
-	HealthIssues      []HealthIssue            `json:"health_issues,omitempty"`
-	MissingMovies     []ArrItemStatus          `json:"missing_movies,omitempty"`
-	MissingSeries     []ArrItemStatus          `json:"missing_series,omitempty"`
 }
 
 // AudioStreamInfo describes one audio stream parsed from ffprobe.
@@ -567,7 +427,7 @@ type AuditRun struct {
 type AuditFinding struct {
 	ID         string         `json:"id"`
 	RunID      string         `json:"run_id"`
-	Category   string         `json:"category"` // transcode | nzbget | sonarr | radarr | plex | system
+	Category   string         `json:"category"` // library | usenet | transcode | subtitles | integrity | system
 	Severity   string         `json:"severity"` // critical | warning | info
 	Title      string         `json:"title"`
 	Detail     string         `json:"detail"`
@@ -619,18 +479,6 @@ type SettingView struct {
 type IntegrationConfig struct {
 	TMDBAPIKey           string
 	TMDBRegion           string
-	PlexURL              string
-	PlexToken            string
-	PlexWebURL           string
-	SonarrURL            string
-	SonarrAPIKey         string
-	SonarrWebURL         string
-	RadarrURL            string
-	RadarrAPIKey         string
-	RadarrWebURL         string
-	NZBGetURL            string
-	NZBGetUsername       string
-	NZBGetPassword       string
 	GeminiAPIKey         string
 	GeminiModel          string
 	MediaRoot            string
@@ -640,7 +488,6 @@ type IntegrationConfig struct {
 	TranscodeConcurrency int
 	TranscodeKeepBackup  bool
 	NewznabIndexersJSON  string
-	DownloadEngine       string // native_usenet | nzbget | arr | "" (auto)
 	UsenetSpeedLimitKBPS int64
 	UsenetServersJSON    string
 }

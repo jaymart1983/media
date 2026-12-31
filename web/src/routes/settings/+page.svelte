@@ -15,6 +15,14 @@
     message: string;
   }
 
+  interface UsenetServerSummary {
+    id: string;
+    name: string;
+    host: string;
+    connections: number;
+    enabled: boolean;
+  }
+
   let settings = $state<SettingView[]>([]);
   let isAdmin = $state(false);
   let draftValues = $state<Record<string, string>>({});
@@ -23,14 +31,9 @@
   let saveMsg = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let testResults = $state<TestResult[]>([]);
 
-  // Newznab Usenet Indexers CRUD
+  // Native Usenet & Newznab quick summary (managed under /downloads?tab=servers)
+  let usenetServers = $state<UsenetServerSummary[]>([]);
   let indexers = $state<NewznabIndexer[]>([]);
-  let idxName = $state('');
-  let idxUrl = $state('');
-  let idxKey = $state('');
-  let idxCats = $state('2000,5000');
-  let idxPrio = $state(50);
-  let idxMsg = $state('');
 
   const groupedSettings = $derived.by(() => {
     const map = new Map<string, SettingView[]>();
@@ -83,11 +86,11 @@
         nextDraft[s.key] = s.is_secret ? '' : s.value;
       }
       draftValues = nextDraft;
-      saveMsg = { tone: 'ok', text: 'Encrypted integration overrides saved.' };
+      saveMsg = { tone: 'ok', text: 'Encrypted configuration overrides saved.' };
     } catch (err) {
       saveMsg = {
         tone: 'danger',
-        text: err instanceof Error ? err.message : 'Failed to save integrations'
+        text: err instanceof Error ? err.message : 'Failed to save configuration'
       };
     } finally {
       saving = false;
@@ -125,61 +128,33 @@
       });
       testResults = res.results || [];
     } catch (err) {
-      saveMsg = { tone: 'danger', text: err instanceof Error ? err.message : 'Connection test failed' };
+      saveMsg = { tone: 'danger', text: err instanceof Error ? err.message : 'Health check failed' };
     } finally {
       testing = false;
     }
   }
 
-  async function loadIndexers() {
+  async function loadUsenetSummary() {
     try {
-      const res = await apiFetch<{ indexers: NewznabIndexer[] }>('/api/settings/newznab');
-      indexers = res.indexers || [];
+      const [sRes, iRes] = await Promise.all([
+        apiFetch<{ servers: UsenetServerSummary[] }>('/api/usenet/servers'),
+        apiFetch<{ indexers: NewznabIndexer[] }>('/api/settings/newznab')
+      ]);
+      usenetServers = sRes.servers || [];
+      indexers = iRes.indexers || [];
     } catch {
+      usenetServers = [];
       indexers = [];
     }
   }
 
-  async function addIndexer(e: SubmitEvent) {
-    e.preventDefault();
-    idxMsg = '';
-    try {
-      const res = await apiFetch<{ indexers: NewznabIndexer[] }>('/api/settings/newznab', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: idxName.trim(),
-          base_url: idxUrl.trim(),
-          api_key: idxKey.trim(),
-          categories: idxCats.trim() || '2000,5000',
-          priority: Number(idxPrio) || 50,
-          enabled: true
-        })
-      });
-      indexers = res.indexers || [];
-      idxName = '';
-      idxUrl = '';
-      idxKey = '';
-      idxMsg = 'Saved encrypted Newznab indexer.';
-    } catch (err) {
-      idxMsg = err instanceof Error ? err.message : 'Failed to save indexer';
-    }
-  }
-
-  async function removeIndexer(id: string) {
-    const res = await apiFetch<{ indexers: NewznabIndexer[] }>(
-      `/api/settings/newznab/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
-    );
-    indexers = res.indexers || [];
-  }
-
   $effect(() => {
-    void Promise.all([loadIntegrations(), loadIndexers()]);
+    void Promise.all([loadIntegrations(), loadUsenetSummary()]);
   });
 
   const extraTabs = $derived<ProfileSettingsTab[]>([
-    { id: 'integrations', label: 'Integrations', icon: 'plug', content: integrationsTab },
-    { id: 'appearance', label: 'Appearance', icon: 'palette', content: appearanceTab },
+    { id: 'integrations', label: 'Native Stack', icon: 'plug', content: integrationsTab },
+    { id: 'appearance', label: 'Playback & UI', icon: 'palette', content: appearanceTab },
     { id: 'mcp', label: 'Connected AI & MCP', icon: 'sliders', content: mcpTab },
     { id: 'notifications', label: 'Notifications', icon: 'bell', content: notificationsTab }
   ]);
@@ -193,14 +168,14 @@
   <div style="display:flex;flex-direction:column;gap:1rem;">
     <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.75rem;">
       <div>
-        <h2 style="margin:0 0 0.25rem;font-size:1.1rem;">Media Stack Integrations</h2>
+        <h2 style="margin:0 0 0.25rem;font-size:1.1rem;">Native Media Stack Configuration</h2>
         <p style="margin:0;color:var(--text-muted);font-size:0.88rem;">
-          Values fall back automatically to environment variables. Admin overrides saved here are encrypted at rest with AES-256-GCM in PostgreSQL.
+          100% native configuration for TMDB discovery, Gemini AI Audit, local storage paths, and Intel QSV transcoding. Admin overrides are encrypted at rest with AES-256-GCM in PostgreSQL.
         </p>
       </div>
       {#if isAdmin}
         <button type="button" class="mwap-btn" disabled={testing} onclick={() => void runConnectionTests()}>
-          {testing ? 'Testing…' : 'Test Connections'}
+          {testing ? 'Checking…' : 'Test Native Stack'}
         </button>
       {/if}
     </div>
@@ -221,7 +196,7 @@
             <div style="display:flex;justify-content:space-between;align-items:center;">
               <strong style="text-transform:uppercase;font-size:0.82rem;">{tr.service}</strong>
               <span class="status-pill {tr.ok ? 'ok' : tr.configured ? 'danger' : 'muted'}">
-                {tr.ok ? 'Connected' : tr.configured ? 'Error' : 'Unset'}
+                {tr.ok ? 'Healthy' : tr.configured ? 'Error' : 'Unset'}
               </span>
             </div>
             <span style="font-size:0.78rem;color:var(--text-muted);">{tr.message}</span>
@@ -278,53 +253,42 @@
         </div>
       {:else}
         <p style="margin:0;font-size:0.86rem;color:var(--text-muted);">
-          Sign in with an admin account to update integration keys or run live connection tests.
+          Sign in with an admin account to update API keys or run live stack health checks.
         </p>
       {/if}
     </form>
 
-    <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
-      <div>
-        <h3 style="margin:0 0 0.2rem;font-size:1rem;">Newznab Usenet Indexers (Zero Torrents)</h3>
-        <p style="margin:0;font-size:0.84rem;color:var(--text-muted);">
-          Indexers load from <code>MEDIA_NEWZNAB_INDEXERS_JSON</code> and AES-256-GCM encrypted DB records below.
+    <!-- Quick Link & Summary for Built-in Native Usenet Servers & Newznab Indexers -->
+    <div class="mwap-card" style="padding:1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.85rem;">
+      <div style="display:flex;flex-direction:column;gap:0.35rem;">
+        <h3 style="margin:0;font-size:1rem;">Built-in Native Usenet Engine &amp; Newznab Indexers</h3>
+        <div style="display:flex;flex-wrap:wrap;gap:0.45rem;align-items:center;">
+          <span class="status-pill {usenetServers.filter((s) => s.enabled).length > 0 ? 'ok' : 'warn'}">
+            {usenetServers.filter((s) => s.enabled).length} NNTP Server(s)
+          </span>
+          <span class="status-pill {indexers.filter((i) => i.enabled).length > 0 ? 'ok' : 'warn'}">
+            {indexers.filter((i) => i.enabled).length} Newznab Indexer(s)
+          </span>
+          {#if usenetServers.length > 0}
+            <span style="font-size:0.82rem;color:var(--text-muted);">
+              {usenetServers.map((s) => `${s.name} (${s.connections} conns)`).join(' · ')}
+            </span>
+          {/if}
+        </div>
+        <p style="margin:0;font-size:0.82rem;color:var(--text-muted);">
+          Manage NNTP servers, TLS connection tests, Newznab indexers, quality profiles, and blocklist in Downloads.
         </p>
       </div>
-      {#if idxMsg}
-        <div style="font-size:0.84rem;color:var(--accent);">{idxMsg}</div>
-      {/if}
-      {#if indexers.length > 0}
-        <div style="display:flex;flex-direction:column;gap:0.45rem;">
-          {#each indexers as ix (ix.id)}
-            <div style="border:1px solid var(--border);border-radius:10px;padding:0.65rem 0.8rem;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
-              <div>
-                <strong>{ix.name}</strong>
-                <span class="status-pill {ix.source === 'db' ? 'info' : 'ok'}" style="margin-left:0.4rem;">{ix.source || 'db'}</span>
-                <div style="font-size:0.78rem;color:var(--text-muted);">{ix.base_url} · cats {ix.categories} · key {ix.api_key_mask || 'saved'}</div>
-              </div>
-              {#if isAdmin && ix.source === 'db'}
-                <button type="button" class="mwap-btn" onclick={() => void removeIndexer(ix.id)}>Remove</button>
-              {/if}
-            </div>
-          {/each}
-        </div>
-      {/if}
-      {#if isAdmin}
-        <form style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:0.55rem;" onsubmit={addIndexer}>
-          <input class="mwap-input" required placeholder="Indexer Name (e.g. NZBgeek)" bind:value={idxName} />
-          <input class="mwap-input" required placeholder="https://api.indexer.example" bind:value={idxUrl} />
-          <input class="mwap-input" required type="password" placeholder="Newznab API Key" bind:value={idxKey} />
-          <input class="mwap-input" placeholder="Categories (2000,5000)" bind:value={idxCats} />
-          <button type="submit" class="mwap-btn mwap-btn-primary">Add Indexer</button>
-        </form>
-      {/if}
+      <a href="/downloads?tab=servers" class="mwap-btn mwap-btn-primary">
+        Downloads → Usenet Servers &amp; Indexers
+      </a>
     </div>
   </div>
 {/snippet}
 
 {#snippet appearanceTab()}
   <div style="display:flex;flex-direction:column;gap:0.9rem;">
-    <h2 style="margin:0;font-size:1.1rem;">Cinema UI, Trailers &amp; TV Devices</h2>
+    <h2 style="margin:0;font-size:1.1rem;">Playback, Trailers &amp; TV Devices</h2>
     <ThemePicker />
 
     <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
@@ -406,7 +370,7 @@
   <div style="display:flex;flex-direction:column;gap:0.5rem;">
     <h2 style="margin:0;font-size:1.1rem;">Notifications</h2>
     <p style="margin:0;color:var(--text-muted);font-size:0.9rem;">
-      Real-time transcode job progress, library scan completions, and daily Gemini AI Media Audit alerts stream automatically over SSE.
+      Real-time Native Usenet download progress, QSV transcode updates, library scan completions, and daily Gemini AI Media Audit alerts stream automatically over SSE.
     </p>
   </div>
 {/snippet}

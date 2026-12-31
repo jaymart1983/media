@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"encoding/xml"
@@ -13,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,18 +23,27 @@ type NewznabClient struct {
 	resolver   *SettingsResolver
 	box        *SecretBox
 	httpClient *http.Client
+
+	cacheMu     sync.RWMutex
+	searchCache map[string]cachedSearchEntry
 }
 
-// NewNewznabClient builds a multi-indexer Newznab + NZBGet direct client.
+type cachedSearchEntry struct {
+	expiresAt time.Time
+	releases  []InteractiveRelease
+}
+
+// NewNewznabClient builds a multi-indexer Newznab direct client for the Built-in Native Usenet Engine.
 func NewNewznabClient(store Store, resolver *SettingsResolver, box *SecretBox, httpClient *http.Client) *NewznabClient {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 18 * time.Second}
+		httpClient = &http.Client{Timeout: 12 * time.Second}
 	}
 	return &NewznabClient{
-		store:      store,
-		resolver:   resolver,
-		box:        box,
-		httpClient: httpClient,
+		store:       store,
+		resolver:    resolver,
+		box:         box,
+		httpClient:  httpClient,
+		searchCache: make(map[string]cachedSearchEntry),
 	}
 }
 
@@ -178,7 +187,25 @@ type newznabXMLItem struct {
 	} `xml:"attr"`
 }
 
-// SearchAll searches all enabled Newznab indexers and returns deduplicated, scored Usenet releases.
+var rxNewznabPunct = regexp.MustCompile(`[:'"!?,()\[\]/\\]+`)
+var rxMultiSpace = regexp.MustCompile(`\s+`)
+
+// cleanNewznabTitle normalizes punctuation so Newznab text search reliably matches titles with colons/hyphens/apostrophes.
+func cleanNewznabTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "—", " ")
+	s = strings.ReplaceAll(s, "–", " ")
+	s = strings.ReplaceAll(s, "-", " ")
+	s = rxNewznabPunct.ReplaceAllString(s, " ")
+	s = rxMultiSpace.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+// SearchAll searches all enabled Newznab indexers (ID-first with automatic title+year fallback)
+// and returns deduplicated, scored Usenet releases.
 func (c *NewznabClient) SearchAll(ctx context.Context, mediaType string, tmdbID int, title string, year int, blacklist []string) ([]NewznabRelease, error) {
 	indexers := c.ResolveIndexers(ctx)
 	enabled := make([]NewznabIndexer, 0, len(indexers))
@@ -200,8 +227,15 @@ func (c *NewznabClient) SearchAll(ctx context.Context, mediaType string, tmdbID 
 	all := make([]NewznabRelease, 0)
 	var lastErr error
 
+	params := InteractiveSearchParams{
+		Query:     strings.TrimSpace(title),
+		Year:      year,
+		MediaType: mediaType,
+		TMDBID:    tmdbID,
+	}
+
 	for _, ix := range enabled {
-		rels, err := c.searchIndexer(ctx, ix, mediaType, tmdbID, title, year)
+		rels, err := c.searchIndexerWithFallback(ctx, ix, params)
 		if err != nil {
 			lastErr = err
 			continue
@@ -231,37 +265,15 @@ func (c *NewznabClient) SearchAll(ctx context.Context, mediaType string, tmdbID 
 	return all, nil
 }
 
-func (c *NewznabClient) searchIndexer(ctx context.Context, ix NewznabIndexer, mediaType string, tmdbID int, title string, year int) ([]NewznabRelease, error) {
+// fetchNewznabFeed executes a single Newznab API request and parses RSS XML releases.
+func (c *NewznabClient) fetchNewznabFeed(ctx context.Context, ix NewznabIndexer, params url.Values) ([]NewznabRelease, error) {
 	apiURL := ix.BaseURL
 	if !strings.HasSuffix(strings.ToLower(apiURL), "/api") {
 		apiURL += "/api"
 	}
-	params := url.Values{}
 	params.Set("apikey", ix.APIKey)
-	params.Set("limit", "40")
-
-	if mediaType == "tv" {
-		params.Set("t", "tvsearch")
-		params.Set("cat", "5000")
-		if tmdbID > 0 {
-			params.Set("tmdbid", strconv.Itoa(tmdbID))
-		}
-		if strings.TrimSpace(title) != "" {
-			params.Set("q", strings.TrimSpace(title))
-		}
-	} else {
-		params.Set("t", "movie")
-		params.Set("cat", "2000")
-		if tmdbID > 0 {
-			params.Set("tmdbid", strconv.Itoa(tmdbID))
-		}
-		q := strings.TrimSpace(title)
-		if year > 0 && q != "" {
-			q = fmt.Sprintf("%s %d", q, year)
-		}
-		if q != "" {
-			params.Set("q", q)
-		}
+	if params.Get("limit") == "" {
+		params.Set("limit", "60")
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"?"+params.Encode(), nil)
@@ -312,6 +324,176 @@ func (c *NewznabClient) searchIndexer(ctx context.Context, ix NewznabIndexer, me
 		})
 	}
 	return out, nil
+}
+
+// searchIndexerWithFallback tries structured ID search first (tmdbid/imdbid/tvdbid without overly restrictive q),
+// and if 0 candidates return, automatically falls back to clean title+year (movies) or title+SxxExx/title (TV).
+func (c *NewznabClient) searchIndexerWithFallback(ctx context.Context, ix NewznabIndexer, p InteractiveSearchParams) ([]NewznabRelease, error) {
+	mt := strings.ToLower(strings.TrimSpace(p.MediaType))
+	cleanQ := cleanNewznabTitle(p.Query)
+	hasID := p.TMDBID > 0 || strings.TrimSpace(p.IMDBID) != "" || p.TVDBID > 0
+
+	var lastErr error
+
+	// Pass 1: Structured ID search (tmdbid / imdbid / tvdbid) without mixing q (many Newznab indexers return 0 when both are combined)
+	if hasID && (mt == "movie" || mt == "tv") {
+		idParams := url.Values{}
+		if mt == "tv" {
+			idParams.Set("t", "tvsearch")
+			cat := strings.TrimSpace(p.Category)
+			if cat == "" {
+				cat = "5000"
+			}
+			idParams.Set("cat", cat)
+			if p.TMDBID > 0 {
+				idParams.Set("tmdbid", strconv.Itoa(p.TMDBID))
+			}
+			if p.TVDBID > 0 {
+				idParams.Set("tvdbid", strconv.Itoa(p.TVDBID))
+			}
+			if p.IMDBID != "" {
+				idParams.Set("imdbid", strings.TrimPrefix(strings.TrimSpace(p.IMDBID), "tt"))
+			}
+			if p.Season > 0 {
+				idParams.Set("season", strconv.Itoa(p.Season))
+			}
+			if p.Episode > 0 {
+				idParams.Set("ep", strconv.Itoa(p.Episode))
+			}
+		} else {
+			idParams.Set("t", "movie")
+			cat := strings.TrimSpace(p.Category)
+			if cat == "" {
+				cat = "2000"
+			}
+			idParams.Set("cat", cat)
+			if p.TMDBID > 0 {
+				idParams.Set("tmdbid", strconv.Itoa(p.TMDBID))
+			}
+			if p.IMDBID != "" {
+				idParams.Set("imdbid", strings.TrimPrefix(strings.TrimSpace(p.IMDBID), "tt"))
+			}
+		}
+		rels, err := c.fetchNewznabFeed(ctx, ix, idParams)
+		if err != nil {
+			lastErr = err
+		} else if len(rels) > 0 {
+			return rels, nil
+		}
+	}
+
+	// Pass 2: Clean title + year (movies) or title + SxxExx / title (TV) fallback
+	if cleanQ == "" {
+		return nil, lastErr
+	}
+
+	switch mt {
+	case "tv":
+		cat := strings.TrimSpace(p.Category)
+		if cat == "" {
+			cat = "5000"
+		}
+		// 2a: tvsearch with clean title + season/ep params
+		tvParams := url.Values{}
+		tvParams.Set("t", "tvsearch")
+		tvParams.Set("cat", cat)
+		tvParams.Set("q", cleanQ)
+		if p.Season > 0 {
+			tvParams.Set("season", strconv.Itoa(p.Season))
+		}
+		if p.Episode > 0 {
+			tvParams.Set("ep", strconv.Itoa(p.Episode))
+		}
+		rels, err := c.fetchNewznabFeed(ctx, ix, tvParams)
+		if err == nil && len(rels) > 0 {
+			return rels, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+
+		// 2b: general search with formatted SxxExx / Sxx token
+		genQ := cleanQ
+		if p.Season > 0 && p.Episode > 0 {
+			genQ = fmt.Sprintf("%s S%02dE%02d", cleanQ, p.Season, p.Episode)
+		} else if p.Season > 0 {
+			genQ = fmt.Sprintf("%s S%02d", cleanQ, p.Season)
+		}
+		genParams := url.Values{}
+		genParams.Set("t", "search")
+		genParams.Set("cat", cat)
+		genParams.Set("q", genQ)
+		rels, err = c.fetchNewznabFeed(ctx, ix, genParams)
+		if err == nil && len(rels) > 0 {
+			return rels, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+		return nil, lastErr
+
+	case "movie":
+		cat := strings.TrimSpace(p.Category)
+		if cat == "" {
+			cat = "2000"
+		}
+		movieQ := cleanQ
+		if p.Year > 0 && !strings.Contains(movieQ, strconv.Itoa(p.Year)) {
+			movieQ = fmt.Sprintf("%s %d", cleanQ, p.Year)
+		}
+		// 2a: movie search with clean title + year
+		mParams := url.Values{}
+		mParams.Set("t", "movie")
+		mParams.Set("cat", cat)
+		mParams.Set("q", movieQ)
+		rels, err := c.fetchNewznabFeed(ctx, ix, mParams)
+		if err == nil && len(rels) > 0 {
+			return rels, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+
+		// 2b: general search with clean title + year (some indexers only match q under t=search)
+		sParams := url.Values{}
+		sParams.Set("t", "search")
+		sParams.Set("cat", cat)
+		sParams.Set("q", movieQ)
+		rels, err = c.fetchNewznabFeed(ctx, ix, sParams)
+		if err == nil && len(rels) > 0 {
+			return rels, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+
+		// 2c: if year was included, retry clean title alone
+		if movieQ != cleanQ {
+			sParams2 := url.Values{}
+			sParams2.Set("t", "search")
+			sParams2.Set("cat", cat)
+			sParams2.Set("q", cleanQ)
+			rels, err = c.fetchNewznabFeed(ctx, ix, sParams2)
+			if err == nil && len(rels) > 0 {
+				return rels, nil
+			}
+			if err != nil {
+				lastErr = err
+			}
+		}
+		return nil, lastErr
+
+	default:
+		sParams := url.Values{}
+		sParams.Set("t", "search")
+		if cat := strings.TrimSpace(p.Category); cat != "" {
+			sParams.Set("cat", cat)
+		} else if ix.Categories != "" {
+			sParams.Set("cat", ix.Categories)
+		}
+		sParams.Set("q", cleanQ)
+		return c.fetchNewznabFeed(ctx, ix, sParams)
+	}
 }
 
 // TestIndexer runs a lightweight Newznab caps request against an indexer.
@@ -434,116 +616,4 @@ func ScoreNewznabRelease(rel NewznabRelease) NewznabRelease {
 	rel.Score = score
 	rel.Reasons = reasons
 	return rel
-}
-
-// NZBGetAppend queues an NZB URL directly into NZBGet via JSON-RPC `append` and returns the assigned NZBID.
-func (c *NewznabClient) NZBGetAppend(ctx context.Context, filename, nzbURL, category string) (int, error) {
-	cfg := c.resolver.Resolve(ctx)
-	if cfg.NZBGetURL == "" {
-		return 0, fmt.Errorf("NZBGet URL not configured")
-	}
-	// NZBGet JSON-RPC append(Filename, Content/URL, Category, Priority, AddToTop, AddPaused, DupeKey, DupeScore, DupeMode)
-	payload, _ := json.Marshal(map[string]any{
-		"version": "1.1",
-		"method":  "append",
-		"params":  []any{filename, nzbURL, category, 0, false, false, "", 0, "SCORE"},
-		"id":      1,
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.NZBGetURL+"/jsonrpc", bytes.NewReader(payload))
-	if err != nil {
-		return 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if cfg.NZBGetUsername != "" || cfg.NZBGetPassword != "" {
-		req.SetBasicAuth(cfg.NZBGetUsername, cfg.NZBGetPassword)
-	}
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("nzbget append HTTP %d", resp.StatusCode)
-	}
-	var parsed struct {
-		Result int `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return 0, err
-	}
-	if parsed.Error != nil {
-		return 0, fmt.Errorf("nzbget append error: %s", parsed.Error.Message)
-	}
-	if parsed.Result <= 0 {
-		return 0, fmt.Errorf("nzbget rejected append (result=%d)", parsed.Result)
-	}
-	return parsed.Result, nil
-}
-
-// NZBGetGroupInfo represents live progress for an active NZBGet download.
-type NZBGetGroupInfo struct {
-	NZBID           int    `json:"NZBID"`
-	NZBName         string `json:"NZBName"`
-	Status          string `json:"Status"`
-	FileSizeMB      int64  `json:"FileSizeMB"`
-	RemainingSizeMB int64  `json:"RemainingSizeMB"`
-	DestDir         string `json:"DestDir"`
-}
-
-// NZBGetHistoryInfo represents a completed or failed NZBGet job.
-type NZBGetHistoryInfo struct {
-	NZBID        int    `json:"NZBID"`
-	Name         string `json:"Name"`
-	Status       string `json:"Status"`
-	ParStatus    string `json:"ParStatus"`
-	UnpackStatus string `json:"UnpackStatus"`
-	DestDir      string `json:"DestDir"`
-}
-
-// NZBGetPoll returns global download rate (bytes/sec), active groups, and recent history.
-func (c *NewznabClient) NZBGetPoll(ctx context.Context) (int64, []NZBGetGroupInfo, []NZBGetHistoryInfo, error) {
-	cfg := c.resolver.Resolve(ctx)
-	if cfg.NZBGetURL == "" {
-		return 0, nil, nil, fmt.Errorf("nzbget not configured")
-	}
-	rpc := func(method string, params []any, out any) error {
-		body, _ := json.Marshal(map[string]any{"version": "1.1", "method": method, "params": params, "id": 1})
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.NZBGetURL+"/jsonrpc", bytes.NewReader(body))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if cfg.NZBGetUsername != "" || cfg.NZBGetPassword != "" {
-			req.SetBasicAuth(cfg.NZBGetUsername, cfg.NZBGetPassword)
-		}
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			return err
-		}
-		defer resp.Body.Close()
-		return json.NewDecoder(resp.Body).Decode(out)
-	}
-
-	var statusResp struct {
-		Result struct {
-			DownloadRate int64 `json:"DownloadRate"`
-		} `json:"result"`
-	}
-	if err := rpc("status", []any{}, &statusResp); err != nil {
-		return 0, nil, nil, err
-	}
-	var groupsResp struct {
-		Result []NZBGetGroupInfo `json:"result"`
-	}
-	_ = rpc("listgroups", []any{}, &groupsResp)
-
-	var histResp struct {
-		Result []NZBGetHistoryInfo `json:"result"`
-	}
-	_ = rpc("history", []any{false}, &histResp)
-
-	return statusResp.Result.DownloadRate, groupsResp.Result, histResp.Result, nil
 }

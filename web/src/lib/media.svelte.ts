@@ -20,12 +20,34 @@ export interface LibraryGenreStat {
 
 export interface DiscoverMetaResponse {
   tmdb_configured: boolean;
+  usenet_configured?: boolean;
+  newznab_configured?: boolean;
   region: string;
   providers: StreamingProvider[];
   movie_genres: Genre[];
   tv_genres: Genre[];
   library_movie_genres?: LibraryGenreStat[];
   library_tv_genres?: LibraryGenreStat[];
+}
+
+export interface InteractiveRelease {
+  guid: string;
+  title: string;
+  indexer: string;
+  indexer_name?: string;
+  nzb_url: string;
+  size_bytes: number;
+  age_days: number;
+  pub_date?: string;
+  resolution: string;
+  codec: string;
+  audio: string;
+  hdr: boolean;
+  score: number;
+  score_breakdown: string[];
+  rejected: boolean;
+  rejected_reasons?: string[];
+  is_blocklisted: boolean;
 }
 
 export interface LibraryScanStatus {
@@ -68,13 +90,6 @@ export interface DiscoverResult {
   configured: boolean;
   notice?: string;
   items: DiscoverItem[];
-}
-
-export interface ArrOptions {
-  service: string;
-  configured: boolean;
-  quality_profiles: { id: number; name: string }[];
-  root_folders: { id: number; path: string; free_space: number }[];
 }
 
 export interface CastMember {
@@ -392,7 +407,6 @@ export interface TitleDetails {
   local_detail?: string;
   can_request: boolean;
   request_service?: string;
-  arr_options?: ArrOptions;
   trailer_key?: string;
   trailer_name?: string;
   trailer_embed_url?: string;
@@ -1063,6 +1077,7 @@ class DiscoverClientCache {
   private trailers = new Map<string, CacheBox<TrailerInfo>>();
   private trailerStreams = new Map<string, CacheBox<TrailerStreamMeta>>();
   private persons = new Map<string, CacheBox<PersonCreditsResponse>>();
+  private nzbReleases = new Map<string, CacheBox<InteractiveRelease[]>>();
   private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
 
   getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
@@ -1140,12 +1155,28 @@ class DiscoverClientCache {
     this.persons.set(key, { data, fetchedAt: Date.now() });
   }
 
+  getNZBReleases(key: string): InteractiveRelease[] | null {
+    const hit = this.nzbReleases.get(key);
+    if (!hit) return null;
+    // Short 3-minute frontend cache so hovering/reopening doesn't hammer indexers
+    if (Date.now() - hit.fetchedAt > 3 * 60 * 1000) {
+      this.nzbReleases.delete(key);
+      return null;
+    }
+    return hit.data;
+  }
+
+  setNZBReleases(key: string, data: InteractiveRelease[]): void {
+    this.nzbReleases.set(key, { data, fetchedAt: Date.now() });
+  }
+
   clear(): void {
     this.results.clear();
     this.details.clear();
     this.trailers.clear();
     this.trailerStreams.clear();
     this.persons.clear();
+    this.nzbReleases.clear();
     this.metaBox = null;
   }
 }

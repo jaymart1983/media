@@ -43,7 +43,7 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("DELETE /api/watchlist/{id}", reqCinemaAuth(s.handleDeleteWatchlist))
 	mux.Handle("POST /api/watchlist/check", reqAuth(s.handleRunWatchlistCheck))
 
-	// Direct Download & Live Activity Pipeline (Native Usenet / NZBGet / *arr)
+	// Direct Download & Live Activity Pipeline (100% Built-in Native Usenet Engine)
 	mux.Handle("GET /api/activities", reqCinemaAuth(s.handleListActivities))
 	mux.Handle("POST /api/downloads", reqCinemaAuth(s.handleStartDownload))
 	mux.Handle("GET /api/newznab/search", reqAuth(s.handleInteractiveNewznabSearch))

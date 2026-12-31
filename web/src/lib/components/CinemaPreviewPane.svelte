@@ -30,6 +30,7 @@
     onMoreInfo,
     onDownload,
     onWatchlist,
+    onPickNZB,
     onPlayItem,
     onSelectSimilar,
     onSelectActor
@@ -44,6 +45,7 @@
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
     onWatchlist?: (it: PreviewCandidate) => void;
+    onPickNZB?: (it: PreviewCandidate) => void;
     onPlayItem?: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
     onSelectActor?: (actor: CastMember) => void;
@@ -739,6 +741,20 @@
               {#if onWatchlist && !item.library_item_id && !item.show_group}
                 <button type="button" class="mwap-btn" onclick={() => onWatchlist(item)}>
                   + Watchlist
+                </button>
+              {/if}
+
+              {#if onPickNZB && !dark && !tvToken && item.tmdb_id > 0}
+                {@const cachedNzbs = discoverCache.getNZBReleases(`${item.media_type}:${item.tmdb_id}`)}
+                {@const cachedCount = cachedNzbs ? cachedNzbs.filter((r) => !r.rejected && !r.is_blocklisted).length : null}
+                <button
+                  type="button"
+                  class="mwap-btn"
+                  style={cachedCount && cachedCount > 0 ? 'border-color:#10b981;color:#10b981;' : ''}
+                  onclick={() => onPickNZB(item)}
+                  title="View & pick available Usenet NZB releases"
+                >
+                  {cachedCount !== null ? (cachedCount > 0 ? `NZB · ${cachedCount}` : 'No NZBs') : 'NZB Releases'}
                 </button>
               {/if}
 

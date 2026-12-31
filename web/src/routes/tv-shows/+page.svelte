@@ -7,7 +7,13 @@
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
-  import { mediaStore, type PreviewCandidate, type TVShowGroup } from '$lib/media.svelte';
+  import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
+  import {
+    mediaStore,
+    type InteractiveRelease,
+    type PreviewCandidate,
+    type TVShowGroup
+  } from '$lib/media.svelte';
 
   let shows = $state<TVShowGroup[]>([]);
   let search = $state('');
@@ -50,10 +56,23 @@
   let monitorNotice = $state('');
   let grabbingEpKey = $state<string | null>(null);
 
+  // Inline Interactive NZB Picker state inside Episodes Drawer
+  let inlineSearchTarget = $state<{
+    label: string;
+    season: number;
+    episode: number;
+  } | null>(null);
+  let inlineReleases = $state<InteractiveRelease[]>([]);
+  let inlineSearching = $state(false);
+  let inlineSearchError = $state('');
+
   async function openEpisodesDrawer(show: TVShowGroup) {
     monitorShow = show;
     monitorNotice = '';
     monitorSeasons = [];
+    inlineSearchTarget = null;
+    inlineReleases = [];
+    inlineSearchError = '';
     monitorLoading = true;
     try {
       if (show.tmdb_id > 0) {
@@ -145,16 +164,30 @@
     }
   }
 
-  function interactiveSearchEpisode(show: TVShowGroup, season: number, episode = 0) {
-    const qs = new URLSearchParams({
-      tab: 'search',
-      media_type: 'tv',
-      q: show.title
-    });
-    if (show.tmdb_id > 0) qs.set('tmdb_id', String(show.tmdb_id));
-    if (season > 0) qs.set('season', String(season));
-    if (episode > 0) qs.set('episode', String(episode));
-    void goto(`/downloads?${qs.toString()}`);
+  async function interactiveSearchEpisode(show: TVShowGroup, season: number, episode = 0) {
+    const label =
+      episode > 0
+        ? `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}`
+        : `Season ${season}`;
+    inlineSearchTarget = { label, season, episode };
+    inlineSearching = true;
+    inlineSearchError = '';
+    inlineReleases = [];
+    try {
+      const qs = new URLSearchParams({
+        media_type: 'tv',
+        q: show.title
+      });
+      if (show.tmdb_id > 0) qs.set('tmdb_id', String(show.tmdb_id));
+      if (season > 0) qs.set('season', String(season));
+      if (episode > 0) qs.set('episode', String(episode));
+      const res = await apiFetch<{ releases: InteractiveRelease[] }>(`/api/newznab/search?${qs.toString()}`);
+      inlineReleases = res.releases || [];
+    } catch (err) {
+      inlineSearchError = err instanceof Error ? err.message : 'Newznab search failed';
+    } finally {
+      inlineSearching = false;
+    }
   }
 
   const activeSeasonView = $derived(
@@ -436,12 +469,54 @@
                 type="button"
                 class="mwap-btn"
                 style="padding:0.3rem 0.65rem;font-size:0.8rem;"
-                onclick={() => monitorShow && interactiveSearchEpisode(monitorShow, activeSeasonView.season_number, 0)}
+                onclick={() => monitorShow && void interactiveSearchEpisode(monitorShow, activeSeasonView.season_number, 0)}
               >
-                Interactive Search Season
+                Pick NZB (Season {activeSeasonView.season_number})
               </button>
             </div>
           </div>
+
+          {#if inlineSearchTarget && monitorShow}
+            <div style="display:flex;flex-direction:column;gap:0.4rem;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <span style="font-size:0.82rem;font-weight:600;">
+                  NZB Releases · {monitorShow.title} {inlineSearchTarget.label}
+                </span>
+                <button
+                  type="button"
+                  class="mwap-btn"
+                  style="padding:0.2rem 0.5rem;font-size:0.75rem;"
+                  onclick={() => (inlineSearchTarget = null)}
+                >
+                  Hide
+                </button>
+              </div>
+              <NZBReleasePicker
+                title={monitorShow.title}
+                mediaType="tv"
+                tmdbId={monitorShow.tmdb_id}
+                year={monitorShow.year}
+                season={inlineSearchTarget.season}
+                episode={inlineSearchTarget.episode}
+                posterUrl={monitorShow.poster_url || ''}
+                releases={inlineReleases}
+                loading={inlineSearching}
+                error={inlineSearchError}
+                onRefresh={() =>
+                  monitorShow &&
+                  inlineSearchTarget &&
+                  void interactiveSearchEpisode(
+                    monitorShow,
+                    inlineSearchTarget.season,
+                    inlineSearchTarget.episode
+                  )
+                }
+                onGrabbed={(relTitle) => {
+                  monitorNotice = `Grabbed "${relTitle}" via Native Usenet Engine!`;
+                }}
+              />
+            </div>
+          {/if}
 
           <div class="ep-list">
             {#each activeSeasonView.episodes as ep (`${ep.season_number}-${ep.episode_number}`)}
@@ -489,9 +564,9 @@
                       type="button"
                       class="mwap-btn"
                       style="padding:0.25rem 0.55rem;font-size:0.78rem;"
-                      onclick={() => monitorShow && interactiveSearchEpisode(monitorShow, ep.season_number, ep.episode_number)}
+                      onclick={() => monitorShow && void interactiveSearchEpisode(monitorShow, ep.season_number, ep.episode_number)}
                     >
-                      Search
+                      Pick NZB
                     </button>
                   {:else}
                     <span style="font-size:0.75rem;color:var(--text-muted);">Unaired</span>

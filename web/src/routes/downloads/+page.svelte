@@ -1,9 +1,16 @@
 <script lang="ts">
   import { page } from '$app/state';
-  import { apiFetch } from '@mwap/ui';
-  import { formatBytes, formatDuration, mediaStore, type WatchlistItem } from '$lib/media.svelte';
+  import { apiFetch, Dialog } from '@mwap/ui';
+  import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
+  import {
+    formatBytes,
+    formatDuration,
+    mediaStore,
+    type InteractiveRelease,
+    type WatchlistItem
+  } from '$lib/media.svelte';
 
-  type TabId = 'queue' | 'search' | 'calendar' | 'rules' | 'servers';
+  type TabId = 'queue' | 'calendar' | 'rules' | 'servers';
 
   interface UsenetJob {
     id: string;
@@ -32,7 +39,6 @@
 
   interface UsenetStatusResp {
     engine_mode: string;
-    configured_engine: string;
     paused: boolean;
     speed_bps: number;
     speed_limit_kbps: number;
@@ -43,28 +49,9 @@
     active_jobs: number;
     queued_jobs: number;
     servers_count: number;
-    nzbget_configured: boolean;
+    server_names?: string[];
     queue: UsenetJob[];
     history: UsenetJob[];
-  }
-
-  interface InteractiveRelease {
-    guid: string;
-    title: string;
-    indexer: string;
-    nzb_url: string;
-    size_bytes: number;
-    age_days: number;
-    pub_date?: string;
-    resolution: string;
-    codec: string;
-    audio: string;
-    hdr: boolean;
-    score: number;
-    score_breakdown: string[];
-    rejected: boolean;
-    rejected_reasons?: string[];
-    is_blocklisted: boolean;
   }
 
   interface QualityProfile {
@@ -153,24 +140,23 @@
   let dragActive = $state(false);
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
-  // Interactive Search state
-  let searchQuery = $state('');
-  let searchMediaType = $state<'all' | 'movie' | 'tv'>('all');
-  let searchTMDBID = $state('');
-  let searchSeason = $state('');
-  let searchEpisode = $state('');
-  let searchProfileID = $state('');
-  let searchResults = $state<InteractiveRelease[]>([]);
-  let searching = $state(false);
-  let searchSortBy = $state<'score' | 'size' | 'age' | 'title'>('score');
-  let searchSortAsc = $state(false);
-  let grabbingKey = $state<string | null>(null);
-  let showRejected = $state(true);
-
-  // Watchlist & Calendar state
+  // Watchlist & Calendar state + inline NZB Picker dialog
   let calendarEvents = $state<CalendarEvent[]>([]);
   let watchlist = $state<WatchlistItem[]>([]);
   let checkingWatchlist = $state(false);
+  let pickerOpen = $state(false);
+  let pickerTarget = $state<{
+    title: string;
+    mediaType: 'movie' | 'tv';
+    tmdbId: number;
+    year: number;
+    season: number;
+    episode: number;
+    posterUrl: string;
+  } | null>(null);
+  let pickerReleases = $state<InteractiveRelease[]>([]);
+  let pickerLoading = $state(false);
+  let pickerError = $state('');
 
   // Quality Rules & Blocklist state
   let profiles = $state<QualityProfile[]>([]);
@@ -266,23 +252,10 @@
       .join(' ');
   });
 
-  const sortedReleases = $derived.by(() => {
-    const base = showRejected ? searchResults : searchResults.filter((r) => !r.rejected && !r.is_blocklisted);
-    const arr = [...base];
-    const dir = searchSortAsc ? 1 : -1;
-    arr.sort((a, b) => {
-      switch (searchSortBy) {
-        case 'size':
-          return (a.size_bytes - b.size_bytes) * dir;
-        case 'age':
-          return (a.age_days - b.age_days) * dir;
-        case 'title':
-          return a.title.localeCompare(b.title) * dir;
-        default:
-          return (a.score - b.score) * dir;
-      }
-    });
-    return arr;
+  const activeProviderLabel = $derived.by(() => {
+    const names = status?.server_names || servers.filter((s) => s.enabled).map((s) => s.name);
+    if (names.length > 0) return names.join(', ');
+    return status?.servers_count ? `${status.servers_count} server(s)` : 'No NNTP server configured';
   });
 
   async function loadStatus() {
@@ -337,6 +310,44 @@
       indexers = iRes.indexers || [];
     } catch {
       // ignore
+    }
+  }
+
+  async function openNzbPicker(
+    title: string,
+    mediaType: string,
+    tmdbId = 0,
+    year = 0,
+    season = 0,
+    episode = 0,
+    posterUrl = ''
+  ) {
+    const mt: 'movie' | 'tv' = mediaType === 'tv' ? 'tv' : 'movie';
+    pickerTarget = { title, mediaType: mt, tmdbId, year, season, episode, posterUrl };
+    pickerOpen = true;
+    await fetchPickerReleases();
+  }
+
+  async function fetchPickerReleases() {
+    if (!pickerTarget) return;
+    pickerLoading = true;
+    pickerError = '';
+    pickerReleases = [];
+    try {
+      const qs = new URLSearchParams({
+        media_type: pickerTarget.mediaType,
+        q: pickerTarget.title
+      });
+      if (pickerTarget.tmdbId > 0) qs.set('tmdb_id', String(pickerTarget.tmdbId));
+      if (pickerTarget.year > 0) qs.set('year', String(pickerTarget.year));
+      if (pickerTarget.season > 0) qs.set('season', String(pickerTarget.season));
+      if (pickerTarget.episode > 0) qs.set('episode', String(pickerTarget.episode));
+      const res = await apiFetch<{ releases: InteractiveRelease[] }>(`/api/newznab/search?${qs.toString()}`);
+      pickerReleases = res.releases || [];
+    } catch (err) {
+      pickerError = err instanceof Error ? err.message : 'Newznab search failed';
+    } finally {
+      pickerLoading = false;
     }
   }
 
@@ -485,66 +496,6 @@
     }
   }
 
-  async function runInteractiveSearch(e?: Event) {
-    e?.preventDefault();
-    searching = true;
-    try {
-      const qs = new URLSearchParams();
-      if (searchQuery.trim()) qs.set('q', searchQuery.trim());
-      qs.set('media_type', searchMediaType);
-      if (searchTMDBID.trim()) qs.set('tmdb_id', searchTMDBID.trim());
-      if (searchSeason.trim()) qs.set('season', searchSeason.trim());
-      if (searchEpisode.trim()) qs.set('episode', searchEpisode.trim());
-      if (searchProfileID) qs.set('profile_id', searchProfileID);
-      const res = await apiFetch<{ releases: InteractiveRelease[] }>(`/api/newznab/search?${qs.toString()}`);
-      searchResults = res.releases || [];
-      if (searchResults.length === 0) {
-        flash('No releases matched your query across configured indexers.');
-      }
-    } catch (err) {
-      searchResults = [];
-      flash(err instanceof Error ? err.message : 'Newznab search failed', true);
-    } finally {
-      searching = false;
-    }
-  }
-
-  async function grabRelease(rel: InteractiveRelease) {
-    grabbingKey = rel.guid || rel.title;
-    try {
-      const mt = searchMediaType === 'tv' ? 'tv' : searchMediaType === 'movie' ? 'movie' : '';
-      await apiFetch('/api/newznab/grab', {
-        method: 'POST',
-        body: JSON.stringify({
-          title: searchQuery.trim() || rel.title,
-          release_title: rel.title,
-          nzb_url: rel.nzb_url,
-          indexer_name: rel.indexer,
-          media_type: mt,
-          tmdb_id: Number(searchTMDBID) || 0,
-          season_number: Number(searchSeason) || 0,
-          episode_number: Number(searchEpisode) || 0
-        })
-      });
-      flash(`Grabbed "${rel.title}" -> queued for download!`);
-      await loadStatus();
-    } catch (err) {
-      flash(err instanceof Error ? err.message : 'Grab failed', true);
-    } finally {
-      grabbingKey = null;
-    }
-  }
-
-  function jumpToSearch(title: string, mediaType: string, tmdbId = 0, season = 0, episode = 0) {
-    searchQuery = title;
-    searchMediaType = mediaType === 'tv' ? 'tv' : 'movie';
-    searchTMDBID = tmdbId > 0 ? String(tmdbId) : '';
-    searchSeason = season > 0 ? String(season) : '';
-    searchEpisode = episode > 0 ? String(episode) : '';
-    activeTab = 'search';
-    void runInteractiveSearch();
-  }
-
   async function checkWatchlistNow() {
     checkingWatchlist = true;
     try {
@@ -566,19 +517,6 @@
       flash('Removed from watchlist');
     } catch (err) {
       flash(err instanceof Error ? err.message : 'Remove failed', true);
-    }
-  }
-
-  async function setEngineMode(mode: string) {
-    try {
-      await apiFetch('/api/usenet/engine', {
-        method: 'PUT',
-        body: JSON.stringify({ engine_mode: mode })
-      });
-      flash(`Download engine updated to ${mode || 'Auto'}`);
-      await loadStatus();
-    } catch (err) {
-      flash(err instanceof Error ? err.message : 'Failed to switch engine mode', true);
     }
   }
 
@@ -737,15 +675,6 @@
     return `${Math.abs(days)}d ago`;
   }
 
-  function toggleSort(col: 'score' | 'size' | 'age' | 'title') {
-    if (searchSortBy === col) {
-      searchSortAsc = !searchSortAsc;
-    } else {
-      searchSortBy = col;
-      searchSortAsc = col === 'title' || col === 'age';
-    }
-  }
-
   $effect(() => {
     void loadStatus();
     void loadCalendarAndWatchlist();
@@ -755,23 +684,8 @@
     if (!initializedQuery) {
       initializedQuery = true;
       const tabParam = page.url.searchParams.get('tab') as TabId | null;
-      if (tabParam && ['queue', 'search', 'calendar', 'rules', 'servers'].includes(tabParam)) {
+      if (tabParam && ['queue', 'calendar', 'rules', 'servers'].includes(tabParam)) {
         activeTab = tabParam;
-      }
-      const qParam = page.url.searchParams.get('q');
-      const mtParam = page.url.searchParams.get('media_type');
-      const tmdbParam = page.url.searchParams.get('tmdb_id');
-      const sParam = page.url.searchParams.get('season');
-      const eParam = page.url.searchParams.get('episode');
-      if (qParam || tmdbParam) {
-        searchQuery = qParam || '';
-        if (mtParam === 'tv' || mtParam === 'movie') searchMediaType = mtParam;
-        searchTMDBID = tmdbParam || '';
-        searchSeason = sParam || '';
-        searchEpisode = eParam || '';
-        if (activeTab === 'search') {
-          void runInteractiveSearch();
-        }
       }
     }
 
@@ -825,18 +739,15 @@
 <section class="media-page dl-page">
   <header class="media-header">
     <div>
-      <h1>Downloads & Usenet Engine</h1>
+      <h1>Built-in Native Usenet Engine</h1>
       <p class="media-subtitle">
-        Native Go NNTP downloader, interactive Newznab search, release scoring rules &amp; upcoming calendar.
+        100% native Go TLS NNTP downloader, PAR2 verify &amp; unpack, QSV 5.1 post-processing, watchlist calendar &amp; Newznab indexers.
       </p>
     </div>
 
     <div class="seg-group" role="tablist" aria-label="Downloads Sections">
       <button type="button" class:active={activeTab === 'queue'} onclick={() => (activeTab = 'queue')}>
         Queue &amp; History ({status?.queue?.length ?? 0})
-      </button>
-      <button type="button" class:active={activeTab === 'search'} onclick={() => (activeTab = 'search')}>
-        Interactive Search
       </button>
       <button type="button" class:active={activeTab === 'calendar'} onclick={() => (activeTab = 'calendar')}>
         Watchlist &amp; Calendar
@@ -845,7 +756,7 @@
         Quality Rules &amp; Blocklist
       </button>
       <button type="button" class:active={activeTab === 'servers'} onclick={() => (activeTab = 'servers')}>
-        Servers &amp; Indexers
+        Usenet Servers &amp; Indexers
       </button>
     </div>
   </header>
@@ -863,9 +774,7 @@
       <div class="mwap-card dl-stat-card">
         <div class="dl-stat-head">
           <span class="dl-stat-label">Live Speed</span>
-          <span class="dl-pill {status?.engine_mode === 'native_usenet' ? 'ok' : 'info'}">
-            {status?.engine_mode === 'native_usenet' ? 'Native Go NNTP' : status?.engine_mode || 'Auto'}
-          </span>
+          <span class="dl-pill ok">Built-in Native Go NNTP</span>
         </div>
         <div class="dl-speed-row">
           <strong class="dl-stat-big">{formatSpeed(status?.speed_bps ?? 0)}</strong>
@@ -881,7 +790,7 @@
       <div class="mwap-card dl-stat-card">
         <div class="dl-stat-head">
           <span class="dl-stat-label">NNTP Connections</span>
-          <span class="dl-stat-sub">{status?.servers_count ?? 0} server(s)</span>
+          <span class="dl-stat-sub">{activeProviderLabel}</span>
         </div>
         <strong class="dl-stat-big">
           {status?.active_connections ?? 0} <span class="dl-muted">/ {status?.max_connections ?? 0}</span>
@@ -893,13 +802,13 @@
           ></div>
         </div>
         <div class="dl-stat-sub">
-          {status?.active_jobs ?? 0} active · {status?.queued_jobs ?? 0} queued
+          {status?.active_jobs ?? 0} active · {status?.queued_jobs ?? 0} queued · {indexers.filter((i) => i.enabled).length} indexer(s)
         </div>
       </div>
 
       <div class="mwap-card dl-stat-card">
         <div class="dl-stat-head">
-          <span class="dl-stat-label">Queue Controls &amp; Speed Limit</span>
+          <span class="dl-stat-label">Queue Controls &amp; Speed Cap</span>
           <span class="dl-pill {status?.paused ? 'warn' : 'ok'}">{status?.paused ? 'Paused' : 'Running'}</span>
         </div>
         <div class="dl-controls-row">
@@ -946,7 +855,7 @@
       }}
     >
       <div>
-        <strong>Drop a <code>.nzb</code> file here</strong> or pick one to queue directly into the native Usenet engine.
+        <strong>Drop a <code>.nzb</code> file here</strong> or pick one to queue directly into the Built-in Native Usenet Engine.
       </div>
       <div class="dl-controls-row">
         <select class="mwap-input" bind:value={uploadCategory} style="width:120px;">
@@ -985,7 +894,7 @@
       </div>
 
       {#if !status || status.queue.length === 0}
-        <p class="dl-empty">Queue is empty. Grab a release from Interactive Search, Discover, or drop an .nzb above.</p>
+        <p class="dl-empty">Queue is empty. Grab a release from Discover, TV Shows, or drop an .nzb above.</p>
       {:else}
         <div class="dl-job-list">
           {#each status.queue as job (job.id)}
@@ -1094,112 +1003,7 @@
       {/if}
     </div>
 
-  <!-- TAB 2: INTERACTIVE NZB SEARCH -->
-  {:else if activeTab === 'search'}
-    <div class="mwap-card dl-section">
-      <form class="dl-search-bar" onsubmit={runInteractiveSearch}>
-        <input class="mwap-input" placeholder="Search releases across configured Newznab indexers…" bind:value={searchQuery} style="flex:1;min-width:220px;" />
-        <select class="mwap-input" bind:value={searchMediaType} style="width:110px;">
-          <option value="all">All</option>
-          <option value="movie">Movies</option>
-          <option value="tv">TV</option>
-        </select>
-        {#if searchMediaType === 'tv'}
-          <input class="mwap-input" type="number" min="1" placeholder="Season" bind:value={searchSeason} style="width:90px;" />
-          <input class="mwap-input" type="number" min="1" placeholder="Ep" bind:value={searchEpisode} style="width:80px;" />
-        {/if}
-        <select class="mwap-input" bind:value={searchProfileID} style="width:200px;">
-          <option value="">Default Quality Profile</option>
-          {#each profiles as p (p.id)}
-            <option value={p.id}>{p.name}</option>
-          {/each}
-        </select>
-        <button type="submit" class="mwap-btn mwap-btn-primary" disabled={searching}>
-          {searching ? 'Searching…' : 'Search Indexers'}
-        </button>
-      </form>
-
-      <div class="dl-search-meta">
-        <span>{sortedReleases.length} release(s) shown ({searchResults.length} total)</span>
-        <label class="dl-checkbox">
-          <input type="checkbox" bind:checked={showRejected} />
-          Show rejected &amp; blocklisted releases
-        </label>
-      </div>
-
-      {#if sortedReleases.length === 0}
-        <p class="dl-empty">Enter a movie or show title above to search across your configured Newznab indexers.</p>
-      {:else}
-        <div class="dl-table-wrap">
-          <table class="dl-table">
-            <thead>
-              <tr>
-                <th><button type="button" class="dl-sort-btn" onclick={() => toggleSort('title')}>Release</button></th>
-                <th>Indexer</th>
-                <th>Quality / Audio</th>
-                <th><button type="button" class="dl-sort-btn" onclick={() => toggleSort('size')}>Size</button></th>
-                <th><button type="button" class="dl-sort-btn" onclick={() => toggleSort('age')}>Age</button></th>
-                <th><button type="button" class="dl-sort-btn" onclick={() => toggleSort('score')}>Score</button></th>
-                <th style="text-align:right;">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {#each sortedReleases as rel (rel.guid + rel.title + rel.indexer)}
-                <tr class:dl-row-dim={rel.rejected || rel.is_blocklisted}>
-                  <td>
-                    <div class="dl-cell-title">{rel.title}</div>
-                    {#if rel.rejected_reasons && rel.rejected_reasons.length > 0}
-                      <div class="dl-flag-row">
-                        {#if rel.is_blocklisted}<span class="dl-pill err">Blocklisted</span>{/if}
-                        {#each rel.rejected_reasons as rr}
-                          <span class="dl-pill warn">{rr}</span>
-                        {/each}
-                      </div>
-                    {/if}
-                  </td>
-                  <td><span class="dl-pill muted">{rel.indexer}</span></td>
-                  <td>
-                    <div class="dl-flag-row">
-                      <span class="dl-pill {rel.resolution === '2160p' ? 'ok' : 'info'}">{rel.resolution || '—'}</span>
-                      {#if rel.codec}<span class="dl-pill">{rel.codec.toUpperCase()}</span>{/if}
-                      {#if rel.hdr}<span class="dl-pill ok">HDR/DV</span>{/if}
-                      {#if rel.audio}
-                        <span class="dl-pill {rel.audio === 'he-aac' ? 'warn' : 'ok'}">{rel.audio.toUpperCase()}</span>
-                      {/if}
-                    </div>
-                  </td>
-                  <td style="white-space:nowrap;">{formatBytes(rel.size_bytes)}</td>
-                  <td style="white-space:nowrap;">{rel.age_days}d</td>
-                  <td>
-                    <span
-                      class="dl-pill {rel.score >= 170 ? 'ok' : rel.score >= 100 ? 'info' : 'err'}"
-                      title={(rel.score_breakdown || []).join(' | ')}
-                    >
-                      {rel.score}
-                    </span>
-                    {#if rel.score_breakdown && rel.score_breakdown.length > 0}
-                      <div class="dl-tiny dl-muted" style="margin-top:2px;">{rel.score_breakdown.slice(0, 3).join(' · ')}</div>
-                    {/if}
-                  </td>
-                  <td style="text-align:right;">
-                    <button
-                      type="button"
-                      class="mwap-btn mwap-btn-primary dl-sm"
-                      disabled={grabbingKey === (rel.guid || rel.title)}
-                      onclick={() => void grabRelease(rel)}
-                    >
-                      {grabbingKey === (rel.guid || rel.title) ? 'Grabbing…' : '⬇ Grab'}
-                    </button>
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </div>
-
-  <!-- TAB 3: WATCHLIST & CALENDAR -->
+  <!-- TAB 2: WATCHLIST & CALENDAR -->
   {:else if activeTab === 'calendar'}
     <div class="dl-two-col">
       <div class="mwap-card dl-section">
@@ -1233,9 +1037,19 @@
                     <button
                       type="button"
                       class="mwap-btn dl-sm"
-                      onclick={() => jumpToSearch(ev.title, ev.media_type, ev.tmdb_id, ev.season_number || 0, ev.episode_number || 0)}
+                      onclick={() =>
+                        void openNzbPicker(
+                          ev.title,
+                          ev.media_type,
+                          ev.tmdb_id,
+                          Number(ev.release_date?.slice(0, 4)) || 0,
+                          ev.season_number || 0,
+                          ev.episode_number || 0,
+                          ev.poster_url || ''
+                        )
+                      }
                     >
-                      Search
+                      Pick NZB
                     </button>
                   {/if}
                 </div>
@@ -1267,7 +1081,15 @@
                 </div>
                 <div class="dl-job-actions">
                   <span class="dl-pill {w.status === 'ready' ? 'ok' : w.status === 'failed' ? 'err' : 'info'}">{w.status}</span>
-                  <button type="button" class="mwap-btn dl-sm" onclick={() => jumpToSearch(w.title, w.media_type, w.tmdb_id)}>Search</button>
+                  <button
+                    type="button"
+                    class="mwap-btn dl-sm"
+                    onclick={() =>
+                      void openNzbPicker(w.title, w.media_type, w.tmdb_id, w.year || 0, 0, 0, w.poster_url || '')
+                    }
+                  >
+                    Pick NZB
+                  </button>
                   <button type="button" class="mwap-btn dl-sm danger" onclick={() => void deleteWatchlistItem(w.id)}>✕</button>
                 </div>
               </div>
@@ -1277,7 +1099,7 @@
       </div>
     </div>
 
-  <!-- TAB 4: QUALITY RULES & BLOCKLIST -->
+  <!-- TAB 3: QUALITY RULES & BLOCKLIST -->
   {:else if activeTab === 'rules'}
     <div class="dl-two-col">
       <div class="mwap-card dl-section">
@@ -1409,32 +1231,8 @@
       </div>
     </div>
 
-  <!-- TAB 5: USENET SERVERS & INDEXERS -->
+  <!-- TAB 4: USENET SERVERS & INDEXERS -->
   {:else if activeTab === 'servers'}
-    <!-- Engine Mode Selector -->
-    <div class="mwap-card dl-section">
-      <div class="dl-section-head">
-        <div>
-          <h2>Download Engine Mode</h2>
-          <p class="dl-tiny dl-muted" style="margin:0.15rem 0 0;">
-            Active engine: <strong>{status?.engine_mode || 'auto'}</strong>. Built-in Native Usenet replaces NZBGet with direct multi-connection TLS NNTP + PAR2 + Unpack.
-          </p>
-        </div>
-        <div class="seg-group">
-          <button type="button" class:active={!status?.configured_engine} onclick={() => void setEngineMode('')}>Auto</button>
-          <button type="button" class:active={status?.configured_engine === 'native_usenet'} onclick={() => void setEngineMode('native_usenet')}>
-            Built-in Native Usenet
-          </button>
-          <button type="button" class:active={status?.configured_engine === 'nzbget'} onclick={() => void setEngineMode('nzbget')}>
-            External NZBGet
-          </button>
-          <button type="button" class:active={status?.configured_engine === 'arr'} onclick={() => void setEngineMode('arr')}>
-            *arr Fallback
-          </button>
-        </div>
-      </div>
-    </div>
-
     <div class="dl-two-col">
       <!-- Usenet NNTP Servers -->
       <div class="mwap-card dl-section">
@@ -1607,6 +1405,32 @@
     </div>
   {/if}
 </section>
+
+<Dialog
+  open={pickerOpen}
+  title={pickerTarget ? `NZB Releases — ${pickerTarget.title}` : 'NZB Releases'}
+  onClose={() => (pickerOpen = false)}
+>
+  {#if pickerTarget}
+    <NZBReleasePicker
+      title={pickerTarget.title}
+      mediaType={pickerTarget.mediaType}
+      tmdbId={pickerTarget.tmdbId}
+      year={pickerTarget.year}
+      season={pickerTarget.season}
+      episode={pickerTarget.episode}
+      posterUrl={pickerTarget.posterUrl}
+      releases={pickerReleases}
+      loading={pickerLoading}
+      error={pickerError}
+      onRefresh={() => void fetchPickerReleases()}
+      onGrabbed={(relTitle) => {
+        flash(`Grabbed "${relTitle}" -> queued in Built-in Native Usenet Engine!`);
+        void loadStatus();
+      }}
+    />
+  {/if}
+</Dialog>
 
 <style>
   .dl-banner {
@@ -1830,9 +1654,6 @@
     font-weight: 600;
     word-break: break-word;
   }
-  .dl-row-dim {
-    opacity: 0.65;
-  }
   .dl-pill {
     display: inline-flex;
     align-items: center;
@@ -1873,37 +1694,6 @@
   }
   .danger {
     color: #ef4444;
-  }
-  .dl-search-bar {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-    align-items: center;
-  }
-  .dl-search-meta {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    font-size: 0.8rem;
-    color: var(--text-muted);
-  }
-  .dl-sort-btn {
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font: inherit;
-    text-transform: inherit;
-    letter-spacing: inherit;
-    cursor: pointer;
-    padding: 0;
-  }
-  .dl-flag-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem;
-    margin-top: 0.25rem;
   }
   .dl-two-col {
     display: grid;
