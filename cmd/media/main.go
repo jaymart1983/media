@@ -204,24 +204,32 @@ func main() {
 }
 
 // withMediaTrailerAndCastCSP extends the platform CSP frame-src & script-src safely for
-// privacy-enhanced YouTube trailers (youtube-nocookie.com) and Google Cast SDK (gstatic.com).
+// privacy-enhanced YouTube trailers (youtube-nocookie.com) and Google Cast SDK (gstatic.com),
+// and enforces Cache-Control: no-store on /tv HTML responses so Android TV WebViews always load fresh.
 func withMediaTrailerAndCastCSP(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cw := &cspHeaderWriter{ResponseWriter: w}
+		noStoreTV := r.URL.Path == "/tv" || strings.HasPrefix(r.URL.Path, "/tv/")
+		cw := &cspHeaderWriter{ResponseWriter: w, noStoreTV: noStoreTV}
 		next.ServeHTTP(cw, r)
 	})
 }
 
 type cspHeaderWriter struct {
 	http.ResponseWriter
-	patched bool
+	noStoreTV bool
+	patched   bool
 }
 
-func (w *cspHeaderWriter) patchCSP() {
+func (w *cspHeaderWriter) patchHeaders() {
 	if w.patched {
 		return
 	}
 	w.patched = true
+	if w.noStoreTV {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Pragma", "no-cache")
+		w.Header().Set("Expires", "0")
+	}
 	csp := w.Header().Get("Content-Security-Policy")
 	if csp == "" {
 		return
@@ -236,17 +244,17 @@ func (w *cspHeaderWriter) patchCSP() {
 }
 
 func (w *cspHeaderWriter) WriteHeader(code int) {
-	w.patchCSP()
+	w.patchHeaders()
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *cspHeaderWriter) Write(b []byte) (int, error) {
-	w.patchCSP()
+	w.patchHeaders()
 	return w.ResponseWriter.Write(b)
 }
 
 func (w *cspHeaderWriter) Flush() {
-	w.patchCSP()
+	w.patchHeaders()
 	if f, ok := w.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

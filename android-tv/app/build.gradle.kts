@@ -5,8 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionCode = (project.findProperty("VERSION_CODE") as String?)?.toIntOrNull() ?: 5
-val appVersionName = (project.findProperty("VERSION_NAME") as String?) ?: "1.0.5"
+val appVersionCode = (project.findProperty("VERSION_CODE") as String?)?.toIntOrNull() ?: 6
+val appVersionName = (project.findProperty("VERSION_NAME") as String?) ?: "1.0.6"
 
 android {
     namespace = "dev.jaymart.media.tv"

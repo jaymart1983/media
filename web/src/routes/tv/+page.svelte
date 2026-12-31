@@ -66,6 +66,7 @@
   let lastBackOnTopbarMs = 0;
   let lastFocusedTileEl: HTMLElement | null = null;
   let hasNativeBridge = $state(false);
+  let canQuitChromecastApp = $state(false);
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
@@ -247,6 +248,15 @@
       window as unknown as { MediaTVBridge?: { openServerSettings?: () => void } }
     ).MediaTVBridge;
     bridge?.openServerSettings?.();
+  }
+
+  function triggerNativeQuitApp() {
+    const bridge = (
+      window as unknown as { MediaTVBridge?: { quitApp?: () => void } }
+    ).MediaTVBridge;
+    if (typeof bridge?.quitApp === 'function') {
+      bridge.quitApp();
+    }
   }
 
   function formattedPairCode(): string {
@@ -565,6 +575,9 @@
     hasNativeBridge = Boolean(
       (window as unknown as { MediaTVBridge?: unknown }).MediaTVBridge
     );
+    canQuitChromecastApp =
+      typeof window !== 'undefined' &&
+      typeof (window as unknown as { MediaTVBridge?: { quitApp?: unknown } }).MediaTVBridge?.quitApp === 'function';
     const saved = localStorage.getItem(TV_TOKEN_STORAGE_KEY) || '';
     tvToken = saved;
 
@@ -682,18 +695,35 @@
         </button>
       </nav>
 
-      <button
-        type="button"
-        class="tv-nav-tab tv-gear-btn"
-        aria-label="TV Settings"
-        title="TV Settings"
-        data-tv-focusable
-        data-tv-topbar
-        data-tv-gear
-        onclick={openSettingsDrawer}
-      >
-        ⚙
-      </button>
+      <div class="tv-topbar-actions">
+        <button
+          type="button"
+          class="tv-nav-tab tv-gear-btn"
+          aria-label="TV Settings"
+          title="TV Settings"
+          data-tv-focusable
+          data-tv-topbar
+          data-tv-gear
+          onclick={openSettingsDrawer}
+        >
+          ⚙
+        </button>
+
+        {#if canQuitChromecastApp}
+          <button
+            type="button"
+            class="tv-nav-tab tv-quit-btn"
+            aria-label="Quit app"
+            title="Quit app"
+            data-tv-focusable
+            data-tv-topbar
+            data-tv-quit
+            onclick={triggerNativeQuitApp}
+          >
+            ⏻ Quit
+          </button>
+        {/if}
+      </div>
     </header>
 
     {#if readyToast}
@@ -1384,11 +1414,35 @@
     box-shadow: inset 0 -3px 0 #38bdf8;
   }
 
-  .tv-gear-btn {
+  .tv-topbar-actions {
     margin-left: auto;
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .tv-gear-btn {
     padding: 0.85rem 1.35rem;
     font-size: 1.25rem;
     line-height: 1;
+  }
+
+  .tv-quit-btn {
+    padding: 0.85rem 1.25rem;
+    font-size: 0.98rem;
+    color: #fca5a5;
+  }
+
+  .tv-quit-btn:hover {
+    background: rgba(220, 38, 38, 0.22);
+    color: #ffffff;
+  }
+
+  .tv-quit-btn:focus-visible {
+    outline: none;
+    background: rgba(220, 38, 38, 0.35);
+    color: #ffffff;
+    box-shadow: inset 0 -3px 0 #ef4444;
   }
 
   .tv-btn {
