@@ -769,7 +769,7 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 	if parsed.BackdropPath != "" {
 		backdrop = tmdbImageBaseW1280 + parsed.BackdropPath
 	}
-	return &TitleDetails{
+	det := &TitleDetails{
 		TMDBID:          parsed.ID,
 		MediaType:       mediaType,
 		Title:           title,
@@ -795,7 +795,67 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		TrailerKey:      trailerKey,
 		TrailerName:     trailerName,
 		TrailerEmbedURL: trailerEmbed,
-	}, nil
+	}
+	det.AvailabilityLabel = computeAvailabilityLabel(det)
+	return det, nil
+}
+
+// computeAvailabilityLabel summarizes streaming availability (or "Cinema Only" / "Coming Soon" / "Rent / Buy")
+// so every title clearly displays where it can be watched outside the local library.
+func computeAvailabilityLabel(det *TitleDetails) string {
+	if det == nil {
+		return ""
+	}
+	var flat []string
+	var rent []string
+	seen := make(map[string]bool)
+	for _, wp := range det.WatchProviders {
+		name := strings.TrimSpace(wp.Name)
+		if name == "" || seen[strings.ToLower(name)] {
+			continue
+		}
+		if wp.Category == "flatrate" || wp.Category == "free" || wp.Category == "ads" {
+			seen[strings.ToLower(name)] = true
+			flat = append(flat, name)
+		} else if wp.Category == "rent" || wp.Category == "buy" {
+			rent = append(rent, name)
+		}
+	}
+	if len(flat) > 0 {
+		if len(flat) > 2 {
+			return strings.Join(flat[:2], " · ")
+		}
+		return strings.Join(flat, " · ")
+	}
+
+	now := time.Now().UTC()
+	if det.ReleaseDate != "" {
+		if rd, err := time.Parse("2006-01-02", det.ReleaseDate); err == nil {
+			if rd.After(now.AddDate(0, 0, 1)) {
+				if det.MediaType == "movie" {
+					return "Coming to Cinemas"
+				}
+				return "Coming Soon"
+			}
+			if det.MediaType == "movie" && now.Sub(rd) <= 120*24*time.Hour && len(rent) == 0 {
+				return "Cinema Only"
+			}
+		}
+	}
+	st := strings.ToLower(strings.TrimSpace(det.Status))
+	if st == "planned" || st == "in production" || st == "post production" || st == "rumored" {
+		if det.MediaType == "movie" {
+			return "Coming to Cinemas"
+		}
+		return "Coming Soon"
+	}
+	if len(rent) > 0 {
+		return "Rent / Buy"
+	}
+	if det.MediaType == "movie" {
+		return "Cinema Only"
+	}
+	return "Broadcast / TV"
 }
 
 func (p *TMDBProvider) Genres(ctx context.Context, mediaType string) ([]Genre, error) {

@@ -456,6 +456,9 @@ func (cm *DiscoverCacheManager) Details(ctx context.Context, mediaType string, t
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
+	if out.AvailabilityLabel == "" {
+		out.AvailabilityLabel = computeAvailabilityLabel(&out)
+	}
 	return &out, nil
 }
 
@@ -491,17 +494,23 @@ func (cm *DiscoverCacheManager) Trailer(ctx context.Context, mediaType string, t
 	if tmdbID <= 0 || !cm.catalog.Configured(ctx) {
 		return &TrailerInfo{MediaType: mediaType, TMDBID: tmdbID}, nil
 	}
-	key := makeCacheKey("trailer", mediaType, strconv.Itoa(tmdbID))
+	key := makeCacheKey("trailer_v2", mediaType, strconv.Itoa(tmdbID))
 	raw, err := cm.getOrFetchSWR(ctx, key, "trailer", trailerFreshTTL, trailerStaleTTL, func(fCtx context.Context) ([]byte, error) {
 		det, err := cm.Details(fCtx, mediaType, tmdbID)
 		if err != nil {
 			return nil, err
 		}
+		avail := det.AvailabilityLabel
+		if avail == "" {
+			avail = computeAvailabilityLabel(det)
+		}
 		info := TrailerInfo{
-			MediaType:   mediaType,
-			TMDBID:      tmdbID,
-			TrailerKey:  det.TrailerKey,
-			TrailerName: det.TrailerName,
+			MediaType:         mediaType,
+			TMDBID:            tmdbID,
+			TrailerKey:        det.TrailerKey,
+			TrailerName:       det.TrailerName,
+			WatchProviders:    det.WatchProviders,
+			AvailabilityLabel: avail,
 		}
 		if det.TrailerKey != "" {
 			info.EmbedURL = "https://www.youtube-nocookie.com/embed/" + det.TrailerKey + "?autoplay=1&controls=0&rel=0&modestbranding=1&playsinline=1"

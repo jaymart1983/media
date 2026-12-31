@@ -142,21 +142,31 @@ func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibrar
 	}
 	args = append(args, "-i", item.FilePath, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", audioTrack))
 
-	// Choose fast Intel QSV H.264 for universal browser/AirPlay/Cast HLS, or direct video copy if already H.264, else CPU libx264
+	// Choose fast Intel QSV 1080p H.264 for universal browser/AirPlay/Chromecast HLS,
+	// or direct video copy only if already <= 1080p H.264, else CPU libx264.
 	vc := strings.ToLower(item.VideoCodec)
-	if vc == "h264" || vc == "avc" {
+	if (vc == "h264" || vc == "avc") && item.Width > 0 && item.Width <= 1920 {
 		args = append(args, "-c:v", "copy")
 	} else if caps.QSVAvailable {
-		args = append(args, "-init_hw_device", "qsv=hw", "-filter_hw_device", "hw", "-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23", "-pix_fmt", "nv12")
+		args = append(args,
+			"-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
+			"-vf", "scale=min(1920\\,iw):-2,format=nv12",
+			"-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
+			"-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+		)
 	} else {
-		args = append(args, "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p")
+		args = append(args,
+			"-vf", "scale=min(1920\\,iw):-2,format=yuv420p",
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+			"-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+		)
 	}
 
-	// Universal AAC stereo/5.1 audio for HLS compatibility across browsers, Safari AirPlay & Chromecast
+	// Universal AAC stereo audio + 2-second HLS segments for <2s startup across Chromecast, browsers & Safari
 	args = append(args,
 		"-c:a", "aac", "-ac", "2", "-b:a", "192k",
 		"-f", "hls",
-		"-hls_time", "4",
+		"-hls_time", "2",
 		"-hls_list_size", "0",
 		"-hls_playlist_type", "event",
 		"-hls_segment_filename", filepath.Join(sessDir, "seg_%05d.ts"),
@@ -285,7 +295,10 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 	ext := strings.ToLower(filepath.Ext(item.FilePath))
 	vc := strings.ToLower(item.VideoCodec)
 	ac := strings.ToLower(item.AudioCodec)
-	preferDirect := (ext == ".mp4" || ext == ".m4v" || ext == ".webm") && (vc == "h264" || vc == "avc" || vc == "hevc") && (ac == "aac" || ac == "mp3" || ac == "opus")
+	preferDirect := (ext == ".mp4" || ext == ".m4v" || ext == ".webm") &&
+		(item.Width == 0 || item.Width <= 1920) &&
+		(vc == "h264" || vc == "avc") &&
+		(ac == "aac" || ac == "mp3" || ac == "opus")
 
 	uid := userIDFromReq(r)
 	wp, _ := s.store.GetWatchProgress(ctx, uid, item.ID)

@@ -112,6 +112,13 @@ export interface UserUIPrefs {
   grid_columns: number;
 }
 
+export interface WatchProviderBadge {
+  id: number;
+  name: string;
+  logo_url?: string;
+  category: string;
+}
+
 export interface TrailerInfo {
   media_type: 'movie' | 'tv';
   tmdb_id: number;
@@ -121,7 +128,118 @@ export interface TrailerInfo {
   stream_url?: string;
   width?: number;
   height?: number;
+  watch_providers?: WatchProviderBadge[];
+  availability_label?: string;
 }
+
+export interface CinemaTheme {
+  id: string;
+  name: string;
+  swatch: string;
+  bg: string;
+  topbar: string;
+  subbar: string;
+  surface: string;
+  card: string;
+  cardBorder: string;
+  cardFocusBg: string;
+  accent: string;
+  accentSoft: string;
+  focus: string;
+}
+
+export const CINEMA_THEMES: CinemaTheme[] = [
+  {
+    id: 'midnight',
+    name: 'Midnight Violet',
+    swatch: '#7c3aed',
+    bg: '#070b14',
+    topbar: '#050812',
+    subbar: '#0b1120',
+    surface: '#0b1120',
+    card: '#111827',
+    cardBorder: '#1e293b',
+    cardFocusBg: '#1e293b',
+    accent: '#7c3aed',
+    accentSoft: '#2e1065',
+    focus: '#38bdf8'
+  },
+  {
+    id: 'obsidian',
+    name: 'Obsidian Gold',
+    swatch: '#d97706',
+    bg: '#09090b',
+    topbar: '#050506',
+    subbar: '#111114',
+    surface: '#111114',
+    card: '#18181b',
+    cardBorder: '#27272a',
+    cardFocusBg: '#27272a',
+    accent: '#d97706',
+    accentSoft: '#451a03',
+    focus: '#fbbf24'
+  },
+  {
+    id: 'ocean',
+    name: 'Deep Ocean',
+    swatch: '#0891b2',
+    bg: '#040d16',
+    topbar: '#020810',
+    subbar: '#071524',
+    surface: '#081829',
+    card: '#0c2238',
+    cardBorder: '#163554',
+    cardFocusBg: '#14324f',
+    accent: '#0891b2',
+    accentSoft: '#083344',
+    focus: '#38bdf8'
+  },
+  {
+    id: 'crimson',
+    name: 'Crimson Cinema',
+    swatch: '#e11d48',
+    bg: '#0d0609',
+    topbar: '#080305',
+    subbar: '#160a0f',
+    surface: '#160a0f',
+    card: '#210f17',
+    cardBorder: '#3b1827',
+    cardFocusBg: '#361624',
+    accent: '#e11d48',
+    accentSoft: '#4c0519',
+    focus: '#fb7185'
+  },
+  {
+    id: 'emerald',
+    name: 'Emerald Noir',
+    swatch: '#059669',
+    bg: '#050e0b',
+    topbar: '#030806',
+    subbar: '#091813',
+    surface: '#091813',
+    card: '#0f241d',
+    cardBorder: '#1b3a30',
+    cardFocusBg: '#18362c',
+    accent: '#059669',
+    accentSoft: '#022c22',
+    focus: '#34d399'
+  },
+  {
+    id: 'oled',
+    name: 'OLED Pitch Black',
+    swatch: '#3b82f6',
+    bg: '#000000',
+    topbar: '#000000',
+    subbar: '#07090e',
+    surface: '#06080c',
+    card: '#0d1117',
+    cardBorder: '#1f2937',
+    cardFocusBg: '#161f2e',
+    accent: '#2563eb',
+    accentSoft: '#172554',
+    focus: '#60a5fa'
+  }
+];
 
 const TMDB_IMG_RE = /^https:\/\/image\.tmdb\.org\/t\/p\/(?:w\d+|original)(\/[A-Za-z0-9_-]+\.(?:jpg|jpeg|png|webp))$/i;
 
@@ -268,7 +386,8 @@ export interface TitleDetails {
   director?: string;
   cast?: CastMember[];
   similar?: DiscoverItem[];
-  watch_providers?: { id: number; name: string; logo_url?: string; category: string }[];
+  watch_providers?: WatchProviderBadge[];
+  availability_label?: string;
   local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
   local_detail?: string;
   can_request: boolean;

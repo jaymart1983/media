@@ -157,9 +157,10 @@ type TitleDetails struct {
 	Genres          []Genre              `json:"genres,omitempty"`
 	Director        string               `json:"director,omitempty"`
 	Cast            []CastMember         `json:"cast,omitempty"`
-	Similar         []DiscoverItem       `json:"similar,omitempty"`
-	WatchProviders  []WatchProviderBadge `json:"watch_providers,omitempty"`
-	LocalStatus    string               `json:"local_status"`
+	Similar           []DiscoverItem       `json:"similar,omitempty"`
+	WatchProviders    []WatchProviderBadge `json:"watch_providers,omitempty"`
+	AvailabilityLabel string               `json:"availability_label,omitempty"`
+	LocalStatus       string               `json:"local_status"`
 	LocalDetail    string               `json:"local_detail,omitempty"`
 	CanRequest      bool                 `json:"can_request"`
 	RequestService  string               `json:"request_service,omitempty"` // newznab | radarr | sonarr
@@ -917,14 +918,16 @@ type UserUIPrefs struct {
 
 // TrailerInfo is returned by GET /api/media/trailer (cached 30 days in core.discover_cache).
 type TrailerInfo struct {
-	MediaType   string `json:"media_type"`
-	TMDBID      int    `json:"tmdb_id"`
-	TrailerKey  string `json:"trailer_key"`
-	TrailerName string `json:"trailer_name,omitempty"`
-	EmbedURL    string `json:"embed_url,omitempty"`
-	StreamURL   string `json:"stream_url,omitempty"`
-	Width       int    `json:"width,omitempty"`
-	Height      int    `json:"height,omitempty"`
+	MediaType         string               `json:"media_type"`
+	TMDBID            int                  `json:"tmdb_id"`
+	TrailerKey        string               `json:"trailer_key"`
+	TrailerName       string               `json:"trailer_name,omitempty"`
+	EmbedURL          string               `json:"embed_url,omitempty"`
+	StreamURL         string               `json:"stream_url,omitempty"`
+	Width             int                  `json:"width,omitempty"`
+	Height            int                  `json:"height,omitempty"`
+	WatchProviders    []WatchProviderBadge `json:"watch_providers,omitempty"`
+	AvailabilityLabel string               `json:"availability_label,omitempty"`
 }
 
 // GenreLibraryRow groups local movies/TV shows under a top user library genre on Home.
