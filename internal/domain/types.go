@@ -155,6 +155,7 @@ type TitleDetails struct {
 	TrailerEmbedURL string               `json:"trailer_embed_url,omitempty"`
 	InWatchlist     bool                 `json:"in_watchlist"`
 	LibraryItemID   string               `json:"library_item_id,omitempty"`
+	WatchProgress   *WatchProgress       `json:"watch_progress,omitempty"`
 }
 
 // ArrQualityProfile represents a Radarr or Sonarr quality profile.
@@ -685,29 +686,31 @@ type CinemaLibraryItem struct {
 	Height        int       `json:"height,omitempty"`
 	HDR           bool      `json:"hdr"`
 	AudioCodec    string    `json:"audio_codec,omitempty"`
-	AudioChannels int       `json:"audio_channels,omitempty"`
-	AddedAt       time.Time `json:"added_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	AudioChannels int            `json:"audio_channels,omitempty"`
+	WatchProgress *WatchProgress `json:"watch_progress,omitempty"`
+	AddedAt       time.Time      `json:"added_at"`
+	UpdatedAt     time.Time      `json:"updated_at"`
 }
 
 // TVShowGroup aggregates local episodes into Show -> Seasons -> Episodes for the TV tab.
 type TVShowGroup struct {
-	Key          string                `json:"key"`
-	TMDBID       int                   `json:"tmdb_id"`
-	Title        string                `json:"title"`
-	Year         int                   `json:"year"`
-	Overview     string                `json:"overview,omitempty"`
-	PosterURL    string          `json:"poster_url,omitempty"`
-	BackdropURL  string          `json:"backdrop_url,omitempty"`
-	VoteAverage  float64         `json:"vote_average"`
-	Genres       []string        `json:"genres,omitempty"`
-	TrailerKey   string          `json:"trailer_key,omitempty"`
-	Director     string          `json:"director,omitempty"`
-	Cast         []CastMember    `json:"cast,omitempty"`
-	Similar      []DiscoverItem  `json:"similar,omitempty"`
-	EpisodeCount int             `json:"episode_count"`
-	LatestAdded  time.Time             `json:"latest_added"`
-	Seasons      []TVSeasonGroup       `json:"seasons"`
+	Key           string          `json:"key"`
+	TMDBID        int             `json:"tmdb_id"`
+	Title         string          `json:"title"`
+	Year          int             `json:"year"`
+	Overview      string          `json:"overview,omitempty"`
+	PosterURL     string          `json:"poster_url,omitempty"`
+	BackdropURL   string          `json:"backdrop_url,omitempty"`
+	VoteAverage   float64         `json:"vote_average"`
+	Genres        []string        `json:"genres,omitempty"`
+	TrailerKey    string          `json:"trailer_key,omitempty"`
+	Director      string          `json:"director,omitempty"`
+	Cast          []CastMember    `json:"cast,omitempty"`
+	Similar       []DiscoverItem  `json:"similar,omitempty"`
+	WatchProgress *WatchProgress  `json:"watch_progress,omitempty"`
+	EpisodeCount  int             `json:"episode_count"`
+	LatestAdded   time.Time       `json:"latest_added"`
+	Seasons       []TVSeasonGroup `json:"seasons"`
 }
 
 // TVSeasonGroup holds ordered episodes for one season.

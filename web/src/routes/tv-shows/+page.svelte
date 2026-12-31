@@ -14,6 +14,7 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playStartFromZero = $state(false);
   let queryHandled = $state(false);
 
   function toCandidate(sh: TVShowGroup): PreviewCandidate {
@@ -33,6 +34,7 @@
       cast: sh.cast,
       similar: sh.similar,
       local_status: 'in_library',
+      watch_progress: sh.watch_progress || null,
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -164,10 +166,17 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
-          onWatch={(it) => {
-            const firstEp = it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
-            if (firstEp) playingItemId = firstEp;
-            else detailItem = it;
+          onWatch={(it, fromZero = false) => {
+            const firstEp =
+              it.watch_progress?.library_item_id ||
+              it.show_group?.watch_progress?.library_item_id ||
+              it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
+            if (firstEp) {
+              playStartFromZero = fromZero;
+              playingItemId = firstEp;
+            } else {
+              detailItem = it;
+            }
           }}
           onMoreInfo={(it) => (detailItem = it)}
         />
@@ -180,8 +189,9 @@
   <CinemaDetailModal
     candidate={detailItem}
     onClose={() => (detailItem = null)}
-    onPlayItem={(id) => {
+    onPlayItem={(id, fromZero = false) => {
       detailItem = null;
+      playStartFromZero = fromZero;
       playingItemId = id;
     }}
     onSelectSimilar={(next) => (detailItem = next)}
@@ -191,7 +201,15 @@
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
-    onClose={() => (playingItemId = null)}
-    onPlayNext={(nextId) => (playingItemId = nextId)}
+    startFromZero={playStartFromZero}
+    onClose={() => {
+      playStartFromZero = false;
+      playingItemId = null;
+      void loadTV();
+    }}
+    onPlayNext={(nextId) => {
+      playStartFromZero = false;
+      playingItemId = nextId;
+    }}
   />
 {/if}

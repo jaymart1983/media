@@ -33,11 +33,13 @@
   let {
     itemId,
     tvToken = '',
+    startFromZero = false,
     onClose,
     onPlayNext
   }: {
     itemId: string;
     tvToken?: string;
+    startFromZero?: boolean;
     onClose: () => void;
     onPlayNext?: (nextId: string) => void;
   } = $props();
@@ -150,7 +152,13 @@
     if (!videoEl || !info) return;
     destroyHls();
     const src = currentStreamURL();
-    const seekTarget = resumeAt ?? (info.progress && !info.progress.completed ? info.progress.position_sec : 0);
+    const seekTarget =
+      resumeAt ??
+      (startFromZero
+        ? 0
+        : info.progress && !info.progress.completed
+          ? info.progress.position_sec
+          : 0);
 
     const onLoaded = () => {
       if (!videoEl) return;
@@ -383,10 +391,28 @@
       selectedSub = data.progress?.subtitle_track ?? -1;
       duration = data.item.duration_sec || 0;
 
+      // If Watch Again was selected, reset stored watch_progress cleanly to 0:00
+      if (startFromZero) {
+        void fetchJSON(`/api/watch-progress/${encodeURIComponent(data.item.id)}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            position_sec: 0,
+            duration_sec: Math.floor(data.item.duration_sec || 0),
+            completed: false,
+            audio_track: selectedAudio,
+            subtitle_track: selectedSub
+          })
+        }).catch(() => {});
+      }
+
       // Native Hybrid APK / desktop mpv bridge handoff (4K HDR / HEVC / EAC3 5.1)
       const bridge = (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge;
       if (bridge?.play) {
-        const resumeSec = data.progress && !data.progress.completed ? data.progress.position_sec : 0;
+        const resumeSec = startFromZero
+          ? 0
+          : data.progress && !data.progress.completed
+            ? data.progress.position_sec
+            : 0;
         const headersJson = JSON.stringify(authHeaders());
         const subsJson = JSON.stringify(
           (data.subtitle_tracks || []).map((st) => ({
@@ -417,7 +443,7 @@
           videoEl.setAttribute('x-webkit-airplay', 'allow');
           videoEl.setAttribute('airplay', 'allow');
           airPlaySupported = typeof videoEl.webkitShowPlaybackTargetPicker === 'function';
-          attachVideoSource();
+          attachVideoSource(startFromZero ? 0 : undefined);
         }
       });
     } catch (e) {

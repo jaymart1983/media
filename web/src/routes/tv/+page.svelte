@@ -57,6 +57,7 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let expandedItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playStartFromZero = $state(false);
   let settingsOpen = $state(false);
   let moreGenresOpen = $state(false);
   let updateCheckMsg = $state('');
@@ -134,6 +135,7 @@
       audio_codec: m.audio_codec,
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
+      watch_progress: m.watch_progress || null,
       library_item: m
     };
   }
@@ -155,6 +157,7 @@
       cast: sh.cast,
       similar: sh.similar,
       local_status: 'in_library',
+      watch_progress: sh.watch_progress || null,
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -207,11 +210,32 @@
     scrollAnimId = window.requestAnimationFrame(step);
   }
 
+  function scrollExpandedToTop() {
+    if (scrollAnimId !== null) {
+      window.cancelAnimationFrame(scrollAnimId);
+      scrollAnimId = null;
+    }
+    const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
+    if (expScroll) {
+      expScroll.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }
+
+  function scrollHorizStripToCenter(strip: HTMLElement, target: HTMLElement) {
+    const sRect = strip.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const targetCenter = strip.scrollLeft + (tRect.left - sRect.left) + tRect.width / 2;
+    const maxScroll = Math.max(0, strip.scrollWidth - strip.clientWidth);
+    const desiredLeft = Math.max(0, Math.min(maxScroll, targetCenter - strip.clientWidth / 2));
+    strip.scrollTo({ left: desiredLeft, behavior: 'smooth' });
+  }
+
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
     lastFocusedTileEl = (ev?.currentTarget as HTMLElement | null) || (document.activeElement as HTMLElement | null);
     focusedItem = cand;
     expandedItem = cand;
     queueMicrotask(() => {
+      scrollExpandedToTop();
       const primary =
         document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
         document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
@@ -543,10 +567,53 @@
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return;
     exitPromptVisible = false;
 
+    const active = document.activeElement as HTMLElement | null;
+
+    // Dedicated Expanded Details D-pad rules:
+    // 1. Up from top action row -> active Top Nav tab
+    // 2. Down from Top Nav -> Expanded Details top action row + scrollTop = 0
+    // 3. Left/Right inside horizontal Cast / Similar strips -> exact sibling nav + smooth horizontal scroll
+    if (expandedItem && !moreGenresOpen && !settingsOpen) {
+      if (e.key === 'ArrowUp' && active?.closest('[data-tv-expanded-top-row]')) {
+        e.preventDefault();
+        scrollExpandedToTop();
+        focusTopNav();
+        return;
+      }
+      if (e.key === 'ArrowDown' && active?.hasAttribute('data-tv-topbar')) {
+        e.preventDefault();
+        scrollExpandedToTop();
+        const primary =
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-top-action]') ||
+          document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+        primary?.focus({ preventScroll: true });
+        return;
+      }
+      const horizStrip = active?.closest<HTMLElement>('[data-tv-horiz-strip]');
+      if (horizStrip && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        const items = Array.from(horizStrip.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter(
+          (el) => el.offsetParent !== null && !el.hasAttribute('disabled')
+        );
+        const idx = active ? items.indexOf(active) : -1;
+        if (idx >= 0) {
+          const nextIdx = e.key === 'ArrowRight' ? idx + 1 : idx - 1;
+          if (nextIdx >= 0 && nextIdx < items.length) {
+            e.preventDefault();
+            items[nextIdx].focus({ preventScroll: true });
+            scrollHorizStripToCenter(horizStrip, items[nextIdx]);
+          }
+          return;
+        }
+      }
+    }
+
     const scope: Element | Document =
       document.querySelector('.tv-more-genres-modal') ||
       document.querySelector('.tv-settings-drawer') ||
-      (expandedItem ? document.querySelector('.tv-right-pane') : null) ||
+      (expandedItem && !active?.hasAttribute('data-tv-topbar')
+        ? document.querySelector('.tv-right-pane')
+        : null) ||
       document.querySelector('.tv-shell') ||
       document;
     const candidates = Array.from(scope.querySelectorAll<HTMLElement>('[data-tv-focusable]')).filter((el) => {
@@ -556,7 +623,6 @@
     });
     if (candidates.length === 0) return;
 
-    const active = document.activeElement as HTMLElement | null;
     if (!active || !candidates.includes(active)) {
       e.preventDefault();
       candidates[0].focus({ preventScroll: true });
@@ -609,12 +675,18 @@
 
     if (best) {
       best.focus({ preventScroll: true });
-      if (leftScrollEl && leftScrollEl.contains(best)) {
+      if (best.closest('[data-tv-expanded-top-row]')) {
+        scrollExpandedToTop();
+      } else if (leftScrollEl && leftScrollEl.contains(best)) {
         smoothScrollContainerToCenter(leftScrollEl, best);
       } else {
         const expScroll = document.querySelector<HTMLElement>('[data-tv-expanded-scroll]');
         if (expScroll && expScroll.contains(best)) {
           smoothScrollContainerToCenter(expScroll, best);
+        }
+        const targetStrip = best.closest<HTMLElement>('[data-tv-horiz-strip]');
+        if (targetStrip) {
+          scrollHorizStripToCenter(targetStrip, best);
         }
       }
     }
@@ -1194,26 +1266,55 @@
           {/if}
         </div>
 
-        <!-- Permanent Right 1/3 Preview Pane that Smoothly Expands to Full Content Area on Click/Enter -->
-        <div class="tv-right-pane" class:expanded={Boolean(expandedItem)}>
+        <!-- Permanent Right 1/3 Preview Pane that Smoothly Expands In-Place (GPU-only transition) -->
+        <div
+          class="tv-right-pane"
+          class:expanded={Boolean(expandedItem)}
+          onfocusin={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target) return;
+            if (target.closest('[data-tv-expanded-top-row]')) {
+              scrollExpandedToTop();
+            } else {
+              const strip = target.closest<HTMLElement>('[data-tv-horiz-strip]');
+              if (strip) scrollHorizStripToCenter(strip, target);
+            }
+          }}
+        >
           <CinemaPreviewPane
             item={expandedItem || focusedItem}
             {tvToken}
             dark={true}
             fillHeight={true}
             expanded={Boolean(expandedItem)}
-            onPlayItem={(id) => {
+            onPlayItem={(id, fromZero = false) => {
+              playStartFromZero = fromZero;
               playingItemId = id;
             }}
-            onWatch={(it) => {
-              const id = it.library_item_id || it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
-              if (id) playingItemId = id;
-              else openTileDetails(it);
+            onWatch={(it, fromZero = false) => {
+              const id =
+                it.watch_progress?.library_item_id ||
+                it.library_item_id ||
+                it.show_group?.watch_progress?.library_item_id ||
+                it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
+              if (id) {
+                playStartFromZero = fromZero;
+                playingItemId = id;
+              } else {
+                openTileDetails(it);
+              }
             }}
             onMoreInfo={(it) => openTileDetails(it)}
             onSelectSimilar={(next) => {
               focusedItem = next;
               expandedItem = next;
+              queueMicrotask(() => {
+                scrollExpandedToTop();
+                const primary =
+                  document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
+                  document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
+                primary?.focus({ preventScroll: true });
+              });
             }}
           />
         </div>
@@ -1394,11 +1495,16 @@
   <CinemaPlayer
     itemId={playingItemId}
     {tvToken}
+    startFromZero={playStartFromZero}
     onClose={() => {
+      playStartFromZero = false;
       closeModalAndRestoreFocus();
       void loadHomeAndLibrary();
     }}
-    onPlayNext={(nextId) => (playingItemId = nextId)}
+    onPlayNext={(nextId) => {
+      playStartFromZero = false;
+      playingItemId = nextId;
+    }}
   />
 {/if}
 
@@ -1582,23 +1688,31 @@
     pointer-events: none;
   }
 
-  /* Permanent full-height 1/3 right pane that smoothly expands in-place to 100% width */
+  /* Permanent full-height 1/3 right pane — GPU-only opacity/transform expand (zero layout thrash while iframe decodes) */
   .tv-right-pane {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    left: calc(66.6667% + 0.3rem);
-    z-index: 10;
+    grid-column: 2;
     height: 100%;
     min-height: 0;
     overflow: hidden;
-    transition: left 280ms cubic-bezier(0.22, 1, 0.36, 1);
+    contain: layout paint;
   }
 
   .tv-right-pane.expanded {
-    left: 0;
+    position: absolute;
+    inset: 0;
     z-index: 25;
+    animation: tvExpandGPU 160ms ease-out;
+  }
+
+  @keyframes tvExpandGPU {
+    from {
+      opacity: 0.72;
+      transform: translate3d(20px, 0, 0) scale(0.985);
+    }
+    to {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
+    }
   }
 
   .tv-section h2 {
@@ -1717,8 +1831,7 @@
     position: fixed;
     inset: 0;
     z-index: 85;
-    background: rgba(2, 6, 23, 0.82);
-    backdrop-filter: blur(6px);
+    background: rgba(2, 6, 23, 0.88);
     display: flex;
     justify-content: flex-end;
     align-items: stretch;

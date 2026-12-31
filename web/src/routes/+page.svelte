@@ -21,6 +21,7 @@
   let loading = $state(true);
   let notice = $state('');
   let playingItemId = $state<string | null>(null);
+  let playStartFromZero = $state(false);
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
 
@@ -57,6 +58,7 @@
       audio_codec: m.audio_codec,
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
+      watch_progress: m.watch_progress || null,
       library_item: m
     };
   }
@@ -78,6 +80,7 @@
       cast: sh.cast,
       similar: sh.similar,
       local_status: 'in_library',
+      watch_progress: sh.watch_progress || null,
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -144,9 +147,14 @@
     }
   }
 
-  function handleWatch(it: PreviewCandidate) {
-    if (it.library_item_id) {
+  function handleWatch(it: PreviewCandidate, fromZero = false) {
+    playStartFromZero = fromZero;
+    if (it.watch_progress?.library_item_id) {
+      playingItemId = it.watch_progress.library_item_id;
+    } else if (it.library_item_id) {
       playingItemId = it.library_item_id;
+    } else if (it.show_group?.watch_progress?.library_item_id) {
+      playingItemId = it.show_group.watch_progress.library_item_id;
     } else if (it.show_group?.seasons?.[0]?.episodes?.[0]?.id) {
       playingItemId = it.show_group.seasons[0].episodes[0].id;
     } else {
@@ -500,8 +508,9 @@
   <CinemaDetailModal
     candidate={detailItem}
     onClose={() => (detailItem = null)}
-    onPlayItem={(id) => {
+    onPlayItem={(id, fromZero = false) => {
       detailItem = null;
+      playStartFromZero = fromZero;
       playingItemId = id;
     }}
     onSelectSimilar={(next) => (detailItem = next)}
@@ -511,11 +520,14 @@
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
+    startFromZero={playStartFromZero}
     onClose={() => {
+      playStartFromZero = false;
       playingItemId = null;
       void loadHome();
     }}
     onPlayNext={(nextId) => {
+      playStartFromZero = false;
       playingItemId = nextId;
     }}
   />

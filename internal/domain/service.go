@@ -524,6 +524,12 @@ func (s *Service) handleDiscoverDetails(w http.ResponseWriter, r *http.Request) 
 	if s.crossRef != nil {
 		s.crossRef.EnrichDetails(details)
 	}
+	if details.LibraryItemID != "" {
+		if wp, wpErr := s.store.GetWatchProgress(ctx, userIDFromReq(r), details.LibraryItemID); wpErr == nil && wp != nil {
+			wpCopy := *wp
+			details.WatchProgress = &wpCopy
+		}
+	}
 	hasNewznab := len(s.newznab.ResolveIndexers(ctx)) > 0
 	cfg := s.resolver.Resolve(ctx)
 	arrConfigured := (mediaType == "movie" && cfg.RadarrURL != "" && cfg.RadarrAPIKey != "") ||

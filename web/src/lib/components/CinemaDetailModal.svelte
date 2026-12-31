@@ -4,6 +4,7 @@
     discoverCache,
     formatBytes,
     formatDuration,
+    getPlaybackButtonState,
     localStatusMeta,
     mediaStore,
     type DiscoverItem,
@@ -22,13 +23,12 @@
     candidate: PreviewCandidate;
     tvToken?: string;
     onClose: () => void;
-    onPlayItem: (libraryItemId: string) => void;
+    onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
   } = $props();
 
   let details = $state<TitleDetails | null>(null);
   let loading = $state(false);
-  let trailerPlaying = $state(false);
   let actionBusy = $state(false);
   let feedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let activeSeasonIdx = $state(0);
@@ -50,7 +50,6 @@
   }
 
   async function loadRichDetails(target: PreviewCandidate) {
-    trailerPlaying = false;
     feedback = null;
     activeSeasonIdx = 0;
     if (!target.tmdb_id || target.tmdb_id <= 0) {
@@ -152,21 +151,31 @@
     });
   }
 
-  const trailerKey = $derived(details?.trailer_key || candidate.trailer_key || '');
-  const trailerUrl = $derived(
-    trailerKey
-      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(trailerKey)}?autoplay=1&rel=0&modestbranding=1&playsinline=1`
-      : ''
-  );
   const castList = $derived(details?.cast?.length ? details.cast : candidate.cast || []);
   const similarList = $derived(details?.similar?.length ? details.similar : candidate.similar || []);
   const directorName = $derived(details?.director || candidate.director || '');
   const playableId = $derived(
-    candidate.library_item_id ||
+    candidate.watch_progress?.library_item_id ||
+      candidate.library_item_id ||
       details?.library_item_id ||
+      showGroup?.watch_progress?.library_item_id ||
       showGroup?.seasons?.[0]?.episodes?.[0]?.id ||
       ''
   );
+  const effectiveProgress = $derived(
+    details?.watch_progress ||
+      candidate.watch_progress ||
+      candidate.library_item?.watch_progress ||
+      showGroup?.watch_progress ||
+      null
+  );
+  const effectiveDurationSec = $derived(
+    effectiveProgress?.duration_sec ||
+      candidate.duration_sec ||
+      candidate.library_item?.duration_sec ||
+      (details?.runtime_minutes ? details.runtime_minutes * 60 : 0)
+  );
+  const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
 
   function handleModalKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
@@ -195,16 +204,7 @@
 >
   <div class="detail-sheet">
     <div class="detail-hero">
-      {#if trailerPlaying && trailerUrl}
-        <iframe
-          src={trailerUrl}
-          title="{candidate.title} Trailer"
-          style="width:100%;height:100%;border:0;"
-          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-          allowfullscreen
-          referrerpolicy="strict-origin-when-cross-origin"
-        ></iframe>
-      {:else if details?.backdrop_url || candidate.backdrop_url || candidate.poster_url}
+      {#if details?.backdrop_url || candidate.backdrop_url || candidate.poster_url}
         <img
           src={details?.backdrop_url || candidate.backdrop_url || candidate.poster_url}
           alt=""
@@ -228,9 +228,9 @@
               type="button"
               class="mwap-btn mwap-btn-primary"
               data-tv-focusable
-              onclick={() => onPlayItem(playableId)}
+              onclick={() => onPlayItem(playableId, playbackState.startFromZero)}
             >
-              ▶ Play / Resume
+              {playbackState.label}
             </button>
           {:else if candidate.tmdb_id > 0}
             <button
@@ -241,16 +241,6 @@
               onclick={() => void startDownload()}
             >
               {actionBusy ? 'Starting…' : '⬇ Download'}
-            </button>
-          {/if}
-          {#if trailerUrl}
-            <button
-              type="button"
-              class="mwap-btn"
-              data-tv-focusable
-              onclick={() => (trailerPlaying = !trailerPlaying)}
-            >
-              {trailerPlaying ? '■ Hide Trailer' : '▶ Play Trailer'}
             </button>
           {/if}
           {#if !details?.in_watchlist && !playableId && candidate.tmdb_id > 0}
@@ -333,11 +323,12 @@
           {#if showGroup.seasons[activeSeasonIdx]}
             <div style="display:grid;gap:0.45rem;max-height:240px;overflow-y:auto;">
               {#each showGroup.seasons[activeSeasonIdx].episodes as ep (ep.id)}
+                {@const epPlay = getPlaybackButtonState(ep.watch_progress, ep.duration_sec)}
                 <button
                   type="button"
                   class="ep-row-btn"
                   data-tv-focusable
-                  onclick={() => onPlayItem(ep.id)}
+                  onclick={() => onPlayItem(ep.id, epPlay.startFromZero)}
                 >
                   <div>
                     <strong>
@@ -351,7 +342,7 @@
                       · {formatDuration(ep.duration_sec)} · {formatBytes(ep.size_bytes)}
                     </div>
                   </div>
-                  <span style="color:#a78bfa;font-weight:700;">▶ Play</span>
+                  <span style="color:#a78bfa;font-weight:700;white-space:nowrap;">{epPlay.label}</span>
                 </button>
               {/each}
             </div>
