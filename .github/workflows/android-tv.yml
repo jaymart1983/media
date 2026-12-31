@@ -65,7 +65,7 @@ jobs:
       - name: Compute APK version metadata
         id: ver
         run: |
-          BASE_CODE=5
+          BASE_CODE=6
           RUN_NUM=${{ github.run_number }}
           CODE=$(( RUN_NUM > BASE_CODE ? RUN_NUM : BASE_CODE ))
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
@@ -96,7 +96,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="tv-latest"
-          NOTES="Google TV Hybrid APK v${{ steps.ver.outputs.name }} (Netflix/Plex 2/3-1/3 Split UI, 4-8 Tile Zoom, 5s Auto-Play Trailers, Smart Back Nav, Native Media3/ExoPlayer 4K HDR/HEVC/EAC3 5.1 & Authenticated Self-Updater)
+          NOTES="Google TV Hybrid APK v${{ steps.ver.outputs.name }} (Chromecast Quit Button, WebView No-Cache, Smart Back Interception, Flush Flat TV Nav & Settings Drawer, 2/3-1/3 Split UI, 4-8 Tile Zoom, 5s Auto-Play Trailers, Native Media3/ExoPlayer 4K HDR/HEVC/EAC3 5.1 & Authenticated Self-Updater)
 
           version_code: ${{ steps.ver.outputs.code }}
           version_name: ${{ steps.ver.outputs.name }}"

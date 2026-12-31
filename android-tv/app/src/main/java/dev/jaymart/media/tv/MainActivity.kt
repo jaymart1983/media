@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.JavascriptInterface
@@ -31,6 +32,9 @@ class MainActivity : AppCompatActivity() {
     private val prefs by lazy {
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
+
+    private var lastBackHandledMs: Long = 0L
+    private var lastUnloadedBackMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,12 +72,14 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView() {
         webView.setBackgroundColor(Color.parseColor("#05070D"))
+        webView.clearCache(true)
+        webView.clearHistory()
         webView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            cacheMode = WebSettings.LOAD_DEFAULT
+            cacheMode = WebSettings.LOAD_NO_CACHE
             useWideViewPort = true
             loadWithOverviewMode = true
             userAgentString = "$userAgentString MediaTVHybrid/${BuildConfig.VERSION_NAME}"
@@ -100,7 +106,13 @@ class MainActivity : AppCompatActivity() {
     private fun launchTVMode(serverUrl: String) {
         setupContainer.visibility = View.GONE
         webView.visibility = View.VISIBLE
-        webView.loadUrl("$serverUrl/tv")
+        webView.clearCache(true)
+        webView.settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        val noCacheHeaders = mapOf(
+            "Cache-Control" to "no-cache, no-store",
+            "Pragma" to "no-cache"
+        )
+        webView.loadUrl("$serverUrl/tv", noCacheHeaders)
         webView.requestFocus()
         val savedToken = prefs.getString(KEY_TV_TOKEN, "").orEmpty()
         if (savedToken.isNotBlank()) {
@@ -119,31 +131,62 @@ class MainActivity : AppCompatActivity() {
         return if (withScheme.length > 10 && withScheme.contains(".")) withScheme else null
     }
 
+    private fun handleTVBackPress() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBackHandledMs < 250L) {
+            return
+        }
+        lastBackHandledMs = now
+
+        if (webView.visibility != View.VISIBLE) {
+            finishAffinity()
+            return
+        }
+        webView.evaluateJavascript(
+            "(function(){ return typeof window.MediaTVHandleBack === 'function' ? window.MediaTVHandleBack() : 'unloaded'; })();"
+        ) { rawResult ->
+            val cleaned = rawResult?.trim()?.trim('"')?.lowercase().orEmpty()
+            when (cleaned) {
+                "exit" -> finishAffinity()
+                "unloaded" -> {
+                    val t = SystemClock.elapsedRealtime()
+                    if (t - lastUnloadedBackMs < 2500L) {
+                        finishAffinity()
+                    } else {
+                        lastUnloadedBackMs = t
+                    }
+                }
+            }
+        }
+    }
+
     private fun registerBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (webView.visibility != View.VISIBLE) {
-                    finish()
-                    return
-                }
-                webView.evaluateJavascript(
-                    "(function(){ return typeof window.MediaTVHandleBack === 'function' ? window.MediaTVHandleBack() : 'exit'; })();"
-                ) { rawResult ->
-                    val cleaned = rawResult?.trim()?.trim('"')?.lowercase().orEmpty()
-                    if (cleaned == "exit") {
-                        finish()
-                    }
-                }
+                handleTVBackPress()
             }
         })
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event == null || event.repeatCount == 0) {
+                handleTVBackPress()
+            }
+            return true
+        }
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             showSetupScreen(prefs.getString(KEY_SERVER_URL, "") ?: "")
             return true
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
     }
 
     inner class MediaTVJsBridge {
@@ -199,6 +242,13 @@ class MainActivity : AppCompatActivity() {
         fun openServerSettings() {
             runOnUiThread {
                 showSetupScreen(prefs.getString(KEY_SERVER_URL, "") ?: "")
+            }
+        }
+
+        @JavascriptInterface
+        fun quitApp() {
+            runOnUiThread {
+                finishAffinity()
             }
         }
     }
