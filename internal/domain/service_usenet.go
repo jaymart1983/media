@@ -1418,20 +1418,22 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 // TMDB TV Season/Episode Cache Helper (for Episode Manager & 60-day Calendar)
 // -----------------------------------------------------------------------------
 
+type tmdbEpisodePayload struct {
+	EpisodeNumber int    `json:"episode_number"`
+	SeasonNumber  int    `json:"season_number"`
+	Name          string `json:"name"`
+	AirDate       string `json:"air_date"`
+	Overview      string `json:"overview"`
+	StillPath     string `json:"still_path"`
+}
+
 type tmdbSeasonPayload struct {
-	SeasonNumber int    `json:"season_number"`
-	Name         string `json:"name"`
-	Overview     string `json:"overview"`
-	AirDate      string `json:"air_date"`
-	PosterPath   string `json:"poster_path"`
-	Episodes     []struct {
-		EpisodeNumber int    `json:"episode_number"`
-		SeasonNumber  int    `json:"season_number"`
-		Name          string `json:"name"`
-		AirDate       string `json:"air_date"`
-		Overview      string `json:"overview"`
-		StillPath     string `json:"still_path"`
-	} `json:"episodes"`
+	SeasonNumber int                  `json:"season_number"`
+	Name         string               `json:"name"`
+	Overview     string               `json:"overview"`
+	AirDate      string               `json:"air_date"`
+	PosterPath   string               `json:"poster_path"`
+	Episodes     []tmdbEpisodePayload `json:"episodes"`
 }
 
 type tmdbTVSeasonsCache struct {
@@ -1832,7 +1834,7 @@ func (s *Service) prewarmLibraryTVSeasons(ctx context.Context) {
 		}
 		_, _ = s.fetchTMDBTVSeasons(ctx, id)
 		if s.discoverCache != nil {
-			_, _ = s.discoverCache.TitleDetails(ctx, "tv", id)
+			_, _ = s.discoverCache.Details(ctx, "tv", id)
 		}
 		select {
 		case <-ctx.Done():
