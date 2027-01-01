@@ -2081,7 +2081,9 @@
       if (expScroll && expScroll.contains(el)) {
         scrollContainerToCenter(expScroll, el, rapid);
       }
-      const modalScroll = el.closest<HTMLElement>('[data-tv-modal-scroll]');
+      const modalScroll = el.closest<HTMLElement>(
+        '[data-tv-modal-scroll], .tv-settings-drawer, .tv-dropdown-grid, .tv-inline-dropdown'
+      );
       if (modalScroll) {
         scrollContainerToCenter(modalScroll, el, rapid);
       }
@@ -4700,7 +4702,7 @@
       if (e.target === e.currentTarget) closeSettingsDrawer();
     }}
   >
-    <aside class="tv-settings-drawer">
+    <aside class="tv-settings-drawer" data-tv-modal-scroll>
       <h2 style="margin:0;font-size:1.3rem;">TV Settings</h2>
 
       <section class="tv-settings-group">
@@ -5801,13 +5803,16 @@
 
   .tv-settings-drawer {
     width: min(460px, 92vw);
+    height: 100%;
+    max-height: 100dvh;
     background: var(--tv-surface, #0b1120);
     border-left: 0;
-    padding: 1.5rem;
+    padding: 1.5rem 1.5rem 3rem;
     display: flex;
     flex-direction: column;
     gap: 1.2rem;
     overflow-y: auto;
+    overscroll-behavior: contain;
     color: #f8fafc;
   }
 
