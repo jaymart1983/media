@@ -8,7 +8,6 @@
   import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
   import {
     isTouchOrCompactViewport,
-    localStatusMeta,
     mediaStore,
     type DiscoverItem,
     type ForYouResponse,
@@ -203,11 +202,11 @@
             <div class="cinema-grid">
               {#each sec.items as item (`${sec.id}-${item.media_type}-${item.tmdb_id}`)}
                 {@const cand = fromDiscover(item)}
-                {@const badge = localStatusMeta(item.local_status)}
                 <button
                   type="button"
                   class="cinema-tile"
                   class:selected={focusedItem?.key === cand.key}
+                  title={item.title}
                   onclick={() => selectTile(cand)}
                 >
                   <div class="poster-media">
@@ -216,17 +215,6 @@
                     {:else}
                       <div class="poster-placeholder">{item.title}</div>
                     {/if}
-                    <div class="poster-top-badges">
-                      <span class="poster-type">{item.media_type === 'tv' ? 'TV' : 'Film'}</span>
-                      {#if item.vote_average > 0}
-                        <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
-                      {/if}
-                    </div>
-                  </div>
-                  <div class="cinema-tile-title">{item.title}</div>
-                  <div class="cinema-tile-meta">
-                    <span>{item.year || '—'}</span>
-                    <span>{item.local_status !== 'not_in_library' ? badge.label : ''}</span>
                   </div>
                 </button>
               {/each}
@@ -308,8 +296,15 @@
 <style>
   .viewer-bar {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    gap: 0.45rem;
+    padding-bottom: 0.1rem;
+  }
+
+  .viewer-bar::-webkit-scrollbar {
+    display: none;
   }
 
   .viewer-pill {
@@ -318,18 +313,21 @@
     gap: 0.45rem;
     padding: 0.42rem 0.9rem;
     border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border: 0;
+    background: color-mix(in srgb, var(--surface) 88%, transparent);
+    box-shadow: 0 4px 14px -10px rgba(0, 0, 0, 0.48);
     color: var(--text);
     font: inherit;
     font-size: 0.88rem;
     font-weight: 600;
+    white-space: nowrap;
+    flex-shrink: 0;
     cursor: pointer;
   }
 
   .viewer-pill.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 18%, var(--surface));
+    background: var(--accent);
+    color: var(--accent-ink);
   }
 
   .viewer-dot {

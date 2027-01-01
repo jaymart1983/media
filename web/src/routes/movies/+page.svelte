@@ -224,6 +224,7 @@
             type="button"
             class="cinema-tile"
             class:selected={focusedItem?.key === cand.key}
+            title={m.title}
             onclick={() => selectTile(cand)}
           >
             <div class="poster-media">
@@ -232,19 +233,6 @@
               {:else}
                 <div class="poster-placeholder">{m.title}</div>
               {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">{m.height && m.height >= 2000 ? '4K' : m.height ? `${m.height}p` : 'HD'}</span>
-                {#if m.hdr}
-                  <span class="poster-rating">HDR</span>
-                {:else if m.vote_average > 0}
-                  <span class="poster-rating">★ {m.vote_average.toFixed(1)}</span>
-                {/if}
-              </div>
-            </div>
-            <div class="cinema-tile-title">{m.title}</div>
-            <div class="cinema-tile-meta">
-              <span>{m.year || '—'}</span>
-              <span>{m.audio_channels && m.audio_channels >= 6 ? '5.1' : m.video_codec?.toUpperCase() || ''}</span>
             </div>
           </button>
         {/each}

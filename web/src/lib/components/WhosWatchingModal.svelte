@@ -114,8 +114,8 @@
   .who-modal {
     width: min(740px, 94vw);
     background: var(--tv-surface, #0b1120);
-    border: 2px solid var(--tv-accent, #7c3aed);
-    border-radius: 16px;
+    border: 0;
+    border-radius: 18px;
     padding: 1.4rem 1.5rem 1.6rem;
     display: flex;
     flex-direction: column;
@@ -144,8 +144,8 @@
     min-width: 104px;
     padding: 0.85rem 0.65rem;
     border-radius: 12px;
-    border: 2px solid rgba(255, 255, 255, 0.35);
-    background: #05070d;
+    border: 0;
+    background: rgba(255, 255, 255, 0.08);
     color: #ffffff;
     font: inherit;
     display: flex;
@@ -156,7 +156,7 @@
   }
 
   .who-card.is-last {
-    border-color: #ffffff;
+    background: rgba(255, 255, 255, 0.16);
   }
 
   .who-card:hover,
@@ -165,7 +165,6 @@
     outline: 3px solid var(--tv-accent, #7c3aed);
     outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
@@ -182,7 +181,7 @@
     font-size: 1.35rem;
     font-weight: 800;
     color: #ffffff;
-    border: 2px solid rgba(255, 255, 255, 0.5);
+    border: 0;
   }
 
   .who-name {

@@ -715,7 +715,7 @@ func defaultSurfaceUIPrefs(uid, surf string) *UserUIPrefs {
 	cols := 6
 	promptViewer := false
 	if surf == "mobile" {
-		cols = 4
+		cols = 3
 	} else if surf == "tv" {
 		promptViewer = true
 	}
@@ -775,11 +775,17 @@ func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.GridColumns != nil {
 		c := *in.GridColumns
-		if c < 4 {
-			c = 4
+		minCols := 4
+		maxCols := 8
+		if surf == "mobile" {
+			minCols = 2
+			maxCols = 6
 		}
-		if c > 8 {
-			c = 8
+		if c < minCols {
+			c = minCols
+		}
+		if c > maxCols {
+			c = maxCols
 		}
 		cur.GridColumns = c
 	}

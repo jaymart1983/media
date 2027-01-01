@@ -9,7 +9,6 @@
   import {
     formatBytes,
     isTouchOrCompactViewport,
-    localStatusMeta,
     mediaStore,
     type CinemaLibraryItem,
     type ContinueWatchingItem,
@@ -344,6 +343,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
+                title={item.title}
                 onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
@@ -352,23 +352,9 @@
                   {:else}
                     <div class="poster-placeholder">{item.title}</div>
                   {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">
-                      {#if item.media_type === 'tv' && item.season_number && item.episode_number}
-                        S{String(item.season_number).padStart(2, '0')}E{String(item.episode_number).padStart(2, '0')}
-                      {:else}
-                        {pct}%
-                      {/if}
-                    </span>
-                  </div>
                   <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
                     <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                   </div>
-                </div>
-                <div class="cinema-tile-title">{item.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{item.year || '—'}</span>
-                  <span>{pct}%</span>
                 </div>
               </button>
             {/each}
@@ -411,6 +397,7 @@
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
+                title={item.title}
                 onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
@@ -419,22 +406,11 @@
                   {:else}
                     <div class="poster-placeholder">{item.title}</div>
                   {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">{item.media_type === 'tv' ? 'TV' : item.height && item.height >= 2000 ? '4K' : 'Film'}</span>
-                    {#if item.vote_average > 0}
-                      <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
-                    {/if}
-                  </div>
                   {#if pct > 0}
                     <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
                       <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                     </div>
                   {/if}
-                </div>
-                <div class="cinema-tile-title">{item.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{item.year || '—'}</span>
-                  <span>{pct > 0 ? `${pct}%` : item.hdr ? 'HDR' : ''}</span>
                 </div>
               </button>
             {/each}
@@ -452,11 +428,11 @@
           <div class="cinema-grid">
             {#each popularDiscover as item (`disc-${item.media_type}-${item.tmdb_id}`)}
               {@const cand = fromDiscover(item)}
-              {@const badge = localStatusMeta(item.local_status)}
               <button
                 type="button"
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
+                title={item.title}
                 onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
@@ -465,17 +441,6 @@
                   {:else}
                     <div class="poster-placeholder">{item.title}</div>
                   {/if}
-                  <div class="poster-top-badges">
-                    <span class="poster-type">{item.media_type === 'tv' ? 'TV' : 'Film'}</span>
-                    {#if item.vote_average > 0}
-                      <span class="poster-rating">★ {item.vote_average.toFixed(1)}</span>
-                    {/if}
-                  </div>
-                </div>
-                <div class="cinema-tile-title">{item.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{item.year || '—'}</span>
-                  <span>{item.local_status !== 'not_in_library' ? badge.label : ''}</span>
                 </div>
               </button>
             {/each}

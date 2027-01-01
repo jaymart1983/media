@@ -288,7 +288,7 @@
 
       <form style="display:flex;flex-direction:column;gap:1.1rem;" onsubmit={saveIntegrations}>
         {#each groupedSettings as [groupName, items] (groupName)}
-          <fieldset style="border:1px solid var(--border);border-radius:12px;padding:0.95rem;margin:0;display:grid;gap:0.75rem;">
+          <fieldset style="border:0;border-radius:14px;background:color-mix(in srgb, var(--surface) 86%, var(--bg));padding:0.95rem;margin:0;display:grid;gap:0.75rem;">
             <legend style="padding:0 0.4rem;font-weight:600;font-size:0.9rem;">{groupName}</legend>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:0.75rem;">
               {#each items as item (item.key)}
@@ -394,16 +394,19 @@
           </label>
 
           <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.86rem;">
-            <span>Default grid columns (4–8):</span>
+            <span>Default grid columns ({mediaStore.uiPrefs.surface === 'mobile' ? '2–6' : '4–8'}):</span>
             <input
               type="number"
               class="mwap-input"
-              min={4}
-              max={8}
+              min={mediaStore.uiPrefs.surface === 'mobile' ? 2 : 4}
+              max={mediaStore.uiPrefs.surface === 'mobile' ? 6 : 8}
               style="width:76px;"
               value={mediaStore.uiPrefs.grid_columns}
               onchange={(e) => {
-                const val = Math.min(8, Math.max(4, Number((e.currentTarget as HTMLInputElement).value) || 6));
+                const isMob = mediaStore.uiPrefs.surface === 'mobile';
+                const min = isMob ? 2 : 4;
+                const max = isMob ? 6 : 8;
+                const val = Math.min(max, Math.max(min, Number((e.currentTarget as HTMLInputElement).value) || (isMob ? 3 : 6)));
                 void mediaStore.saveUIPrefs({ grid_columns: val });
               }}
             />
@@ -423,7 +426,7 @@
 
         <div style="display:flex;flex-direction:column;gap:0.45rem;">
           {#each viewers as v (v.id)}
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;padding:0.45rem 0.65rem;border:1px solid var(--border);border-radius:10px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;padding:0.45rem 0.65rem;border:0;background:color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);border-radius:10px;flex-wrap:wrap;">
               <div style="display:flex;align-items:center;gap:0.55rem;">
                 <span style="width:28px;height:28px;border-radius:999px;background:{v.avatar_color || '#7c3aed'};color:#fff;display:grid;place-items:center;font-weight:700;font-size:0.82rem;">
                   {v.name.slice(0, 1).toUpperCase()}

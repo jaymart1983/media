@@ -164,6 +164,15 @@ export function detectUISurface(tvToken = ''): UISurface {
   return 'web';
 }
 
+function clampColsForSurface(raw: unknown, surf: UISurface): number {
+  const minCols = surf === 'mobile' ? 2 : 4;
+  const maxCols = surf === 'mobile' ? 6 : 8;
+  const fallback = surf === 'mobile' ? 3 : 6;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.min(maxCols, Math.max(minCols, Math.round(n)));
+}
+
 export interface WatchProviderBadge {
   id: number;
   name: string;
@@ -918,7 +927,7 @@ class MediaStore {
             surface: surf,
             autoplay_trailers: parsed.autoplay_trailers ?? true,
             trailer_delay_sec: Math.min(30, Math.max(1, Number(parsed.trailer_delay_sec) || 5)),
-            grid_columns: Math.min(8, Math.max(4, Number(parsed.grid_columns) || (surf === 'mobile' ? 4 : 6))),
+            grid_columns: clampColsForSurface(parsed.grid_columns, surf),
             theme_id: parsed.theme_id || 'midnight',
             prompt_viewer_on_play: parsed.prompt_viewer_on_play ?? (surf === 'tv')
           };
@@ -927,7 +936,7 @@ class MediaStore {
             surface: surf,
             autoplay_trailers: true,
             trailer_delay_sec: 5,
-            grid_columns: surf === 'mobile' ? 4 : 6,
+            grid_columns: clampColsForSurface(0, surf),
             theme_id: 'midnight',
             prompt_viewer_on_play: surf === 'tv'
           };
@@ -989,7 +998,7 @@ class MediaStore {
         surface: surf,
         autoplay_trailers: data.autoplay_trailers ?? true,
         trailer_delay_sec: Math.min(30, Math.max(1, Number(data.trailer_delay_sec) || 5)),
-        grid_columns: Math.min(8, Math.max(4, Number(data.grid_columns) || (surf === 'mobile' ? 4 : 6))),
+        grid_columns: clampColsForSurface(data.grid_columns, surf),
         theme_id: data.theme_id || this.uiPrefs.theme_id || 'midnight',
         prompt_viewer_on_play: data.prompt_viewer_on_play ?? (surf === 'tv')
       };
@@ -1008,7 +1017,7 @@ class MediaStore {
       surface: surf,
       autoplay_trailers: patch.autoplay_trailers ?? this.uiPrefs.autoplay_trailers,
       trailer_delay_sec: Math.min(30, Math.max(1, Number(patch.trailer_delay_sec ?? this.uiPrefs.trailer_delay_sec) || 5)),
-      grid_columns: Math.min(8, Math.max(4, Number(patch.grid_columns ?? this.uiPrefs.grid_columns) || 6)),
+      grid_columns: clampColsForSurface(patch.grid_columns ?? this.uiPrefs.grid_columns, surf),
       theme_id: patch.theme_id ?? this.uiPrefs.theme_id ?? 'midnight',
       prompt_viewer_on_play: patch.prompt_viewer_on_play ?? this.uiPrefs.prompt_viewer_on_play ?? (surf === 'tv')
     };
@@ -1037,8 +1046,9 @@ class MediaStore {
   }
 
   setGridColumns(cols: number, tvToken = '', surface?: UISurface): void {
-    const clamped = Math.min(8, Math.max(4, Math.round(cols)));
-    void this.saveUIPrefs({ grid_columns: clamped }, tvToken, surface);
+    const surf = surface || detectUISurface(tvToken);
+    const clamped = clampColsForSurface(cols, surf);
+    void this.saveUIPrefs({ grid_columns: clamped }, tvToken, surf);
   }
 
   async refreshScanStatus(): Promise<LibraryScanStatus | null> {

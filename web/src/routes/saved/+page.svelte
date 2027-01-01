@@ -132,6 +132,7 @@
                 class="cinema-tile"
                 class:selected={focusedItem?.key === cand.key}
                 style="width:100%;"
+                title={w.title}
                 onclick={() => selectTile(cand)}
               >
                 <div class="poster-media">
@@ -139,15 +140,6 @@
                     <img src={w.poster_url} alt={w.title} loading="lazy" />
                   {:else}
                     <div class="poster-placeholder">{w.title}</div>
-                  {/if}
-                </div>
-                <div class="cinema-tile-title">{w.title}</div>
-                <div class="cinema-tile-meta">
-                  <span>{w.media_type === 'tv' ? 'TV' : 'Movie'}{w.year ? ` · ${w.year}` : ''}</span>
-                  {#if w.status === 'downloading'}
-                    <span class="status-pill info" style="font-size:0.65rem;padding:0.05rem 0.35rem;">Downloading</span>
-                  {:else if w.status === 'ready'}
-                    <span class="status-pill ok" style="font-size:0.65rem;padding:0.05rem 0.35rem;">Ready</span>
                   {/if}
                 </div>
               </button>
@@ -232,8 +224,8 @@
     height: 24px;
     padding: 0;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    background: rgba(15, 23, 42, 0.8);
+    border: 0;
+    background: rgba(15, 23, 42, 0.82);
     color: #f8fafc;
     font-size: 0.72rem;
     font-weight: 700;

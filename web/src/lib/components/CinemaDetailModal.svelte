@@ -1421,7 +1421,6 @@
                     <div class="poster-placeholder">{sim.title}</div>
                   {/if}
                 </div>
-                <span class="similar-title">{sim.title}</span>
               </button>
             {/each}
           </div>
@@ -1459,9 +1458,9 @@
     -webkit-overflow-scrolling: touch;
     background: #0b1120;
     color: #f8fafc;
-    border: 1px solid rgba(124, 58, 237, 0.45);
+    border: 0;
     border-radius: 20px;
-    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.65);
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.72);
   }
 
   .detail-hero {
@@ -1492,7 +1491,7 @@
     text-overflow: ellipsis;
     padding: 0.36rem 0.78rem;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 0;
     background: rgba(15, 23, 42, 0.84);
     color: #f8fafc;
     font: inherit;
@@ -1503,8 +1502,7 @@
   }
 
   .hero-back-btn:hover {
-    background: rgba(124, 58, 237, 0.9);
-    border-color: rgba(196, 181, 253, 0.75);
+    background: rgba(124, 58, 237, 0.92);
   }
 
   .detail-close-btn {
@@ -1516,7 +1514,7 @@
     height: 34px;
     padding: 0;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 0;
     background: rgba(15, 23, 42, 0.82);
     color: #f8fafc;
     font: inherit;
@@ -1530,8 +1528,7 @@
 
   .detail-close-btn:hover,
   .detail-close-btn:focus-visible {
-    background: rgba(124, 58, 237, 0.9);
-    border-color: rgba(196, 181, 253, 0.75);
+    background: rgba(124, 58, 237, 0.92);
     outline: none;
   }
 
@@ -1554,9 +1551,9 @@
     display: inline-flex;
     align-items: center;
     gap: 0.38rem;
-    padding: 0.44rem 0.85rem;
+    padding: 0.44rem 0.88rem;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.28);
+    border: 0;
     background: rgba(15, 23, 42, 0.86);
     color: #f8fafc;
     font: inherit;
@@ -1575,9 +1572,9 @@
     top: 0.75rem;
     right: 0.75rem;
     z-index: 3;
-    padding: 0.32rem 0.7rem;
+    padding: 0.32rem 0.72rem;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 0;
     background: rgba(15, 23, 42, 0.86);
     color: #f8fafc;
     font: inherit;
@@ -1630,24 +1627,23 @@
     height: 40px;
     padding: 0;
     border-radius: 10px;
-    border: 1px solid rgba(148, 163, 184, 0.35);
-    background: rgba(30, 41, 59, 0.85);
+    border: 0;
+    background: rgba(255, 255, 255, 0.1);
     color: #e2e8f0;
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    transition: background 140ms ease, color 140ms ease;
   }
 
   .icon-action-btn:hover:not(:disabled) {
-    border-color: #a78bfa;
+    background: rgba(124, 58, 237, 0.35);
     color: #fff;
   }
 
   .icon-action-btn.eye-active {
-    background: rgba(124, 58, 237, 0.32);
-    border-color: #a78bfa;
-    color: #c4b5fd;
+    background: rgba(124, 58, 237, 0.42);
+    color: #e9d5ff;
   }
 
   .icon-combo-btn {
@@ -1680,8 +1676,8 @@
     gap: 0.45rem;
     padding: 0.65rem 0.75rem;
     border-radius: 12px;
-    background: rgba(15, 23, 42, 0.96);
-    border: 1px solid rgba(124, 58, 237, 0.55);
+    background: rgba(30, 41, 59, 0.82);
+    border: 0;
   }
 
   .detail-pills {
@@ -1705,10 +1701,10 @@
     display: inline-flex;
     align-items: center;
     gap: 0.32rem;
-    padding: 0.18rem 0.56rem;
+    padding: 0.18rem 0.58rem;
     border-radius: 999px;
-    border: 1px solid rgba(148, 163, 184, 0.32);
-    background: rgba(30, 41, 59, 0.72);
+    border: 0;
+    background: rgba(255, 255, 255, 0.08);
     color: #cbd5e1;
     font: inherit;
     font-size: 0.75rem;
@@ -1718,13 +1714,12 @@
   }
 
   .nzb-info-pill.has-nzb {
-    border-color: rgba(16, 185, 129, 0.55);
-    background: rgba(16, 185, 129, 0.16);
+    background: rgba(16, 185, 129, 0.18);
     color: #34d399;
   }
 
   .nzb-info-pill.active {
-    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.38);
+    outline: 2px solid rgba(16, 185, 129, 0.55);
   }
 
   .detail-overview {
@@ -1768,13 +1763,13 @@
     border-radius: 10px;
     background: #17192f;
     overflow: hidden;
-    border: 2px solid transparent;
-    transition: border-color 120ms ease;
+    border: 0;
   }
 
   .season-poster-tile:hover .season-poster-media,
   .season-poster-tile:focus-visible .season-poster-media {
-    border-color: #7c3aed;
+    outline: 2.5px solid var(--accent, #7c3aed);
+    outline-offset: 2px;
   }
 
   .season-poster-media img {
@@ -1799,7 +1794,7 @@
     right: 0.32rem;
     bottom: 0.32rem;
     background: rgba(2, 6, 23, 0.88);
-    border: 1px solid rgba(148, 163, 184, 0.35);
+    border: 0;
     border-radius: 999px;
     padding: 0.1rem 0.45rem;
     font-size: 0.7rem;
@@ -1827,15 +1822,15 @@
   .episodes-flow-list {
     display: flex;
     flex-direction: column;
-    gap: 0.65rem;
+    gap: 0.6rem;
   }
 
   .episode-flow-row {
     width: 100%;
     box-sizing: border-box;
-    background: rgba(30, 41, 59, 0.52);
+    background: rgba(255, 255, 255, 0.05);
     color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.16);
+    border: 0;
     border-radius: 12px;
     padding: 0.65rem 0.75rem;
     display: flex;
@@ -1844,13 +1839,12 @@
     text-align: left;
     font: inherit;
     cursor: pointer;
-    transition: border-color 120ms ease, background 120ms ease;
+    transition: background 120ms ease;
   }
 
   .episode-flow-row:hover,
   .episode-flow-row:focus-visible {
-    border-color: #7c3aed;
-    background: rgba(30, 41, 59, 0.88);
+    background: rgba(124, 58, 237, 0.22);
     outline: none;
   }
 
@@ -1918,7 +1912,7 @@
     flex: 0 0 90px;
     padding: 0.25rem;
     background: transparent;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 10px;
     color: inherit;
     font: inherit;
@@ -1928,14 +1922,14 @@
     align-items: center;
     text-align: center;
     gap: 0.28rem;
-    transition: border-color 120ms ease, transform 120ms ease;
+    transition: transform 120ms ease;
   }
 
   .cast-card:hover,
   .cast-card:focus-visible {
-    border-color: #7c3aed;
     transform: translateY(-2px);
-    outline: none;
+    outline: 2px solid var(--accent, #7c3aed);
+    outline-offset: 2px;
   }
 
   .cast-card img,
@@ -1944,7 +1938,7 @@
     height: 64px;
     border-radius: 999px;
     object-fit: cover;
-    border: 1px solid rgba(148, 163, 184, 0.3);
+    border: 0;
     background: #1e293b;
     display: grid;
     place-items: center;
@@ -1953,28 +1947,28 @@
   }
 
   .similar-card {
-    flex: 0 0 112px;
-    padding: 0 0 0.35rem;
+    flex: 0 0 110px;
+    padding: 0;
     background: transparent;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 10px;
     color: inherit;
     text-align: left;
     cursor: pointer;
     display: flex;
     flex-direction: column;
-    gap: 0.32rem;
   }
 
-  .similar-card:focus-visible {
-    outline: 2px solid #38bdf8;
+  .similar-card:focus-visible,
+  .similar-card:hover {
+    outline: 2px solid var(--accent, #7c3aed);
     outline-offset: 2px;
   }
 
   .similar-poster {
     width: 108px;
     aspect-ratio: 2 / 3;
-    border-radius: 8px;
+    border-radius: 10px;
     overflow: hidden;
     background: #1e1b4b;
   }
@@ -1984,17 +1978,6 @@
     height: 100%;
     object-fit: cover;
     display: block;
-  }
-
-  .similar-title {
-    font-size: 0.76rem;
-    font-weight: 600;
-    line-height: 1.25;
-    display: -webkit-box;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
   }
 
   .nzb-spinner {
@@ -2016,26 +1999,27 @@
     .detail-backdrop {
       align-items: stretch;
       padding:
-        calc(0.65rem + env(safe-area-inset-top, 0px))
-        0.65rem
-        calc(84px + env(safe-area-inset-bottom, 0px))
-        0.65rem;
+        env(safe-area-inset-top, 0px)
+        0
+        calc(68px + env(safe-area-inset-bottom, 0px))
+        0;
     }
 
     .detail-sheet {
       width: 100%;
       max-height: 100%;
-      border-radius: 16px;
+      border-radius: 0;
+      box-shadow: none;
     }
 
     .detail-hero {
       aspect-ratio: 16 / 9;
-      max-height: 215px;
+      max-height: 225px;
     }
 
     .detail-content {
-      padding: 0.9rem 0.95rem 2rem;
-      gap: 0.8rem;
+      padding: 0.85rem 0.9rem 2rem;
+      gap: 0.78rem;
     }
 
     .detail-title {
@@ -2044,7 +2028,7 @@
 
     .seasons-tile-grid {
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 0.55rem;
+      gap: 0.5rem;
     }
 
     .episode-flow-still {

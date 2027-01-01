@@ -337,6 +337,7 @@
             type="button"
             class="cinema-tile"
             class:selected={focusedItem?.key === cand.key}
+            title={show.title}
             onclick={() => selectTile(cand)}
           >
             <div class="poster-media">
@@ -345,17 +346,6 @@
               {:else}
                 <div class="poster-placeholder">{show.title}</div>
               {/if}
-              <div class="poster-top-badges">
-                <span class="poster-type">{show.seasons.length}S · {show.episode_count}E</span>
-                {#if show.vote_average > 0}
-                  <span class="poster-rating">★ {show.vote_average.toFixed(1)}</span>
-                {/if}
-              </div>
-            </div>
-            <div class="cinema-tile-title">{show.title}</div>
-            <div class="cinema-tile-meta">
-              <span>{show.year || '—'}</span>
-              <span>In Library</span>
             </div>
           </button>
         {/each}
@@ -662,7 +652,8 @@
     justify-content: space-between;
     gap: 0.5rem;
     padding: 0.55rem 0.7rem;
-    border: 1px solid var(--border);
+    border: 0;
+    background: color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);
     border-radius: 10px;
   }
 </style>

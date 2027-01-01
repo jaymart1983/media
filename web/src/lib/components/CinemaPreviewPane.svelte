@@ -2177,7 +2177,6 @@
                         <div class="preview-fallback" style="font-size:0.78rem;">{sim.title}</div>
                       {/if}
                     </div>
-                    <span class="exp-similar-title">{sim.title}</span>
                   </button>
                 {/each}
               </div>
@@ -2223,9 +2222,10 @@
 
 <style>
   .preview-pane {
-    border: 2px solid var(--tv-card-border, var(--border));
-    border-radius: 12px;
-    background: var(--tv-surface, var(--surface));
+    border: 0;
+    border-radius: 14px;
+    background: var(--tv-surface, color-mix(in srgb, var(--surface) 88%, var(--bg)));
+    box-shadow: 0 14px 36px -18px rgba(0, 0, 0, 0.55);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -2234,7 +2234,7 @@
 
   .preview-dark {
     background: var(--tv-surface, #0b1120);
-    border-color: var(--tv-card-border, #1e293b);
+    box-shadow: none;
     color: #f8fafc;
   }
 
@@ -2244,7 +2244,7 @@
   }
 
   .preview-expanded {
-    border-color: var(--tv-accent, #7c3aed);
+    border: 0;
   }
 
   .preview-empty {
@@ -2299,7 +2299,7 @@
     border-radius: 10px;
     background: #050812;
     overflow: hidden;
-    border: 1px solid var(--tv-card-border, #1e293b);
+    border: 0;
   }
 
   .preview-expanded .pane-hero {
@@ -2320,8 +2320,8 @@
   }
 
   .preview-expanded .pane-desc {
-    padding-top: 0.55rem;
-    border-top: 1px solid var(--tv-card-border, #1e293b);
+    padding-top: 0.45rem;
+    border-top: 0;
   }
 
   .preview-backdrop {
@@ -2374,9 +2374,9 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
-    padding: 0.38rem 0.75rem;
+    padding: 0.38rem 0.78rem;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.28);
+    border: 0;
     background: rgba(15, 23, 42, 0.86);
     color: #f8fafc;
     font: inherit;
@@ -2389,7 +2389,6 @@
   .watch-trailer-btn:hover,
   .watch-trailer-btn:focus-visible {
     background: rgba(124, 58, 237, 0.92);
-    border-color: rgba(196, 181, 253, 0.7);
     outline: none;
   }
 
@@ -2400,9 +2399,9 @@
     z-index: 3;
     display: inline-flex;
     align-items: center;
-    padding: 0.28rem 0.62rem;
+    padding: 0.28rem 0.65rem;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
+    border: 0;
     background: rgba(15, 23, 42, 0.85);
     color: #f8fafc;
     font: inherit;
@@ -2425,8 +2424,8 @@
     height: 28px;
     padding: 0;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.24);
-    background: rgba(15, 23, 42, 0.74);
+    border: 0;
+    background: rgba(15, 23, 42, 0.78);
     color: #f8fafc;
     font: inherit;
     font-size: 0.8rem;
@@ -2458,9 +2457,9 @@
     padding: 0 0.35rem;
     display: grid;
     place-items: center;
-    background: #050812;
+    background: rgba(5, 8, 18, 0.86);
     color: #f8fafc;
-    border: 1px solid #475569;
+    border: 0;
     border-radius: 999px;
     font-size: 0.78rem;
     font-weight: 700;
@@ -2581,19 +2580,19 @@
   }
 
   .expanded-feedback {
-    padding: 0.4rem 0.65rem;
+    padding: 0.42rem 0.72rem;
     border-radius: 8px;
-    border: 1px solid var(--tv-accent, #7c3aed);
-    background: #0f172a;
+    border: 0;
+    background: rgba(255, 255, 255, 0.08);
     font-size: 0.8rem;
   }
 
   .exp-btn {
-    background: #05070d;
+    background: rgba(255, 255, 255, 0.09);
     color: #ffffff;
-    border: 2px solid rgba(255, 255, 255, 0.35);
+    border: 0;
     border-radius: 8px;
-    padding: 0.46rem 0.88rem;
+    padding: 0.48rem 0.9rem;
     font: inherit;
     font-size: 0.86rem;
     font-weight: 600;
@@ -2604,14 +2603,12 @@
   }
 
   .exp-btn-primary {
-    background: #05070d;
-    border-color: rgba(255, 255, 255, 0.72);
+    background: rgba(255, 255, 255, 0.16);
     color: #ffffff;
   }
 
   .exp-btn-listed {
-    background: #05070d;
-    border-color: #ffffff;
+    background: rgba(255, 255, 255, 0.2);
     color: #ffffff;
   }
 
@@ -2672,8 +2669,8 @@
     height: 40px;
     padding: 0;
     border-radius: 10px;
-    border: 2px solid rgba(255, 255, 255, 0.35);
-    background: #05070d;
+    border: 0;
+    background: rgba(255, 255, 255, 0.1);
     color: #ffffff;
     display: inline-flex;
     align-items: center;
@@ -2683,15 +2680,13 @@
   }
 
   .exp-eye-btn.active {
-    background: #05070d;
-    border-color: #ffffff;
+    background: rgba(255, 255, 255, 0.22);
     color: #ffffff;
   }
 
   .compact-eye-btn {
     width: 34px;
     height: 34px;
-    border-width: 1px;
   }
 
   .exp-eye-popup {
@@ -2700,15 +2695,15 @@
     gap: 0.45rem;
     padding: 0.45rem;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.25);
-    background: #05070d;
+    border: 0;
+    background: rgba(15, 23, 42, 0.92);
   }
 
   .exp-eye-opt {
     padding: 0.38rem 0.65rem;
     border-radius: 8px;
-    border: 2px solid rgba(255, 255, 255, 0.35);
-    background: #05070d;
+    border: 0;
+    background: rgba(255, 255, 255, 0.1);
     color: #ffffff;
     font: inherit;
     font-size: 0.8rem;
@@ -2723,13 +2718,11 @@
   }
 
   .exp-eye-opt-accent {
-    background: #05070d;
-    border-color: rgba(255, 255, 255, 0.65);
+    background: rgba(255, 255, 255, 0.18);
     color: #ffffff;
   }
 
   .exp-eye-opt-danger {
-    border-color: rgba(255, 255, 255, 0.4);
     color: #ffffff;
   }
 
@@ -2739,7 +2732,7 @@
     background: transparent;
     color: inherit;
     font: inherit;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 8px;
     padding: 0.4rem 0.55rem;
     margin: -0.25rem -0.55rem 0;
@@ -2749,10 +2742,9 @@
 
   .pane-desc-btn:focus-visible,
   .pane-desc-btn:focus {
-    outline: none;
-    border-color: var(--tv-accent, #7c3aed);
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 1px;
     background: color-mix(in srgb, var(--tv-accent, #7c3aed) 22%, #05070d);
-    box-shadow: 0 0 0 2px var(--tv-accent, #7c3aed);
   }
 
   .exp-btn:focus,
@@ -2764,7 +2756,6 @@
     outline: 3px solid var(--tv-accent, #7c3aed);
     outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
@@ -2778,7 +2769,6 @@
   .exp-similar-card:focus-visible {
     outline: 3px solid var(--tv-accent, #7c3aed);
     outline-offset: 1px;
-    border-color: var(--tv-accent, #7c3aed);
     background: var(--tv-accent-soft, #1e1b4b);
   }
 
@@ -2841,7 +2831,7 @@
     flex: 0 0 112px;
     padding: 0.18rem;
     background: transparent;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 10px;
     color: inherit;
     font: inherit;
@@ -2899,11 +2889,11 @@
 
   .exp-ep-row {
     width: 100%;
-    background: var(--tv-card, #111827);
+    background: rgba(255, 255, 255, 0.05);
     color: #f8fafc;
-    border: 2px solid var(--tv-card-border, #1e293b);
+    border: 0;
     border-radius: 10px;
-    padding: 0.5rem 0.7rem;
+    padding: 0.55rem 0.72rem;
     display: flex;
     flex-direction: row;
     align-items: flex-start;
@@ -3024,7 +3014,7 @@
     flex: 0 0 88px;
     padding: 0.28rem 0.25rem;
     background: transparent;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 8px;
     color: inherit;
     font: inherit;
@@ -3042,7 +3032,7 @@
     height: 60px;
     border-radius: 999px;
     object-fit: cover;
-    border: 1px solid #334155;
+    border: 0;
     background: #1e293b;
     display: grid;
     place-items: center;
@@ -3076,7 +3066,7 @@
     flex: 0 0 108px;
     padding: 0.15rem;
     background: transparent;
-    border: 2px solid transparent;
+    border: 0;
     border-radius: 8px;
     color: inherit;
     font: inherit;
@@ -3090,7 +3080,7 @@
   .exp-similar-poster {
     width: 104px;
     aspect-ratio: 2 / 3;
-    border-radius: 6px;
+    border-radius: 8px;
     overflow: hidden;
     background: #17192f;
   }
@@ -3101,23 +3091,5 @@
     object-fit: cover;
     object-position: center;
     display: block;
-  }
-
-  .exp-similar-title {
-    font-size: 0.74rem;
-    font-weight: 600;
-    line-height: 1.18;
-    display: -webkit-box;
-    line-clamp: 2;
-    -webkit-line-clamp: 2;
-    -webkit-box-orient: vertical;
-    overflow: hidden;
-  }
-
-  .exp-similar-card:hover .exp-similar-title {
-    display: block;
-    line-clamp: unset;
-    -webkit-line-clamp: unset;
-    overflow: visible;
   }
 </style>
