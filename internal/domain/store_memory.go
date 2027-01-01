@@ -41,6 +41,8 @@ type MemoryStore struct {
 	monitoredSeries map[int]MonitoredSeries
 	viewers         map[string]HouseholdViewer
 	viewerEvents    []ViewerWatchEvent
+	mediaFlows      map[string]MediaFlowRecord
+	mediaFlowRuns   []MediaFlowRunRecord
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.
@@ -69,6 +71,7 @@ func NewMemoryStore() *MemoryStore {
 		blocklist:       make(map[string]ReleaseBlocklistEntry),
 		usenetJobs:      make(map[string]usenet.Job),
 		monitoredSeries: make(map[int]MonitoredSeries),
+		mediaFlows:      make(map[string]MediaFlowRecord),
 	}
 	qpID := uuid.NewString()
 	m.qualityProfiles[qpID] = QualityProfile{

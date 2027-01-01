@@ -396,20 +396,50 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	popularDiscover := make([]DiscoverItem, 0)
 	quickPicks := make([]DiscoverItem, 0)
 	if s.catalog != nil && s.catalog.Configured(ctx) && s.discoverCache != nil {
-		region := "US"
-		if s.resolver != nil {
+		policy := s.ActiveNonLibraryPolicy(ctx)
+		region := policy.PrimaryRegion
+		if region == "" && s.resolver != nil {
 			if reg := strings.ToUpper(strings.TrimSpace(s.resolver.Resolve(ctx).TMDBRegion)); reg != "" {
 				region = reg
 			}
 		}
+		if region == "" {
+			region = "US"
+		}
 		var movieItems, tvItems, trendingItems []DiscoverItem
-		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: region, Page: 1}); ok && res != nil {
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			MediaType:     "movie",
+			ReleaseFilter: "current",
+			Region:        region,
+			OrigLanguage:  policy.PrimaryLanguage,
+			ProviderIDs:   policy.ProviderIDs,
+			IncludeCinema: policy.IncludeCinema,
+			MajorOnly:     true,
+			FlowHash:      policy.PolicyHash,
+			Page:          1,
+		}); ok && res != nil {
 			movieItems = res.Items
 		}
-		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{MediaType: "tv", ReleaseFilter: "current", Region: region, Page: 1}); ok && res != nil {
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			MediaType:     "tv",
+			ReleaseFilter: "current",
+			Region:        region,
+			OrigLanguage:  policy.PrimaryLanguage,
+			ProviderIDs:   policy.ProviderIDs,
+			MajorOnly:     true,
+			FlowHash:      policy.PolicyHash,
+			Page:          1,
+		}); ok && res != nil {
 			tvItems = res.Items
 		}
-		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{Section: "trending", Region: region, Page: 1}); ok && res != nil {
+		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			Section:      "trending",
+			Region:       region,
+			OrigLanguage: policy.PrimaryLanguage,
+			MajorOnly:    true,
+			FlowHash:     policy.PolicyHash,
+			Page:         1,
+		}); ok && res != nil {
 			trendingItems = res.Items
 		}
 
@@ -419,6 +449,11 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		for _, it := range popularDiscover {
 			if it.LocalStatus == LocalStatusInLibrary {
 				continue
+			}
+			if policy.Enabled && policy.FeedDiscover {
+				if ok, _ := policy.MatchesItem(it, false); !ok {
+					continue
+				}
 			}
 			unownedPopular = append(unownedPopular, it)
 			if len(unownedPopular) >= 24 {
@@ -434,6 +469,11 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			for _, it := range quickCandidates {
 				if it.LocalStatus == LocalStatusInLibrary {
 					continue
+				}
+				if policy.Enabled && policy.FeedDiscover {
+					if ok, _ := policy.MatchesItem(it, false); !ok {
+						continue
+					}
 				}
 				quickPicks = append(quickPicks, it)
 				if len(quickPicks) >= 10 {

@@ -365,17 +365,24 @@ func (cm *DiscoverCacheManager) discoverCacheKey(ctx context.Context, req Discov
 	if page < 1 {
 		page = 1
 	}
+	pids := make([]string, 0, len(req.ProviderIDs))
+	for _, id := range req.ProviderIDs {
+		pids = append(pids, strconv.Itoa(id))
+	}
 	key := makeCacheKey(
-		"discover_v2",
+		"discover_v3",
 		strings.ToLower(strings.TrimSpace(req.Section)),
 		strings.ToLower(strings.TrimSpace(req.MediaType)),
 		strings.ToLower(strings.TrimSpace(req.ReleaseFilter)),
 		strconv.Itoa(req.ProviderID),
+		strings.Join(pids, ","),
+		strconv.FormatBool(req.IncludeCinema),
 		strconv.Itoa(req.GenreID),
 		region,
 		strings.ToLower(strings.TrimSpace(req.OrigLanguage)),
 		strings.ToUpper(strings.TrimSpace(req.OriginCountry)),
 		strconv.FormatBool(req.MajorOnly),
+		req.FlowHash,
 		strconv.Itoa(page),
 		strings.ToLower(strings.TrimSpace(req.Query)),
 	)

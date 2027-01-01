@@ -39,6 +39,7 @@
         badge: mediaStore.auditBadge || undefined
       },
       { href: '/assistant', label: 'Assistant' },
+      { href: '/flows', label: 'Flows & Rules' },
       { href: '/link', label: 'Link TV' },
       { href: '/config', label: 'App Config' }
     ];
@@ -47,6 +48,7 @@
 
   // Profile avatar pop-out links (App Config sits here on Mobile/PWA, NOT inside Profile Settings tabs!)
   const extraUserItems = $derived([
+    { label: 'Flows & Rules', href: '/flows' },
     { label: 'App Configuration', href: '/config' },
     {
       label: 'Downloads',

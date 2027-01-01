@@ -26,6 +26,7 @@ var defaultUSStreamingProviders = []StreamingProvider{
 	{ID: 337, Slug: "disney-plus", Name: "Disney+", Color: "#113ccf"},
 	{ID: 15, Slug: "hulu", Name: "Hulu", Color: "#1ce783"},
 	{ID: 1899, Slug: "max", Name: "Max", Color: "#002be7"},
+	{ID: 520, Slug: "discovery-plus", Name: "Discovery+", Color: "#0077c8"},
 	{ID: 350, Slug: "apple-tv-plus", Name: "Apple TV+", Color: "#7c3aed"},
 	{ID: 386, Slug: "peacock", Name: "Peacock", Color: "#eab308"},
 	{ID: 531, Slug: "paramount-plus", Name: "Paramount+", Color: "#0064ff"},
@@ -197,18 +198,21 @@ func (e tmdbRawEntry) toDiscoverItem(fallbackType string) DiscoverItem {
 		backdrop = tmdbImageBaseW1280 + e.BackdropPath
 	}
 	return DiscoverItem{
-		TMDBID:      e.ID,
-		MediaType:   mt,
-		Title:       title,
-		Year:        year,
-		ReleaseDate: date,
-		Overview:    e.Overview,
-		PosterURL:   poster,
-		BackdropURL: backdrop,
-		VoteAverage: e.VoteAverage,
-		Popularity:  e.Popularity,
-		GenreIDs:    e.GenreIDs,
-		LocalStatus: LocalStatusNotInLibrary,
+		TMDBID:           e.ID,
+		MediaType:        mt,
+		Title:            title,
+		Year:             year,
+		ReleaseDate:      date,
+		Overview:         e.Overview,
+		PosterURL:        poster,
+		BackdropURL:      backdrop,
+		VoteAverage:      e.VoteAverage,
+		VoteCount:        e.VoteCount,
+		Popularity:       e.Popularity,
+		OriginalLanguage: e.OriginalLanguage,
+		OriginCountry:    e.OriginCountry,
+		GenreIDs:         e.GenreIDs,
+		LocalStatus:      LocalStatusNotInLibrary,
 	}
 }
 
@@ -375,6 +379,19 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 				qp.Set("watch_region", tmdbRegion)
 				qp.Set("with_watch_providers", strconv.Itoa(req.ProviderID))
 				qp.Set("with_watch_monetization_types", "flatrate")
+			} else if len(req.ProviderIDs) > 0 && effectiveRelease != "future" {
+				// Enforce configured Streaming Sources from the Non-Library Catalog Flow!
+				parts := make([]string, 0, len(req.ProviderIDs))
+				for _, pid := range req.ProviderIDs {
+					if pid > 0 {
+						parts = append(parts, strconv.Itoa(pid))
+					}
+				}
+				if len(parts) > 0 {
+					qp.Set("watch_region", tmdbRegion)
+					qp.Set("with_watch_providers", strings.Join(parts, "|"))
+					qp.Set("with_watch_monetization_types", "flatrate")
+				}
 			}
 			if req.GenreID > 0 {
 				qp.Set("with_genres", tmdbGenreParamForMediaType(req.GenreID, mt))
@@ -436,6 +453,41 @@ func (p *TMDBProvider) Discover(ctx context.Context, req DiscoverQuery) (*Discov
 			items := make([]DiscoverItem, 0, len(parsed.Results))
 			for _, r := range parsed.Results {
 				items = append(items, r.toDiscoverItem(mt))
+			}
+
+			// When Cinema (Theatrical) is enabled alongside Streaming Providers on current movies (page 1),
+			// merge US in-theaters titles so Discover shows configured streaming apps + US Cinema!
+			if mt == "movie" && req.IncludeCinema && req.ProviderID == 0 && len(req.ProviderIDs) > 0 && effectiveRelease != "future" && page == 1 {
+				cinQP := url.Values{}
+				cinQP.Set("page", "1")
+				cinQP.Set("language", "en-US")
+				cinQP.Set("region", tmdbRegion)
+				if origLang != "" && origLang != "all" {
+					cinQP.Set("with_original_language", origLang)
+				}
+				if req.GenreID > 0 {
+					cinQP.Set("with_genres", tmdbGenreParamForMediaType(req.GenreID, "movie"))
+				}
+				cinQP.Set("with_release_type", "3|2")
+				cinQP.Set("primary_release_date.gte", now.AddDate(0, 0, -75).Format("2006-01-02"))
+				cinQP.Set("primary_release_date.lte", today)
+				cinQP.Set("vote_count.gte", "35")
+				cinQP.Set("sort_by", "popularity.desc")
+				if cinRaw, cinErr := p.doGet(ctx, "/discover/movie", cinQP, 15*time.Minute); cinErr == nil {
+					var cinParsed tmdbListResponse
+					if json.Unmarshal(cinRaw, &cinParsed) == nil {
+						seen := make(map[int]bool, len(items))
+						for _, it := range items {
+							seen[it.TMDBID] = true
+						}
+						for _, r := range cinParsed.Results {
+							if !seen[r.ID] {
+								seen[r.ID] = true
+								items = append(items, r.toDiscoverItem("movie"))
+							}
+						}
+					}
+				}
 			}
 			return &parsed, items, nil
 		}

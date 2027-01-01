@@ -158,6 +158,14 @@ type Store interface {
 	UpsertUsenetJob(ctx context.Context, job *usenet.Job) error
 	GetUsenetJob(ctx context.Context, id string) (*usenet.Job, error)
 	ListUsenetJobs(ctx context.Context, limit int) ([]usenet.Job, error)
+
+	// Phase 8: Visual Node-RED Media Flows & Rule Engine
+	ListMediaFlows(ctx context.Context) ([]MediaFlowRecord, error)
+	GetMediaFlow(ctx context.Context, id string) (*MediaFlowRecord, error)
+	UpsertMediaFlow(ctx context.Context, f *MediaFlowRecord) error
+	DeleteMediaFlow(ctx context.Context, id string) error
+	RecordMediaFlowRun(ctx context.Context, run *MediaFlowRunRecord) error
+	ListMediaFlowRuns(ctx context.Context, flowID string, limit int) ([]MediaFlowRunRecord, error)
 	DeleteUsenetJob(ctx context.Context, id string) error
 
 	ListMonitoredSeries(ctx context.Context) ([]MonitoredSeries, error)

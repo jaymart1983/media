@@ -70,33 +70,39 @@ type DiscoverQuery struct {
 	Section       string // trending | popular | recent | upcoming | new | blockbusters | movies | tv
 	MediaType     string // all | movie | tv
 	ReleaseFilter string // current | future | all
-	ProviderID    int    // TMDB watch provider ID (0 = all)
+	ProviderID    int    // TMDB watch provider ID (0 = all / flow-configured)
+	ProviderIDs   []int  // Multi-provider OR filter from Non-Library Flow Sources node
+	IncludeCinema bool   // Include US theatrical / in-theaters titles alongside streaming providers
 	GenreID       int
 	Region        string // ISO-3166-1 alpha-2, default US (or ALL)
 	OrigLanguage  string // ISO-639-1 original language filter (e.g. en, es, ja, all)
 	OriginCountry string // ISO-3166-1 origin country bias/filter (e.g. US, GB, ALL)
 	MajorOnly     bool   // prioritize mainstream/higher-budget releases via vote/popularity thresholds
+	FlowHash      string // compiled Non-Library flow hash for cache busting
 	Page          int
 	Query         string
 }
 
 // DiscoverItem is a single movie or TV show card enriched with local library status.
 type DiscoverItem struct {
-	TMDBID        int      `json:"tmdb_id"`
-	MediaType     string   `json:"media_type"` // movie | tv
-	Title         string   `json:"title"`
-	Year          int      `json:"year,omitempty"`
-	ReleaseDate   string   `json:"release_date,omitempty"`
-	Overview      string   `json:"overview,omitempty"`
-	PosterURL     string   `json:"poster_url,omitempty"`
-	BackdropURL   string   `json:"backdrop_url,omitempty"`
-	VoteAverage   float64  `json:"vote_average"`
-	Popularity    float64  `json:"popularity,omitempty"`
-	GenreIDs      []int    `json:"genre_ids,omitempty"`
-	LocalStatus   string   `json:"local_status"` // in_library | downloading | monitored | not_in_library
-	LocalDetail   string   `json:"local_detail,omitempty"`
-	LibraryItemID string   `json:"library_item_id,omitempty"`
-	ProviderNames []string `json:"provider_names,omitempty"`
+	TMDBID           int      `json:"tmdb_id"`
+	MediaType        string   `json:"media_type"` // movie | tv
+	Title            string   `json:"title"`
+	Year             int      `json:"year,omitempty"`
+	ReleaseDate      string   `json:"release_date,omitempty"`
+	Overview         string   `json:"overview,omitempty"`
+	PosterURL        string   `json:"poster_url,omitempty"`
+	BackdropURL      string   `json:"backdrop_url,omitempty"`
+	VoteAverage      float64  `json:"vote_average"`
+	VoteCount        int      `json:"vote_count,omitempty"`
+	Popularity       float64  `json:"popularity,omitempty"`
+	OriginalLanguage string   `json:"original_language,omitempty"`
+	OriginCountry    []string `json:"origin_country,omitempty"`
+	GenreIDs         []int    `json:"genre_ids,omitempty"`
+	LocalStatus      string   `json:"local_status"` // in_library | downloading | monitored | not_in_library
+	LocalDetail      string   `json:"local_detail,omitempty"`
+	LibraryItemID    string   `json:"library_item_id,omitempty"`
+	ProviderNames    []string `json:"provider_names,omitempty"`
 }
 
 // DiscoverResult is a paginated catalog response.

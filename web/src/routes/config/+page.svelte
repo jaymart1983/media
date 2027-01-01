@@ -1,5 +1,6 @@
 <script lang="ts">
   import { apiFetch, ConnectedAiPanel, ThemePicker } from '@mwap/ui';
+  import MediaFlowStudio from '$lib/components/MediaFlowStudio.svelte';
   import { mediaStore, type HouseholdViewer, type SettingView } from '$lib/media.svelte';
 
   interface TestResult {
@@ -9,9 +10,9 @@
     message: string;
   }
 
-  type ConfigTab = 'native_stack' | 'playback_ui' | 'mcp';
+  type ConfigTab = 'flows' | 'native_stack' | 'playback_ui' | 'mcp';
 
-  let activeTab = $state<ConfigTab>('native_stack');
+  let activeTab = $state<ConfigTab>('flows');
   let settings = $state<SettingView[]>([]);
   let isAdmin = $state(false);
   let draftValues = $state<Record<string, string>>({});
@@ -202,17 +203,24 @@
   <title>App Configuration — Media</title>
 </svelte:head>
 
-<section class="media-page" style="max-width:980px;">
+<section class="media-page" style="max-width:1280px;">
   <header class="media-header">
     <div>
       <h1>App Configuration</h1>
-      <p class="media-subtitle">
-        Native Media Stack, Playback &amp; UI preferences, and Connected AI &amp; MCP settings.
-      </p>
     </div>
   </header>
 
   <div class="chip-row" role="tablist" aria-label="App configuration sections">
+    <button
+      type="button"
+      role="tab"
+      class="chip-btn"
+      class:active={activeTab === 'flows'}
+      aria-selected={activeTab === 'flows'}
+      onclick={() => (activeTab = 'flows')}
+    >
+      Flows &amp; Rules
+    </button>
     <button
       type="button"
       role="tab"
@@ -245,7 +253,9 @@
     </button>
   </div>
 
-  {#if activeTab === 'native_stack'}
+  {#if activeTab === 'flows'}
+    <MediaFlowStudio />
+  {:else if activeTab === 'native_stack'}
     <div style="display:flex;flex-direction:column;gap:1rem;">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:0.75rem;">
         <div>

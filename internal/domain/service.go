@@ -59,10 +59,14 @@ type Service struct {
 	deepLinks      *DeepLinkResolver
 	nzbCheckMu     sync.RWMutex
 	nzbCheckCache  map[string]nzbCheckCacheEntry
-	libCacheMu     sync.RWMutex
-	libCacheAt     time.Time
-	libMoviesSnap  []CinemaLibraryItem
-	libTVEpsSnap   []CinemaLibraryItem
+	libCacheMu           sync.RWMutex
+	libCacheAt           time.Time
+	libMoviesSnap        []CinemaLibraryItem
+	libTVEpsSnap         []CinemaLibraryItem
+	flowsMu              sync.RWMutex
+	cachedNonLibPolicy   *NonLibraryFlowPolicy
+	cachedDownloadPolicy *DownloadFlowPolicy
+	cachedPoliciesAt     time.Time
 	appLimiter      *appRedeemRateLimiter
 	provisionClaims *tvProvisionStore
 	adbJobs         *adbJobStore
@@ -258,6 +262,14 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	mux.Handle("GET /api/discover/meta", s.requireMediaOrTVAuth(s.handleDiscoverMeta))
 	mux.Handle("GET /api/discover", s.requireMediaOrTVAuth(s.handleDiscover))
 	mux.Handle("GET /api/discover/{mediaType}/{tmdbId}", s.requireMediaOrTVAuth(s.handleDiscoverDetails))
+
+	// Visual Node-RED Media Flows & Rule Engine
+	mux.Handle("GET /api/flows", reqAuth(s.handleListMediaFlows))
+	mux.Handle("POST /api/flows", reqAdmin(s.handleCreateMediaFlow))
+	mux.Handle("PUT /api/flows/{id}", reqAdmin(s.handleUpdateMediaFlow))
+	mux.Handle("DELETE /api/flows/{id}", reqAdmin(s.handleDeleteMediaFlow))
+	mux.Handle("POST /api/flows/{id}/reset", reqAdmin(s.handleResetMediaFlow))
+	mux.Handle("POST /api/flows/{id}/simulate", reqAuth(s.handleSimulateMediaFlow))
 	mux.Handle("GET /api/requests", reqAuth(s.handleListRequests))
 	mux.Handle("POST /api/requests", reqAuth(s.handleCreateRequest))
 
@@ -349,16 +361,26 @@ func (s *Service) handleDiscoverMeta(w http.ResponseWriter, r *http.Request) {
 		movieGenres, _ = s.catalog.Genres(ctx, "movie")
 		tvGenres, _ = s.catalog.Genres(ctx, "tv")
 	}
+	policy := s.ActiveNonLibraryPolicy(ctx)
+	providers := s.catalog.Providers(ctx)
+	if policy.Enabled && len(policy.StreamingProviders) > 0 {
+		providers = policy.StreamingProviders
+	}
+	region := cfg.TMDBRegion
+	if policy.Enabled && policy.PrimaryRegion != "" {
+		region = policy.PrimaryRegion
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"tmdb_configured":      s.catalog.Configured(ctx),
 		"usenet_configured":    s.usenetMgr != nil && s.usenetMgr.Pool().ServerCount() > 0,
 		"newznab_configured":   len(s.newznab.ResolveIndexers(ctx)) > 0,
-		"region":               cfg.TMDBRegion,
-		"providers":            s.catalog.Providers(ctx),
+		"region":               region,
+		"providers":            providers,
 		"movie_genres":         movieGenres,
 		"tv_genres":            tvGenres,
 		"library_movie_genres": libMovieGenres,
 		"library_tv_genres":    libTVGenres,
+		"flow_policy":          policy,
 	})
 }
 
@@ -447,19 +469,52 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	if pagesCount > 3 {
 		pagesCount = 3
 	}
+	policy := s.ActiveNonLibraryPolicy(r.Context())
 	majorOnly := q.Get("major_only") == "1" || strings.EqualFold(q.Get("major_only"), "true")
 	excludeOwned := q.Get("exclude_owned") == "1" || strings.EqualFold(q.Get("exclude_owned"), "true")
+	if policy.Enabled && policy.ExcludeOwned && strings.TrimSpace(q.Get("q")) == "" {
+		excludeOwned = true
+	}
+
+	reqRegion := strings.TrimSpace(q.Get("region"))
+	reqOrigLang := strings.TrimSpace(q.Get("orig_lang"))
+	reqOriginCountry := strings.TrimSpace(q.Get("origin_country"))
+	var flowProviderIDs []int
+	includeCinema := false
+	flowHash := ""
+	if policy.Enabled && policy.FeedDiscover && strings.TrimSpace(q.Get("q")) == "" {
+		flowHash = policy.PolicyHash
+		if reqRegion == "" {
+			reqRegion = policy.PrimaryRegion
+		}
+		if reqOrigLang == "" && (policy.NoDubbedForeign || policy.NoSubtitledOnly) {
+			reqOrigLang = policy.PrimaryLanguage
+		}
+		if reqOriginCountry == "" && policy.StrictOriginCountry && len(policy.Regions) == 1 {
+			reqOriginCountry = policy.PrimaryRegion
+		}
+		if providerID == 0 && len(policy.ProviderIDs) > 0 {
+			flowProviderIDs = policy.ProviderIDs
+			includeCinema = policy.IncludeCinema
+		}
+		if policy.MinVoteCount >= 30 {
+			majorOnly = true
+		}
+	}
 
 	baseReq := DiscoverQuery{
 		Section:       q.Get("section"),
 		MediaType:     q.Get("media_type"),
 		ReleaseFilter: q.Get("release"),
 		ProviderID:    providerID,
+		ProviderIDs:   flowProviderIDs,
+		IncludeCinema: includeCinema,
 		GenreID:       genreID,
-		Region:        q.Get("region"),
-		OrigLanguage:  q.Get("orig_lang"),
-		OriginCountry: q.Get("origin_country"),
+		Region:        reqRegion,
+		OrigLanguage:  reqOrigLang,
+		OriginCountry: reqOriginCountry,
 		MajorOnly:     majorOnly,
+		FlowHash:      flowHash,
 		Page:          page,
 		Query:         q.Get("q"),
 	}
@@ -525,11 +580,18 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	itemsCopy := make([]DiscoverItem, len(res.Items))
 	copy(itemsCopy, res.Items)
 	s.enrichDiscoverItems(r.Context(), itemsCopy)
-	if excludeOwned {
+	applyFlowFilter := policy.Enabled && policy.FeedDiscover && strings.TrimSpace(q.Get("q")) == ""
+	if excludeOwned || applyFlowFilter {
 		filtered := make([]DiscoverItem, 0, len(itemsCopy))
 		for _, it := range itemsCopy {
-			if it.LocalStatus == LocalStatusInLibrary {
+			isOwned := it.LocalStatus == LocalStatusInLibrary
+			if excludeOwned && isOwned {
 				continue
+			}
+			if applyFlowFilter {
+				if ok, _ := policy.MatchesItem(it, isOwned); !ok {
+					continue
+				}
 			}
 			filtered = append(filtered, it)
 		}

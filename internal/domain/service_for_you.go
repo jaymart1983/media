@@ -265,7 +265,8 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		contextLabel += " · " + holiday.Label
 	}
 
-	cacheKey := fmt.Sprintf("for_you:%s:%s:%s", viewer.ID, localNow.Format("2006-01-02"), strings.ToLower(strings.ReplaceAll(daypart, " ", "_")))
+	policy := s.ActiveNonLibraryPolicy(ctx)
+	cacheKey := fmt.Sprintf("for_you_v2:%s:%s:%s:%s", viewer.ID, localNow.Format("2006-01-02"), strings.ToLower(strings.ReplaceAll(daypart, " ", "_")), policy.PolicyHash)
 	if !refresh {
 		if cached, err := s.store.GetDiscoverCache(ctx, cacheKey); err == nil && cached != nil && time.Now().Before(cached.ExpiresAt) && len(cached.PayloadJSON) > 2 {
 			var resp ForYouResponse
@@ -444,7 +445,7 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		aiPicks = s.generateGeminiForYouPicks(ctx, reqUserID, viewer, contextLabel, holiday.Label, recentTitles, topGenreNames, familySafe, watchedKeys, ownedByKey)
+		aiPicks = s.generateGeminiForYouPicks(ctx, reqUserID, viewer, contextLabel, holiday.Label, recentTitles, topGenreNames, familySafe, watchedKeys, ownedByKey, policy)
 	}()
 	go func() {
 		defer wg.Done()
@@ -452,10 +453,14 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		res, err := s.discoverCache.Discover(ctx, DiscoverQuery{
-			MediaType: "movie",
-			Query:     holiday.SearchQuery,
-			Region:    "US",
-			Page:      1,
+			MediaType:     "movie",
+			Query:         holiday.SearchQuery,
+			Region:        policy.PrimaryRegion,
+			OrigLanguage:  policy.PrimaryLanguage,
+			OriginCountry: policy.PrimaryRegion,
+			MajorOnly:     true,
+			FlowHash:      policy.PolicyHash,
+			Page:          1,
 		})
 		if err != nil || res == nil {
 			return
@@ -464,6 +469,12 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 			k := fmt.Sprintf("%s:%d", it.MediaType, it.TMDBID)
 			if watchedKeys[k] {
 				continue
+			}
+			_, isOwned := ownedByKey[k]
+			if !isOwned && policy.Enabled && policy.FeedForYou {
+				if ok, _ := policy.MatchesItem(it, false); !ok {
+					continue
+				}
 			}
 			if owned, ok := ownedByKey[k]; ok {
 				it.LocalStatus = LocalStatusInLibrary
@@ -491,12 +502,17 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 			mt = "tv"
 		}
 		res, err := s.discoverCache.Discover(ctx, DiscoverQuery{
-			MediaType:    mt,
-			GenreID:      genreID,
-			Region:       "US",
-			OrigLanguage: "en",
-			MajorOnly:    true,
-			Page:         1,
+			MediaType:     mt,
+			ReleaseFilter: "current",
+			GenreID:       genreID,
+			Region:        policy.PrimaryRegion,
+			OrigLanguage:  policy.PrimaryLanguage,
+			OriginCountry: policy.PrimaryRegion,
+			ProviderIDs:   policy.ProviderIDs,
+			IncludeCinema: policy.IncludeCinema,
+			MajorOnly:     true,
+			FlowHash:      policy.PolicyHash,
+			Page:          1,
 		})
 		if err != nil || res == nil {
 			return
@@ -508,6 +524,11 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 			}
 			if _, ok := ownedByKey[k]; ok {
 				continue // Fresh Discover excludes already-owned titles
+			}
+			if policy.Enabled && policy.FeedForYou {
+				if ok, _ := policy.MatchesItem(it, false); !ok {
+					continue
+				}
 			}
 			freshPicks = append(freshPicks, it)
 			if len(freshPicks) >= 12 {
@@ -583,6 +604,7 @@ func (s *Service) generateGeminiForYouPicks(
 	familySafe bool,
 	watchedKeys map[string]bool,
 	ownedByKey map[string]CinemaLibraryItem,
+	policy NonLibraryFlowPolicy,
 ) []DiscoverItem {
 	cfg := s.resolver.Resolve(ctx)
 	if !ai.IsConfigured(cfg.GeminiAPIKey) || s.discoverCache == nil {
@@ -700,6 +722,12 @@ Return ONLY valid JSON array with no markdown fences: [{"title":"Exact Title","y
 			k := fmt.Sprintf("%s:%d", best.MediaType, best.TMDBID)
 			if watchedKeys[k] {
 				return
+			}
+			_, isOwned := ownedByKey[k]
+			if !isOwned && policy.Enabled && policy.FeedForYou {
+				if ok, _ := policy.MatchesItem(best, false); !ok {
+					return
+				}
 			}
 			if owned, ok := ownedByKey[k]; ok {
 				best.LocalStatus = LocalStatusInLibrary
