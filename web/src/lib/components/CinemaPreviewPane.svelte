@@ -137,13 +137,32 @@
   let nzbChecking = $state(false);
   let nzbCount = $state<number | null>(null);
 
-  // Full-screen Download & Play trailer theater overlay
+  // Full-screen Download & Play trailer theater overlay + Streaming App / Action Launch Splash
   let theaterTarget = $state<{
     title: string;
     tmdbId: number;
     mediaType: 'movie' | 'tv';
     activityId: string;
   } | null>(null);
+  let launchingSplash = $state<{ label: string; coverUrl: string } | null>(null);
+  let launchingTimer: number | null = null;
+
+  function triggerStreamingLaunch(target: StreamingLaunchTarget) {
+    eyePopupOpen = false;
+    launchingSplash = {
+      label: target.appLabel || target.providerName || target.title,
+      coverUrl: backdropUrl
+    };
+    if (launchingTimer !== null) window.clearTimeout(launchingTimer);
+    launchingTimer = window.setTimeout(() => {
+      launchingSplash = null;
+      launchingTimer = null;
+    }, 6000);
+    // Let the browser paint the full-screen cover art + spinner frame before native Activity switch
+    requestAnimationFrame(() => {
+      onLaunchStreamingApp?.(target);
+    });
+  }
 
   // Auto-play trailers: follows explicit override (e.g. TV session quick-toggle) or global dark/TV pref
   const trailerAutoPlayAllowed = $derived(allowTrailerAutoPlay ?? dark);
@@ -972,8 +991,10 @@
         ? `${showTitle} S${pad2(selectedEpisode.season_number)}E${pad2(selectedEpisode.episode_number)}`
         : showTitle;
 
+    eyePopupOpen = false;
     actionBusy = true;
     feedback = null;
+    launchingSplash = { label: displayLabel, coverUrl: backdropUrl };
     try {
       const res = await reqJSON<{ activity?: { id?: string } }>('/api/downloads', {
         method: 'POST',
@@ -990,6 +1011,7 @@
       });
       if (details) details = { ...details, local_status: 'downloading' };
       if (!tvToken) void mediaStore.refreshActivities();
+      launchingSplash = null;
       theaterTarget = {
         title: displayLabel,
         tmdbId: tmdbID,
@@ -997,6 +1019,7 @@
         activityId: res?.activity?.id || ''
       };
     } catch (e) {
+      launchingSplash = null;
       feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Download failed' };
     } finally {
       actionBusy = false;
@@ -1147,7 +1170,10 @@
     if (typeof document === 'undefined') return;
     const onVis = () => {
       pageHidden = document.hidden;
-      if (document.hidden) forceStopVideo(activeVideoEl);
+      if (document.hidden) {
+        forceStopVideo(activeVideoEl);
+        if (launchingSplash) launchingSplash = null;
+      }
     };
     const onBlur = () => {
       forceStopVideo(activeVideoEl);
@@ -1158,6 +1184,27 @@
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pagehide', onBlur);
     };
+  });
+
+  // When streaming app Play button finishes resolving in expanded TV mode, ensure focus sits on Primary Play
+  // instead of drifting onto the Eyeball button if the action row shifted!
+  let lastAutoFocusedPrimaryTag = '';
+  $effect(() => {
+    if (!dark || !expanded || eyePopupOpen || !item) return;
+    const hasPrimaryPlay = Boolean(activePlayableId || matchedStreamingApps.length > 0);
+    if (!hasPrimaryPlay) return;
+    const tag = `${item.key}:${drillLevel}:${matchedStreamingApps[0]?.packageName || activePlayableId}`;
+    if (tag === lastAutoFocusedPrimaryTag) return;
+    lastAutoFocusedPrimaryTag = tag;
+    const active = document.activeElement as HTMLElement | null;
+    if (!active || active.closest('[data-tv-expanded-top-row]')) {
+      queueMicrotask(() => {
+        const primary = document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]');
+        if (primary && !eyePopupOpen) {
+          primary.focus({ preventScroll: true });
+        }
+      });
+    }
   });
 
   let lastItemKey = '';
@@ -1232,7 +1279,9 @@
     eyePopupOpen = false;
     nzbCount = null;
     lastNzbCheckTag = '';
+    lastAutoFocusedPrimaryTag = '';
     theaterTarget = null;
+    launchingSplash = null;
 
     if (!current) return;
 
@@ -1311,6 +1360,7 @@
   $effect(() => {
     return () => {
       clearCountdown();
+      if (launchingTimer !== null) window.clearTimeout(launchingTimer);
       forceStopVideo(activeVideoEl);
     };
   });
@@ -1605,7 +1655,7 @@
                     data-tv-expanded-top-action
                     onclick={() => {
                       if (!item) return;
-                      onLaunchStreamingApp?.({
+                      triggerStreamingLaunch({
                         packageName: primaryApp.packageName,
                         appLabel: primaryApp.appLabel,
                         providerName: primaryApp.providerName,
@@ -2109,6 +2159,18 @@
   {/if}
 </aside>
 
+{#if launchingSplash}
+  <div class="launch-splash-overlay" role="status" aria-live="polite" aria-label={`Opening ${launchingSplash.label}`}>
+    {#if launchingSplash.coverUrl}
+      <img src={launchingSplash.coverUrl} alt="" class="launch-splash-img" />
+    {/if}
+    <div class="launch-splash-scrim"></div>
+    <div class="launch-splash-center">
+      <div class="launch-spinner"></div>
+    </div>
+  </div>
+{/if}
+
 {#if theaterTarget}
   <DownloadAndPlayOverlay
     targetTitle={theaterTarget.title}
@@ -2495,9 +2557,9 @@
   }
 
   .exp-btn {
-    background: var(--tv-card, #1e293b);
-    color: #f8fafc;
-    border: 2px solid var(--tv-card-border, #334155);
+    background: #05070d;
+    color: #ffffff;
+    border: 2px solid rgba(255, 255, 255, 0.35);
     border-radius: 8px;
     padding: 0.46rem 0.88rem;
     font: inherit;
@@ -2507,21 +2569,30 @@
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
+    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-btn-primary {
-    background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
+    background: #05070d;
+    border-color: rgba(255, 255, 255, 0.72);
     color: #ffffff;
   }
 
   .exp-btn-listed {
-    border-color: #22c55e;
-    color: #bbf7d0;
+    background: #05070d;
+    border-color: #ffffff;
+    color: #ffffff;
   }
 
   .exp-btn-stream {
     padding: 0.36rem 0.65rem 0.36rem 0.45rem;
+  }
+
+  .exp-btn:active,
+  .exp-eye-btn:active,
+  .exp-eye-opt:active {
+    filter: brightness(1.35);
+    transform: scale(0.95);
   }
 
   .exp-icon-btn {
@@ -2571,20 +2642,21 @@
     height: 40px;
     padding: 0;
     border-radius: 10px;
-    border: 2px solid var(--tv-card-border, #334155);
-    background: var(--tv-card, #1e293b);
-    color: #e2e8f0;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    background: #05070d;
+    color: #ffffff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
+    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-eye-btn.active {
-    background: var(--tv-accent-soft, #2e1065);
-    border-color: var(--tv-accent, #7c3aed);
-    color: #c4b5fd;
+    background: #05070d;
+    border-color: #ffffff;
+    color: #ffffff;
   }
 
   .compact-eye-btn {
@@ -2596,19 +2668,19 @@
   .exp-eye-popup {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.38rem;
+    gap: 0.45rem;
     padding: 0.45rem;
     border-radius: 10px;
-    border: 1px solid var(--tv-card-border, #334155);
-    background: var(--tv-topbar, #050812);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    background: #05070d;
   }
 
   .exp-eye-opt {
     padding: 0.38rem 0.65rem;
     border-radius: 8px;
-    border: 2px solid var(--tv-card-border, #334155);
-    background: var(--tv-card, #1e293b);
-    color: #f8fafc;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    background: #05070d;
+    color: #ffffff;
     font: inherit;
     font-size: 0.8rem;
     font-weight: 600;
@@ -2619,17 +2691,18 @@
     gap: 0.3rem;
     min-width: 38px;
     min-height: 36px;
+    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-eye-opt-accent {
-    background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
+    background: #05070d;
+    border-color: rgba(255, 255, 255, 0.65);
     color: #ffffff;
   }
 
   .exp-eye-opt-danger {
-    border-color: #ef4444;
-    color: #fca5a5;
+    border-color: rgba(255, 255, 255, 0.4);
+    color: #ffffff;
   }
 
   .pane-desc-btn {
@@ -2649,20 +2722,81 @@
   .pane-desc-btn:focus-visible,
   .pane-desc-btn:focus {
     outline: none;
-    border-color: var(--tv-focus, #38bdf8);
-    background: var(--tv-card-focus-bg, #131c31);
+    border-color: var(--tv-accent, #7c3aed);
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 22%, #05070d);
+    box-shadow: 0 0 0 2px var(--tv-accent, #7c3aed);
   }
 
+  .exp-btn:focus,
   .exp-btn:focus-visible,
+  .exp-eye-btn:focus,
   .exp-eye-btn:focus-visible,
-  .exp-eye-opt:focus-visible,
+  .exp-eye-opt:focus,
+  .exp-eye-opt:focus-visible {
+    outline: none;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
+  }
+
+  .exp-season-tile:focus,
   .exp-season-tile:focus-visible,
+  .exp-ep-row:focus,
   .exp-ep-row:focus-visible,
+  .exp-cast-card:focus,
   .exp-cast-card:focus-visible,
+  .exp-similar-card:focus,
   .exp-similar-card:focus-visible {
     outline: none;
-    border-color: var(--tv-focus, #38bdf8);
-    background: var(--tv-card-focus-bg, #1e293b);
+    border-color: var(--tv-accent, #7c3aed);
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 28%, #05070d);
+    box-shadow: 0 0 0 2px var(--tv-accent, #7c3aed);
+  }
+
+  .launch-splash-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 160;
+    background: #000000;
+    overflow: hidden;
+  }
+
+  .launch-splash-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    opacity: 0.72;
+  }
+
+  .launch-splash-scrim {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at center, rgba(0, 0, 0, 0.25), rgba(0, 0, 0, 0.82));
+  }
+
+  .launch-splash-center {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    z-index: 2;
+  }
+
+  .launch-spinner {
+    width: 54px;
+    height: 54px;
+    border-radius: 50%;
+    border: 4px solid rgba(255, 255, 255, 0.22);
+    border-top-color: var(--tv-accent, #7c3aed);
+    animation: launch-spin 0.8s linear infinite;
+  }
+
+  @keyframes launch-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   /* Borderless Season Cover Art Tiles */

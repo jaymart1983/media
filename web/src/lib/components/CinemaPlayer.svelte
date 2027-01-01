@@ -1187,28 +1187,37 @@
   }
 
   .player-btn {
-    background: rgba(30, 41, 59, 0.85);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: #05070d;
+    color: #ffffff;
+    border: 2px solid rgba(255, 255, 255, 0.35);
     border-radius: 8px;
-    padding: 0.4rem 0.75rem;
+    padding: 0.45rem 0.9rem;
     font: inherit;
-    font-size: 0.82rem;
+    font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .player-btn:hover,
   .player-btn:focus,
   .player-btn:focus-visible {
-    border-color: #38bdf8;
-    outline: 3px solid #38bdf8;
-    outline-offset: 2px;
+    outline: none;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
+  }
+
+  .player-btn:active {
+    filter: brightness(1.35);
+    transform: scale(0.95);
   }
 
   .player-btn-primary {
-    background: #7c3aed;
-    border-color: #7c3aed;
+    background: #05070d;
+    border-color: rgba(255, 255, 255, 0.72);
+    color: #ffffff;
   }
 
   .player-select {
@@ -1268,15 +1277,17 @@
   }
 
   .player-btn-danger {
-    background: rgba(220, 38, 38, 0.22);
-    border-color: rgba(239, 68, 68, 0.65);
-    color: #fecaca;
+    background: #05070d;
+    border-color: rgba(255, 255, 255, 0.4);
+    color: #ffffff;
   }
 
   .player-btn-danger:hover,
+  .player-btn-danger:focus,
   .player-btn-danger:focus-visible {
-    background: rgba(220, 38, 38, 0.85);
-    border-color: #f87171;
-    color: #fff;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 </style>

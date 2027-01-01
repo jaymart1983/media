@@ -398,22 +398,31 @@
   }
 
   .theater-btn {
-    background: rgba(30, 41, 59, 0.85);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: #05070d;
+    color: #ffffff;
+    border: 2px solid rgba(255, 255, 255, 0.35);
     border-radius: 999px;
     padding: 0.35rem 0.75rem;
     font: inherit;
     font-size: 0.8rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .theater-btn:hover:not(:disabled),
-  .theater-btn:focus-visible {
-    border-color: #38bdf8;
-    background: rgba(124, 58, 237, 0.35);
+  .theater-btn:focus:not(:disabled),
+  .theater-btn:focus-visible:not(:disabled) {
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 16px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
     outline: none;
+  }
+
+  .theater-btn:active:not(:disabled) {
+    filter: brightness(1.35);
+    transform: scale(0.95);
   }
 
   .theater-btn:disabled {
