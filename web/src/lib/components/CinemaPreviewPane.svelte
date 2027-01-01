@@ -108,6 +108,7 @@
   let videoNaturalWidth = $state(0);
   let videoNaturalHeight = $state(0);
   let playingTrailer = $state(false);
+  let trailerFinished = $state(false);
   let manualTrailerLoading = $state(false);
   let countdownSec = $state(0);
   let pageHidden = $state(false);
@@ -184,12 +185,13 @@
 
   const embedUrl = $derived(
     activeTrailerKey
-      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=${dark ? 0 : 1}&disablekb=${dark ? 1 : 0}&fs=${dark ? 0 : 1}&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&loop=1&playlist=${encodeURIComponent(activeTrailerKey)}&vq=medium`
+      ? `https://www.youtube-nocookie.com/embed/${encodeURIComponent(activeTrailerKey)}?autoplay=1&controls=${dark ? 0 : 1}&disablekb=${dark ? 1 : 0}&fs=${dark ? 0 : 1}&cc_load_policy=0&cc_lang_pref=none&iv_load_policy=3&modestbranding=1&rel=0&playsinline=1&vq=medium`
       : ''
   );
   const mountNativeVideo = $derived(
     Boolean(
       !trailerSuppressed &&
+        !trailerFinished &&
         !nativeFailed &&
         (autoplayEnabled || playingTrailer) &&
         nativeStream?.available &&
@@ -1092,25 +1094,22 @@
 
   function handleTrailerEnded(e: Event) {
     const vid = e.currentTarget as HTMLVideoElement | null;
-    if (!vid || trailerSuppressed || !playingTrailer) return;
-    if (!trailerAutoPlayAllowed) {
-      stopManualTrailer();
-      return;
-    }
-    vid.currentTime = 0;
-    const p = vid.play();
-    if (p && typeof p.catch === 'function') {
-      p.catch(() => {
-        vid.load();
-        void vid.play().catch(() => {});
-      });
-    }
+    clearCountdown();
+    countdownSec = 0;
+    manualTrailerLoading = false;
+    playingTrailer = false;
+    videoReady = false;
+    trailerFinished = true;
+    forceStopVideo(vid || activeVideoEl);
   }
 
   async function startManualTrailer() {
     const tKey = activeTrailerKey;
     const expectedItemKey = lastItemKey;
     if (!tKey || !expectedItemKey || trailerSuppressed) return;
+    clearCountdown();
+    countdownSec = 0;
+    trailerFinished = false;
     playingTrailer = true;
     if (!nativeStream && !nativeFailed) {
       manualTrailerLoading = true;
@@ -1122,10 +1121,21 @@
   }
 
   function stopManualTrailer() {
+    clearCountdown();
+    countdownSec = 0;
     manualTrailerLoading = false;
     playingTrailer = false;
     videoReady = false;
+    trailerFinished = true;
     forceStopVideo(activeVideoEl);
+  }
+
+  function toggleTrailerPlayback() {
+    if (playingTrailer) {
+      stopManualTrailer();
+    } else {
+      void startManualTrailer();
+    }
   }
 
   function handleTrailerMetadata(e: Event) {
@@ -1242,7 +1252,7 @@
   }
 
   function startCountdownAndPrebuffer(tKey: string, expectedItemKey: string) {
-    if (!tKey || !autoplayEnabled) return;
+    if (!tKey || !autoplayEnabled || trailerFinished) return;
     if (lastItemKey !== expectedItemKey) return;
     if (playingTrailer || countdownInterval !== null) return;
 
@@ -1280,6 +1290,7 @@
     clearCountdown();
     forceStopVideo(activeVideoEl);
     playingTrailer = false;
+    trailerFinished = false;
     manualTrailerLoading = false;
     videoReady = false;
     countdownSec = 0;
@@ -1841,6 +1852,36 @@
                 {/if}
               {/if}
 
+              <!-- Trailer Toggle Button right of Play: highlighted while running (click stops), black/gray & white when stopped -->
+              {#if activeTrailerKey && !trailerSuppressed}
+                <button
+                  type="button"
+                  class="exp-btn exp-icon-btn exp-trailer-btn"
+                  class:trailer-running={playingTrailer}
+                  aria-label={playingTrailer ? 'Stop Trailer' : 'Play Trailer'}
+                  title={playingTrailer ? 'Stop Trailer' : 'Play Trailer'}
+                  aria-pressed={playingTrailer}
+                  data-tv-focusable
+                  data-tv-expanded-top-action
+                  onclick={toggleTrailerPlayback}
+                >
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="4" width="20" height="16" rx="2" />
+                    <path d="M7 4v16" />
+                    <path d="M17 4v16" />
+                    <path d="M2 8h5" />
+                    <path d="M2 16h5" />
+                    <path d="M17 8h5" />
+                    <path d="M17 16h5" />
+                    {#if playingTrailer}
+                      <rect x="10" y="10" width="4" height="4" fill="currentColor" stroke="none" />
+                    {:else}
+                      <polygon points="10.5 9.2 15 12 10.5 14.8 10.5 9.2" fill="currentColor" stroke="none" />
+                    {/if}
+                  </svg>
+                </button>
+              {/if}
+
               <!-- Right-justified Unified Eyeball Icon -->
               {#if item.tmdb_id > 0}
                 <button
@@ -2000,6 +2041,33 @@
                     </svg>
                   </button>
                 {/if}
+              {/if}
+
+              {#if activeTrailerKey && !trailerSuppressed}
+                <button
+                  type="button"
+                  class="exp-btn exp-icon-btn exp-trailer-btn"
+                  class:trailer-running={playingTrailer}
+                  aria-label={playingTrailer ? 'Stop Trailer' : 'Play Trailer'}
+                  title={playingTrailer ? 'Stop Trailer' : 'Play Trailer'}
+                  aria-pressed={playingTrailer}
+                  onclick={toggleTrailerPlayback}
+                >
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="4" width="20" height="16" rx="2" />
+                    <path d="M7 4v16" />
+                    <path d="M17 4v16" />
+                    <path d="M2 8h5" />
+                    <path d="M2 16h5" />
+                    <path d="M17 8h5" />
+                    <path d="M17 16h5" />
+                    {#if playingTrailer}
+                      <rect x="10" y="10" width="4" height="4" fill="currentColor" stroke="none" />
+                    {:else}
+                      <polygon points="10.5 9.2 15 12 10.5 14.8 10.5 9.2" fill="currentColor" stroke="none" />
+                    {/if}
+                  </svg>
+                </button>
               {/if}
 
               {#if onMoreInfo}
@@ -2878,6 +2946,27 @@
     background: color-mix(in srgb, var(--tv-accent, #7c3aed) 26%, #0b1120);
   }
 
+  .exp-trailer-btn {
+    background: #121622;
+    color: #ffffff;
+  }
+
+  .exp-trailer-btn.trailer-running {
+    background: var(--tv-accent, var(--accent, #7c3aed));
+    color: #ffffff;
+  }
+
+  @keyframes expFocusPulse {
+    0%, 100% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    50% {
+      transform: scale(1.06);
+      filter: brightness(1.22);
+    }
+  }
+
   .exp-btn:hover,
   .exp-btn:focus,
   .exp-btn:focus-visible,
@@ -2890,6 +2979,15 @@
     outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
+  }
+
+  .exp-btn:focus,
+  .exp-btn:focus-visible,
+  .exp-eye-btn:focus,
+  .exp-eye-btn:focus-visible,
+  .exp-eye-opt:focus,
+  .exp-eye-opt:focus-visible {
+    animation: expFocusPulse 1.3s ease-in-out infinite;
   }
 
   .exp-ep-row:hover,
@@ -2911,8 +3009,8 @@
   .exp-cast-card,
   .exp-similar-card {
     position: relative;
-    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
-    transform-origin: center center;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    transform-origin: center top;
   }
 
   .exp-season-tile:focus,
@@ -2921,23 +3019,11 @@
   .exp-cast-card:focus-visible,
   .exp-similar-card:focus,
   .exp-similar-card:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: transparent;
-    transform: scale(1.07);
-    z-index: 4;
-  }
-
-  .exp-season-tile:global(.tv-neighbor),
-  .exp-cast-card:global(.tv-neighbor),
-  .exp-similar-card:global(.tv-neighbor),
-  .exp-season-tile:focus + .exp-season-tile,
-  .exp-season-tile:has(+ .exp-season-tile:focus),
-  .exp-cast-card:focus + .exp-cast-card,
-  .exp-cast-card:has(+ .exp-cast-card:focus),
-  .exp-similar-card:focus + .exp-similar-card,
-  .exp-similar-card:has(+ .exp-similar-card:focus) {
-    transform: scale(0.91);
-    opacity: 0.8;
+    transform: scale(1.18);
+    z-index: 25;
   }
 
   .launch-splash-overlay {
@@ -2990,7 +3076,7 @@
     display: flex;
     gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.45rem 0.4rem 0.55rem;
+    padding: 0.3rem 0.65rem 2.15rem 0.35rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
@@ -3164,6 +3250,8 @@
   }
 
   .expanded-section h3 {
+    position: relative;
+    z-index: 1;
     margin: 0;
     font-size: 0.92rem;
     color: #e2e8f0;
@@ -3173,7 +3261,7 @@
     display: flex;
     gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.45rem 0.4rem 0.55rem;
+    padding: 0.3rem 0.65rem 2.15rem 0.35rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }

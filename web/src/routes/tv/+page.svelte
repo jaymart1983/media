@@ -634,17 +634,22 @@
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
-  let activeNeighborEls: HTMLElement[] = [];
+  let lastOriginTile: HTMLElement | null = null;
 
-  function clearTileNeighbors() {
-    for (const el of activeNeighborEls) {
-      el.classList.remove('tv-neighbor');
+  function clearTileExpandOrigin() {
+    if (lastOriginTile) {
+      lastOriginTile.style.removeProperty('transform-origin');
+      lastOriginTile = null;
     }
-    activeNeighborEls = [];
   }
 
-  function updateTileNeighborClasses(target: HTMLElement | null) {
-    clearTileNeighbors();
+  // Edge-aware transform-origin so focused tiles expand BIG over neighboring tiles
+  // without EVER overlapping or sliding behind section headers above/below or screen edges.
+  function updateTileExpandOrigin(target: HTMLElement | null) {
+    if (lastOriginTile && lastOriginTile !== target) {
+      lastOriginTile.style.removeProperty('transform-origin');
+      lastOriginTile = null;
+    }
     if (!target) return;
     const isTile =
       target.classList.contains('tv-card') ||
@@ -654,13 +659,14 @@
       target.classList.contains('exp-similar-card');
     if (!isTile) return;
 
-    const nextNeighbors: HTMLElement[] = [];
+    let ox: 'left' | 'center' | 'right' = 'center';
+    let oy: 'top' | 'center' | 'bottom' = 'center';
+
     const strip = target.closest<HTMLElement>('.tv-home-strip, .exp-season-strip, .exp-horiz-strip');
     if (strip) {
-      const prev = target.previousElementSibling as HTMLElement | null;
-      const next = target.nextElementSibling as HTMLElement | null;
-      if (prev) nextNeighbors.push(prev);
-      if (next) nextNeighbors.push(next);
+      oy = 'top';
+      if (!target.previousElementSibling) ox = 'left';
+      else if (!target.nextElementSibling) ox = 'right';
     } else {
       const grid = target.closest<HTMLElement>('.cinema-grid');
       if (grid) {
@@ -669,22 +675,28 @@
         );
         const idx = children.indexOf(target);
         if (idx >= 0) {
-          const cols = grid.hasAttribute('data-tv-virtual-movies')
-            ? movieCols
-            : getGridColumnCount(grid, children);
+          const cols = Math.max(
+            1,
+            grid.hasAttribute('data-tv-virtual-movies')
+              ? movieCols
+              : getGridColumnCount(grid, children)
+          );
           const col = idx % cols;
-          if (col > 0 && idx - 1 >= 0) nextNeighbors.push(children[idx - 1]);
-          if (col + 1 < cols && idx + 1 < children.length) nextNeighbors.push(children[idx + 1]);
-          if (idx - cols >= 0) nextNeighbors.push(children[idx - cols]);
-          if (idx + cols < children.length) nextNeighbors.push(children[idx + cols]);
+          const row = Math.floor(idx / cols);
+          const lastRow = Math.floor((children.length - 1) / cols);
+
+          if (col === 0) ox = 'left';
+          else if (col === cols - 1) ox = 'right';
+
+          if (row === 0) oy = 'top';
+          else if (row === lastRow && lastRow > 0) oy = 'bottom';
+          else oy = 'center';
         }
       }
     }
 
-    for (const n of nextNeighbors) {
-      n.classList.add('tv-neighbor');
-    }
-    activeNeighborEls = nextNeighbors;
+    target.style.transformOrigin = `${ox} ${oy}`;
+    lastOriginTile = target;
   }
 
   function triggerButtonPulse(el: HTMLElement | null) {
@@ -2957,7 +2969,7 @@
       delete win.MediaTVOnPlayerClosed;
       document.removeEventListener('visibilitychange', onVisRefresh);
       window.removeEventListener('focus', onWinFocus);
-      clearTileNeighbors();
+      clearTileExpandOrigin();
       if (previewDebounceTimer !== null) {
         window.clearTimeout(previewDebounceTimer);
         previewDebounceTimer = null;
@@ -2980,7 +2992,7 @@
 <div
   class="tv-shell"
   style={themeStyle}
-  onfocusin={(e) => updateTileNeighborClasses(e.target as HTMLElement | null)}
+  onfocusin={(e) => updateTileExpandOrigin(e.target as HTMLElement | null)}
 >
   {#if checkingAuth}
     <div class="tv-center-panel">
@@ -3356,40 +3368,30 @@
         </button>
       </div>
     {:else if activeTab === 'for_you' && !actorFilter}
-      <div class="tv-subbar" role="toolbar" aria-label="For You controls">
-        <button
-          type="button"
-          class="tv-sub-btn"
-          class:active={Boolean(forYouViewer)}
-          data-tv-focusable
-          data-tv-subbar
-          onclick={() => {
-            if (householdViewers.length > 0) whoPrompt = { kind: 'for_you' };
-          }}
-        >
-          {forYouViewer ? `${forYouViewer.name} ▾` : "Who's Watching? ▾"}
-        </button>
-        {#if forYouFeed?.context_label}
-          <span class="tv-subbar-sep" aria-hidden="true"></span>
-          <span style="font-size:0.84rem;color:#cbd5e1;white-space:nowrap;">{forYouFeed.context_label}</span>
-        {/if}
-        {#if forYouViewer}
+      <div class="tv-subbar" role="toolbar" aria-label="Who is watching">
+        {#each householdViewers as v (v.id)}
           <button
             type="button"
-            class="tv-sub-btn tv-sub-right"
-            aria-label="Refresh picks"
-            title="Refresh picks"
+            class="tv-sub-btn"
+            class:active={forYouViewer?.id === v.id}
             data-tv-focusable
             data-tv-subbar
-            onclick={() => forYouViewer && void loadForYouForViewer(forYouViewer, true)}
+            onclick={() => {
+              try {
+                localStorage.setItem('media.last_viewer_id', v.id);
+              } catch {
+                // ignore
+              }
+              void loadForYouForViewer(v, false);
+            }}
           >
-            ↻
+            <span class="tv-viewer-dot" style="background:{v.avatar_color || '#7c3aed'};"></span>
+            <span>{v.name}</span>
           </button>
-        {/if}
+        {/each}
         <button
           type="button"
-          class="tv-sub-btn"
-          class:tv-sub-right={!forYouViewer}
+          class="tv-sub-btn tv-sub-right"
           class:active={effectiveTrailerAutoPlay}
           data-tv-focusable
           data-tv-subbar
@@ -3421,49 +3423,6 @@
             Dismiss
           </button>
         </div>
-      </div>
-    {:else if activeTab === 'for_you' && !actorFilter}
-      <div class="tv-subbar" role="toolbar" aria-label="For You controls">
-        <button
-          type="button"
-          class="tv-sub-btn"
-          class:active={Boolean(forYouViewer)}
-          data-tv-focusable
-          data-tv-subbar
-          onclick={() => {
-            if (householdViewers.length > 0) whoPrompt = { kind: 'for_you' };
-          }}
-        >
-          {forYouViewer ? `${forYouViewer.name} ▾` : "Who's Watching? ▾"}
-        </button>
-        {#if forYouFeed?.context_label}
-          <span class="tv-subbar-sep" aria-hidden="true"></span>
-          <span style="font-size:0.84rem;color:#cbd5e1;white-space:nowrap;">{forYouFeed.context_label}</span>
-        {/if}
-        {#if forYouViewer}
-          <button
-            type="button"
-            class="tv-sub-btn tv-sub-right"
-            aria-label="Refresh picks"
-            title="Refresh picks"
-            data-tv-focusable
-            data-tv-subbar
-            onclick={() => forYouViewer && void loadForYouForViewer(forYouViewer, true)}
-          >
-            ↻
-          </button>
-        {/if}
-        <button
-          type="button"
-          class="tv-sub-btn"
-          class:tv-sub-right={!forYouViewer}
-          class:active={effectiveTrailerAutoPlay}
-          data-tv-focusable
-          data-tv-subbar
-          onclick={toggleSessionTrailerAutoPlay}
-        >
-          Auto-Play: {effectiveTrailerAutoPlay ? 'ON' : 'OFF'}
-        </button>
       </div>
     {/if}
 
@@ -4395,38 +4354,58 @@
                   Select Who's Watching
                 </button>
               </section>
-            {:else if forYouLoading && !forYouFeed}
-              <p class="tv-empty">Loading picks for {forYouViewer.name}…</p>
-            {:else if forYouFeed && forYouFeed.sections.length > 0}
-              {#each forYouFeed.sections as sec (sec.id)}
-                {#if sec.items.length > 0}
-                  <section class="tv-section">
-                    <h2>{sec.title}</h2>
-                    <div class="cinema-grid">
-                      {#each sec.items as item (`fy-${sec.id}-${item.media_type}-${item.tmdb_id}`)}
-                        {@const cand = fromDiscover(item)}
-                        <button
-                          type="button"
-                          class="tv-card"
-                          class:selected={selectedKey === cand.key}
-                          data-tv-focusable
-                          onfocus={() => scheduleFocusedItem(cand)}
-                          onmouseenter={() => scheduleFocusedItem(cand)}
-                          onclick={(e) => openTileDetails(cand, e)}
-                        >
-                          <div class="tv-poster">
-                            {#if item.poster_url}
-                              <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
-                            {:else}
-                              <div class="tv-poster-fallback">{item.title}</div>
-                            {/if}
-                          </div>
-                        </button>
-                      {/each}
-                    </div>
-                  </section>
-                {/if}
-              {/each}
+            {:else}
+              <div class="tv-section-header tv-foryou-header">
+                <h1 class="tv-foryou-title">
+                  {forYouFeed?.context_label || `For ${forYouViewer.name}`}
+                </h1>
+                <button
+                  type="button"
+                  class="tv-btn tv-foryou-refresh"
+                  disabled={forYouLoading}
+                  aria-label="Refresh picks"
+                  title="Refresh / Try Again"
+                  data-tv-focusable
+                  onclick={() => forYouViewer && void loadForYouForViewer(forYouViewer, true)}
+                >
+                  {forYouLoading ? 'Refreshing…' : '↻ Try Again'}
+                </button>
+              </div>
+              {#if forYouLoading && !forYouFeed}
+                <p class="tv-empty">Loading picks for {forYouViewer.name}…</p>
+              {:else if forYouFeed && forYouFeed.sections.length > 0}
+                {#each forYouFeed.sections as sec (sec.id)}
+                  {#if sec.items.length > 0}
+                    <section class="tv-section">
+                      <h2>{sec.title}</h2>
+                      <div class="cinema-grid">
+                        {#each sec.items as item (`fy-${sec.id}-${item.media_type}-${item.tmdb_id}`)}
+                          {@const cand = fromDiscover(item)}
+                          <button
+                            type="button"
+                            class="tv-card"
+                            class:selected={selectedKey === cand.key}
+                            data-tv-focusable
+                            onfocus={() => scheduleFocusedItem(cand)}
+                            onmouseenter={() => scheduleFocusedItem(cand)}
+                            onclick={(e) => openTileDetails(cand, e)}
+                          >
+                            <div class="tv-poster">
+                              {#if item.poster_url}
+                                <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                              {:else}
+                                <div class="tv-poster-fallback">{item.title}</div>
+                              {/if}
+                            </div>
+                          </button>
+                        {/each}
+                      </div>
+                    </section>
+                  {/if}
+                {/each}
+              {:else}
+                <p class="tv-empty">No picks available yet — press Try Again.</p>
+              {/if}
             {/if}
           {/if}
         </div>
@@ -5274,6 +5253,88 @@
     }
   }
 
+  /* Eye-catching GPU-composited focus pulse when arrowing onto any button */
+  @keyframes tvFocusPulse {
+    0%, 100% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    50% {
+      transform: scale(1.055);
+      filter: brightness(1.22);
+    }
+  }
+
+  @keyframes tvTabFocusPulse {
+    0%, 100% {
+      filter: brightness(1);
+    }
+    50% {
+      filter: brightness(1.26);
+    }
+  }
+
+  .tv-nav-tab:focus,
+  .tv-nav-tab:focus-visible {
+    animation: tvTabFocusPulse 1.3s ease-in-out infinite;
+  }
+
+  .tv-sub-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+  }
+
+  .tv-viewer-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .tv-foryou-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin: 0.05rem 0 0.25rem;
+  }
+
+  .tv-foryou-title {
+    margin: 0;
+    font-size: 1.32rem;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #f8fafc;
+  }
+
+  .tv-foryou-refresh {
+    padding: 0.36rem 0.82rem;
+    font-size: 0.84rem;
+    border-radius: 999px;
+  }
+
+  .tv-sub-btn:focus,
+  .tv-sub-btn:focus-visible,
+  .tv-btn:focus,
+  .tv-btn:focus-visible,
+  .tv-chip:focus,
+  .tv-chip:focus-visible,
+  .tv-theme-btn:focus,
+  .tv-theme-btn:focus-visible,
+  .tv-alpha-btn:focus,
+  .tv-alpha-btn:focus-visible,
+  .tv-section-link:focus,
+  .tv-section-link:focus-visible,
+  .tv-inline-opt:focus,
+  .tv-inline-opt:focus-visible,
+  .tv-all-apps-launch:focus,
+  .tv-all-apps-launch:focus-visible,
+  .tv-all-apps-pin:focus,
+  .tv-all-apps-pin:focus-visible {
+    animation: tvFocusPulse 1.3s ease-in-out infinite;
+  }
+
   .tv-dropdown-grid {
     display: flex;
     flex-wrap: wrap;
@@ -5394,17 +5455,11 @@
 
   .tv-card:focus,
   .tv-card:focus-visible {
-    outline: none;
-    transform: scale(1.07);
-    z-index: 4;
-    box-shadow: 0 14px 28px -10px rgba(0, 0, 0, 0.85);
-  }
-
-  .tv-card:global(.tv-neighbor),
-  .tv-card:focus + .tv-card,
-  .tv-card:has(+ .tv-card:focus) {
-    transform: scale(0.91);
-    opacity: 0.8;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
+    transform: scale(1.24);
+    z-index: 25;
+    box-shadow: 0 18px 34px -8px rgba(0, 0, 0, 0.92);
   }
 
   .tv-main {
@@ -5438,17 +5493,22 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 0.35rem 0.5rem 1.5rem 0.35rem;
+    padding: 0.35rem 0.55rem 2.2rem 0.4rem;
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 0.65rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
 
+  .tv-section {
+    position: relative;
+  }
+
   .tv-left-scroll :global(.cinema-grid) {
-    gap: 0.72rem;
-    padding: 0.25rem 0.2rem;
+    gap: 0.68rem;
+    padding: 0.3rem 0.25rem 1.85rem;
+    overflow: visible;
   }
 
   .tv-left-behind {
@@ -5514,16 +5574,20 @@
   }
 
   .tv-section h2 {
-    margin: 0 0 0.48rem;
+    position: relative;
+    z-index: 1;
+    margin: 0 0 0.35rem;
     font-size: 1.05rem;
     letter-spacing: -0.01em;
   }
 
   .tv-section-header {
+    position: relative;
+    z-index: 1;
     display: flex;
     align-items: center;
     gap: 0.65rem;
-    margin-bottom: 0.45rem;
+    margin-bottom: 0.35rem;
   }
 
   .tv-section-link {
@@ -5801,8 +5865,8 @@
     flex-wrap: nowrap;
     gap: 0.72rem;
     overflow-x: auto;
-    overflow-y: hidden;
-    padding: 0.45rem 0.45rem 0.55rem 0.4rem;
+    overflow-y: visible;
+    padding: 0.3rem 0.65rem 2.3rem 0.35rem;
     scrollbar-width: none;
   }
 
@@ -5817,7 +5881,7 @@
 
   .tv-apps-strip {
     gap: 0.72rem;
-    padding-bottom: 0.45rem;
+    padding-bottom: 1.5rem;
   }
 
   .tv-app-tile {
@@ -5835,26 +5899,20 @@
     color: #ffffff;
     font: inherit;
     cursor: pointer;
-    transform-origin: center center;
-    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, opacity 160ms ease;
+    transform-origin: center top;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease;
     will-change: transform;
   }
 
   .tv-app-tile:hover,
   .tv-app-tile:focus,
   .tv-app-tile:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    transform: scale(1.07);
-    z-index: 4;
-  }
-
-  .tv-app-tile:global(.tv-neighbor),
-  .tv-app-tile:focus + .tv-app-tile,
-  .tv-app-tile:has(+ .tv-app-tile:focus) {
-    transform: scale(0.91);
-    opacity: 0.8;
+    transform: scale(1.16);
+    z-index: 25;
   }
 
   .tv-app-icon-wrap {

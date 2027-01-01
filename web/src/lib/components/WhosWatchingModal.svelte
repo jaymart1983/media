@@ -168,8 +168,24 @@
     color: #ffffff;
   }
 
+  .who-card:focus,
+  .who-card:focus-visible {
+    animation: whoFocusPulse 1.3s ease-in-out infinite;
+  }
+
   .who-card:active {
     animation: whoBtnPulse 220ms ease-out;
+  }
+
+  @keyframes whoFocusPulse {
+    0%, 100% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    50% {
+      transform: scale(1.06);
+      filter: brightness(1.22);
+    }
   }
 
   @keyframes whoBtnPulse {

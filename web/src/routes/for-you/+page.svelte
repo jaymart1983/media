@@ -146,23 +146,6 @@
     <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
       <GridZoomControl />
       <h1 style="margin:0;">For You</h1>
-      {#if feed?.context_label}
-        <span class="status-pill info">{feed.context_label}</span>
-      {/if}
-    </div>
-    <div class="media-toolbar">
-      {#if selectedViewerId}
-        <button
-          type="button"
-          class="mwap-btn"
-          aria-label="Refresh picks"
-          title="Refresh picks"
-          disabled={loading}
-          onclick={() => void loadForYou(selectedViewerId, true)}
-        >
-          ↻
-        </button>
-      {/if}
     </div>
   </header>
 
@@ -186,6 +169,27 @@
           <span>{v.name}</span>
         </button>
       {/each}
+    </div>
+  {/if}
+
+  {#if feed?.context_label || selectedViewerId}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+      {#if feed?.context_label}
+        <h2 style="margin:0;font-size:1.18rem;font-weight:800;letter-spacing:-0.02em;">{feed.context_label}</h2>
+      {/if}
+      {#if selectedViewerId}
+        <button
+          type="button"
+          class="mwap-btn"
+          style="border-radius:999px;padding:0.35rem 0.85rem;font-size:0.84rem;"
+          aria-label="Refresh picks"
+          title="Refresh / Try Again"
+          disabled={loading}
+          onclick={() => void loadForYou(selectedViewerId, true)}
+        >
+          {loading ? 'Refreshing…' : '↻ Try Again'}
+        </button>
+      {/if}
     </div>
   {/if}
 

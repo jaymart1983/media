@@ -1072,6 +1072,38 @@
             {/if}
           {/if}
 
+          <!-- Trailer Toggle Button right of Play: highlighted while running, black/gray & white when stopped -->
+          {#if !tvToken && modalTrailerKey && drillLevel === 'show'}
+            <button
+              type="button"
+              class="icon-action-btn modal-trailer-toggle"
+              class:trailer-running={trailerPlaying}
+              aria-label={trailerPlaying ? 'Stop Trailer' : 'Play Trailer'}
+              title={trailerPlaying ? 'Stop Trailer' : 'Play Trailer'}
+              aria-pressed={trailerPlaying}
+              data-tv-focusable
+              onclick={() => {
+                if (trailerPlaying) stopModalTrailer();
+                else void startModalTrailer();
+              }}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="4" width="20" height="16" rx="2" />
+                <path d="M7 4v16" />
+                <path d="M17 4v16" />
+                <path d="M2 8h5" />
+                <path d="M2 16h5" />
+                <path d="M17 8h5" />
+                <path d="M17 16h5" />
+                {#if trailerPlaying}
+                  <rect x="10" y="10" width="4" height="4" fill="currentColor" stroke="none" />
+                {:else}
+                  <polygon points="10.5 9.2 15 12 10.5 14.8 10.5 9.2" fill="currentColor" stroke="none" />
+                {/if}
+              </svg>
+            </button>
+          {/if}
+
           <!-- Unified Eyeball Watchlist Icon -->
           {#if candidate.tmdb_id > 0}
             <button
@@ -1701,6 +1733,16 @@
   .icon-action-btn.eye-active {
     background: rgba(124, 58, 237, 0.42);
     color: #e9d5ff;
+  }
+
+  .modal-trailer-toggle {
+    background: #121622;
+    color: #ffffff;
+  }
+
+  .modal-trailer-toggle.trailer-running {
+    background: var(--accent, #7c3aed);
+    color: #ffffff;
   }
 
   .icon-combo-btn {
