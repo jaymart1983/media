@@ -399,7 +399,69 @@
     }
   }
 
+  function focusPostWatchButton() {
+    const tryFocus = () => {
+      const btn = document.querySelector<HTMLElement>('.post-watch-card [data-tv-focusable]:not([disabled])');
+      if (btn) {
+        btn.focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    };
+    requestAnimationFrame(() => {
+      if (!tryFocus()) {
+        window.setTimeout(tryFocus, 80);
+      }
+    });
+    // Retry once after Android Activity transition completes so WebView focus always sticks on TV
+    window.setTimeout(() => {
+      if (postWatchStep !== 'none') {
+        const active = document.activeElement as HTMLElement | null;
+        if (!active || !active.closest('.post-watch-card')) {
+          tryFocus();
+        }
+      }
+    }, 180);
+  }
+
   function handleKeydown(e: KeyboardEvent) {
+    // When Post-Watch dialog is open, handle D-pad / keyboard strictly inside the dialog!
+    if (postWatchStep !== 'none') {
+      const btns = Array.from(
+        document.querySelectorAll<HTMLElement>('.post-watch-card [data-tv-focusable]:not([disabled])')
+      );
+      const active = document.activeElement as HTMLElement | null;
+      const idx = active ? btns.indexOf(active) : -1;
+
+      if (e.key === 'Escape' || e.key === 'Backspace') {
+        e.preventDefault();
+        void finishAndClose();
+        return;
+      }
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (btns.length > 0) {
+          const next = idx >= 0 ? (idx + 1) % btns.length : 0;
+          btns[next].focus({ preventScroll: true });
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (btns.length > 0) {
+          const prev = idx > 0 ? idx - 1 : btns.length - 1;
+          btns[prev].focus({ preventScroll: true });
+        }
+        return;
+      }
+      if ((e.key === 'Enter' || e.key === ' ') && idx < 0 && btns.length > 0) {
+        e.preventDefault();
+        btns[0].focus({ preventScroll: true });
+        return;
+      }
+      return;
+    }
+
     if (e.key === 'Escape' || e.key === 'Backspace') {
       if ((e.target as HTMLElement)?.tagName === 'SELECT') return;
       e.preventDefault();
@@ -421,8 +483,12 @@
 
   async function finishAndClose() {
     postWatchStep = 'none';
-    await saveProgress(true);
     destroyHls();
+    // Native TV PlayerActivity already synced exact watch progress & completed state;
+    // never overwrite it with WebView's 0:00 or block closing!
+    if (!nativeHandedOff && videoEl) {
+      await saveProgress(true);
+    }
     onClose();
   }
 
@@ -435,9 +501,7 @@
       return;
     }
     postWatchStep = 'keep';
-    queueMicrotask(() => {
-      document.querySelector<HTMLElement>('.post-watch-card [data-tv-focusable]')?.focus();
-    });
+    focusPostWatchButton();
   }
 
   async function handlePostWatchKeep(keepFile: boolean) {
@@ -457,9 +521,7 @@
 
     if (shouldAskMonitorAfterKeep) {
       postWatchStep = 'monitor';
-      queueMicrotask(() => {
-        document.querySelector<HTMLElement>('.post-watch-card [data-tv-focusable]')?.focus();
-      });
+      focusPostWatchButton();
     } else {
       await finishAndClose();
     }
@@ -674,9 +736,11 @@
       <img src={splashCoverUrl} alt={titleHint || displayTitle()} class="tv-launch-cover-img" />
     {/if}
     <div class="tv-launch-cover-scrim"></div>
-    <div class="tv-launch-spinner-wrap" aria-live="polite">
-      <div class="cinema-spinner" aria-label="Loading"></div>
-    </div>
+    {#if postWatchStep === 'none'}
+      <div class="tv-launch-spinner-wrap" aria-live="polite">
+        <div class="cinema-spinner" aria-label="Loading"></div>
+      </div>
+    {/if}
   </div>
 {:else}
 <div
@@ -961,8 +1025,6 @@
           {#if info.item.size_bytes > 0}
             <span style="color:#94a3b8;"> ({formatBytes(info.item.size_bytes)})</span>
           {/if}
-          <br />
-          Keep it in your library, or delete the downloaded file to free up storage.
         </p>
         <div class="post-watch-actions">
           <button
@@ -981,20 +1043,15 @@
             data-tv-focusable
             onclick={() => void handlePostWatchKeep(false)}
           >
-            {postWatchBusy ? 'Deleting…' : 'Delete File'}
+            {postWatchBusy ? 'Deleting…' : `Delete ${info.item.media_type === 'tv' ? 'Episode' : 'Movie'}`}
           </button>
         </div>
       {:else if postWatchStep === 'monitor'}
         <h3 style="margin:0;font-size:1.2rem;">
           {isFirstEpisode
-            ? `Watchlist ${info.item.title}?`
+            ? `Monitor ${info.item.title}?`
             : `Monitor remaining & future episodes?`}
         </h3>
-        <p style="margin:0;color:#cbd5e1;font-size:0.9rem;line-height:1.45;">
-          {isFirstEpisode
-            ? `Would you like to monitor ${info.item.title} to automatically download remaining & future episodes?`
-            : `Add future & remaining episodes of ${info.item.title} to Monitor Downloads?`}
-        </p>
         <div class="post-watch-actions">
           <button
             type="button"
@@ -1003,7 +1060,7 @@
             data-tv-focusable
             onclick={() => void handlePostWatchMonitor('monitor')}
           >
-            {postWatchBusy ? 'Saving…' : 'Monitor & Download Show'}
+            {postWatchBusy ? 'Saving…' : 'Monitor'}
           </button>
           <button
             type="button"
@@ -1012,7 +1069,7 @@
             data-tv-focusable
             onclick={() => void handlePostWatchMonitor('save')}
           >
-            Save for Later Only
+            Save for Later
           </button>
           <button
             type="button"
@@ -1142,9 +1199,10 @@
   }
 
   .player-btn:hover,
+  .player-btn:focus,
   .player-btn:focus-visible {
-    border-color: #a78bfa;
-    outline: 2px solid #7c3aed;
+    border-color: #38bdf8;
+    outline: 3px solid #38bdf8;
     outline-offset: 2px;
   }
 
