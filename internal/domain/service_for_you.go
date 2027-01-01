@@ -268,9 +268,9 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 
 	cacheKey := fmt.Sprintf("for_you:%s:%s:%s", viewer.ID, localNow.Format("2006-01-02"), strings.ToLower(strings.ReplaceAll(daypart, " ", "_")))
 	if !refresh {
-		if cached, err := s.store.GetDiscoverCache(ctx, cacheKey); err == nil && cached != nil && time.Now().Before(cached.FreshUntil) && len(cached.Payload) > 2 {
+		if cached, err := s.store.GetDiscoverCache(ctx, cacheKey); err == nil && cached != nil && time.Now().Before(cached.ExpiresAt) && len(cached.PayloadJSON) > 2 {
 			var resp ForYouResponse
-			if json.Unmarshal(cached.Payload, &resp) == nil && len(resp.Sections) > 0 {
+			if json.Unmarshal(cached.PayloadJSON, &resp) == nil && len(resp.Sections) > 0 {
 				writeJSON(w, http.StatusOK, resp)
 				return
 			}
@@ -350,7 +350,7 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		score float64
 	}
 	libCandidates := make([]scoredLib, 0, len(movies)+len(tvShows))
-	scoreCandidate := func(tmdbID int, mediaType, title string, year int, overview, poster, backdrop string, rating float64, genres []string, durationSec int, libID string) {
+	scoreCandidate := func(tmdbID int, mediaType, title string, year int, overview, poster, backdrop string, rating float64, genres []string, durationSec float64, libID string) {
 		key := fmt.Sprintf("%s:%d", mediaType, tmdbID)
 		if tmdbID > 0 && watchedKeys[key] {
 			return
@@ -448,14 +448,14 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		if holiday.Label == "" || s.tmdb == nil {
+		if holiday.Label == "" || s.discoverCache == nil {
 			return
 		}
-		res, err := s.tmdb.Discover(ctx, DiscoverQuery{
-			MediaType:   "movie",
-			Query:       holiday.SearchQuery,
-			Region:      "US",
-			Page:        1,
+		res, err := s.discoverCache.Discover(ctx, DiscoverQuery{
+			MediaType: "movie",
+			Query:     holiday.SearchQuery,
+			Region:    "US",
+			Page:      1,
 		})
 		if err != nil || res == nil {
 			return
@@ -477,7 +477,7 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		if s.tmdb == nil {
+		if s.discoverCache == nil {
 			return
 		}
 		genreID := 0
@@ -490,13 +490,13 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		if daypart == "Weeknight" {
 			mt = "tv"
 		}
-		res, err := s.tmdb.Discover(ctx, DiscoverQuery{
-			MediaType:   mt,
-			GenreID:     genreID,
-			Region:      "US",
-			OrigLang:    "en",
-			MajorOnly:   true,
-			Page:        1,
+		res, err := s.discoverCache.Discover(ctx, DiscoverQuery{
+			MediaType:    mt,
+			GenreID:      genreID,
+			Region:       "US",
+			OrigLanguage: "en",
+			MajorOnly:    true,
+			Page:         1,
 		})
 		if err != nil || res == nil {
 			return
@@ -559,10 +559,12 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		if raw, err := json.Marshal(resp); err == nil {
 			now := time.Now().UTC()
 			_ = s.store.UpsertDiscoverCache(ctx, &DiscoverCacheEntry{
-				CacheKey:   cacheKey,
-				Payload:    raw,
-				FreshUntil: now.Add(3 * time.Hour),
-				StaleUntil: now.Add(24 * time.Hour),
+				CacheKey:    cacheKey,
+				Kind:        "for_you",
+				PayloadJSON: raw,
+				FetchedAt:   now,
+				ExpiresAt:   now.Add(3 * time.Hour),
+				StaleUntil:  now.Add(24 * time.Hour),
 			})
 		}
 	}
@@ -582,7 +584,7 @@ func (s *Service) generateGeminiForYouPicks(
 	ownedByKey map[string]CinemaLibraryItem,
 ) []DiscoverItem {
 	cfg := s.resolver.Resolve(ctx)
-	if strings.TrimSpace(cfg.GeminiAPIKey) == "" || s.tmdb == nil {
+	if strings.TrimSpace(cfg.GeminiAPIKey) == "" || s.discoverCache == nil {
 		return nil
 	}
 	model := strings.TrimSpace(cfg.GeminiModel)
@@ -694,7 +696,7 @@ Return ONLY valid JSON array with no markdown fences: [{"title":"Exact Title","y
 		wg.Add(1)
 		go func(idx int, title string, year int, mediaType string) {
 			defer wg.Done()
-			res, err := s.tmdb.Discover(ctx, DiscoverQuery{
+			res, err := s.discoverCache.Discover(ctx, DiscoverQuery{
 				MediaType: mediaType,
 				Query:     title,
 				Region:    "US",

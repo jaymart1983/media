@@ -1467,9 +1467,9 @@ func (s *Service) fetchTMDBTVSeasons(ctx context.Context, tmdbID int) ([]tmdbSea
 
 	// Persistent PostgreSQL SWR cache so TV seasons & episodes survive restarts and load in <10ms!
 	dbCacheKey := "tv_seasons:" + key
-	if cached, err := s.store.GetDiscoverCache(ctx, dbCacheKey); err == nil && cached != nil && len(cached.Payload) > 2 {
+	if cached, err := s.store.GetDiscoverCache(ctx, dbCacheKey); err == nil && cached != nil && len(cached.PayloadJSON) > 2 {
 		var dbSeasons []tmdbSeasonPayload
-		if json.Unmarshal(cached.Payload, &dbSeasons) == nil && len(dbSeasons) > 0 {
+		if json.Unmarshal(cached.PayloadJSON, &dbSeasons) == nil && len(dbSeasons) > 0 {
 			if s.tvSeasonsCache != nil {
 				s.tvSeasonsCache.mu.Lock()
 				s.tvSeasonsCache.entries[key] = struct {
@@ -1478,7 +1478,7 @@ func (s *Service) fetchTMDBTVSeasons(ctx context.Context, tmdbID int) ([]tmdbSea
 				}{expiresAt: time.Now().Add(2 * time.Hour), seasons: dbSeasons}
 				s.tvSeasonsCache.mu.Unlock()
 			}
-			if time.Now().Before(cached.FreshUntil) {
+			if time.Now().Before(cached.ExpiresAt) {
 				return dbSeasons, nil
 			}
 			go func(id int) {
@@ -1799,10 +1799,12 @@ func (s *Service) fetchTMDBTVSeasonsNetwork(ctx context.Context, tmdbID int) ([]
 		if raw, err := json.Marshal(seasons); err == nil {
 			now := time.Now().UTC()
 			_ = s.store.UpsertDiscoverCache(ctx, &DiscoverCacheEntry{
-				CacheKey:   "tv_seasons:" + key,
-				Payload:    raw,
-				FreshUntil: now.Add(6 * time.Hour),
-				StaleUntil: now.Add(7 * 24 * time.Hour),
+				CacheKey:    "tv_seasons:" + key,
+				Kind:        "tv_seasons",
+				PayloadJSON: raw,
+				FetchedAt:   now,
+				ExpiresAt:   now.Add(6 * time.Hour),
+				StaleUntil:  now.Add(7 * 24 * time.Hour),
 			})
 		}
 	}
