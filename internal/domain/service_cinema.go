@@ -4,10 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +28,20 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/library/movies", reqCinemaAuth(s.handleLibraryMovies))
 	mux.Handle("GET /api/library/tv", reqCinemaAuth(s.handleLibraryTV))
 	mux.Handle("DELETE /api/library/items/{id}", reqCinemaAuth(s.handleDeleteLibraryItem))
+	mux.Handle("POST /api/library/{id}/redownload", reqCinemaAuth(s.handleRedownloadLibraryItem))
+	mux.Handle("POST /api/library/items/{id}/redownload", reqCinemaAuth(s.handleRedownloadLibraryItem))
+	mux.Handle("POST /api/library/{id}/unmonitor-delete", reqCinemaAuth(s.handleUnmonitorDeleteLibraryItem))
+	mux.Handle("POST /api/library/items/{id}/unmonitor-delete", reqCinemaAuth(s.handleUnmonitorDeleteLibraryItem))
+	mux.Handle("POST /api/library/{id}/post-watch", reqCinemaAuth(s.handlePostWatchDecision))
+	mux.Handle("POST /api/library/items/{id}/post-watch", reqCinemaAuth(s.handlePostWatchDecision))
+
+	// Hidden non-library media & Human-readable Activity Log & NZB Blocklist
+	mux.Handle("GET /api/hidden", reqCinemaAuth(s.handleListHiddenMedia))
+	mux.Handle("POST /api/hidden", reqCinemaAuth(s.handleHideMedia))
+	mux.Handle("DELETE /api/hidden/{mediaType}/{tmdbId}", reqCinemaAuth(s.handleUnhideMedia))
+	mux.Handle("GET /api/activity-log", reqCinemaAuth(s.handleListActivityLog))
+	mux.Handle("GET /api/nzb-blocklist", reqCinemaAuth(s.handleListNZBBlocklist))
+	mux.Handle("DELETE /api/nzb-blocklist/{id}", reqAuth(s.handleDeleteNZBBlocklist))
 	mux.Handle("GET /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handleGetTVMonitor))
 	mux.Handle("PUT /api/tv/{tmdbId}/monitor", reqCinemaAuth(s.handlePutTVMonitor))
 	mux.Handle("POST /api/library/scan", reqAuth(s.handleLibraryScanStart))
@@ -380,7 +393,9 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		genreRows = append(genreRows, GenreLibraryRow{Genre: gp.name, Items: items})
 	}
 	activities, _ := s.store.ListDownloadActivities(ctx, 20)
+	hiddenSet := s.loadHiddenSet(ctx)
 	watchlist, _ := s.store.ListWatchlistItems(ctx, "all")
+	watchlist = filterHiddenWatchlistItems(watchlist, hiddenSet)
 	readyWatchlist := make([]WatchlistItem, 0)
 	upcomingWatchlist := make([]WatchlistItem, 0)
 	for _, wItem := range watchlist {
@@ -419,6 +434,13 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			Page:          1,
 		}); ok && res != nil {
 			movieItems = res.Items
+		} else if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			MediaType:     "movie",
+			ReleaseFilter: "current",
+			Region:        region,
+			Page:          1,
+		}); ok && res != nil {
+			movieItems = res.Items
 		}
 		if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
 			MediaType:     "tv",
@@ -428,6 +450,13 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			ProviderIDs:   policy.ProviderIDs,
 			MajorOnly:     true,
 			FlowHash:      policy.PolicyHash,
+			Page:          1,
+		}); ok && res != nil {
+			tvItems = res.Items
+		} else if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			MediaType:     "tv",
+			ReleaseFilter: "current",
+			Region:        region,
 			Page:          1,
 		}); ok && res != nil {
 			tvItems = res.Items
@@ -441,6 +470,12 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			Page:         1,
 		}); ok && res != nil {
 			trendingItems = res.Items
+		} else if res, ok := s.discoverCache.DiscoverCachedOnly(ctx, DiscoverQuery{
+			Section: "trending",
+			Region:  region,
+			Page:    1,
+		}); ok && res != nil {
+			trendingItems = res.Items
 		}
 
 		popularDiscover = interleaveDiscoverLists(movieItems, tvItems, trendingItems, 48)
@@ -448,6 +483,9 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		unownedPopular := make([]DiscoverItem, 0, 24)
 		for _, it := range popularDiscover {
 			if it.LocalStatus == LocalStatusInLibrary {
+				continue
+			}
+			if it.TMDBID > 0 && hiddenSet[hiddenMediaKey(it.MediaType, it.TMDBID)] {
 				continue
 			}
 			if policy.Enabled && policy.FeedDiscover {
@@ -468,6 +506,9 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			s.enrichDiscoverItems(ctx, quickCandidates)
 			for _, it := range quickCandidates {
 				if it.LocalStatus == LocalStatusInLibrary {
+					continue
+				}
+				if it.TMDBID > 0 && hiddenSet[hiddenMediaKey(it.MediaType, it.TMDBID)] {
 					continue
 				}
 				if policy.Enabled && policy.FeedDiscover {
@@ -718,12 +759,16 @@ func (s *Service) handleDiscoverPerson(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	hiddenSet := s.loadHiddenSet(ctx)
 	discoverOther := make([]DiscoverItem, 0, len(credits.Items))
 	for _, item := range credits.Items {
 		if item.MediaType == "movie" && ownedMovieTMDB[item.TMDBID] {
 			continue
 		}
 		if item.MediaType == "tv" && ownedTVTMDB[item.TMDBID] {
+			continue
+		}
+		if item.TMDBID > 0 && hiddenSet[hiddenMediaKey(item.MediaType, item.TMDBID)] {
 			continue
 		}
 		discoverOther = append(discoverOther, item)
@@ -967,23 +1012,7 @@ func (s *Service) handleDeleteLibraryItem(w http.ResponseWriter, r *http.Request
 	}
 
 	// Safely remove the underlying file only if strictly inside configured MediaRoot
-	fileDeleted := false
-	if fp := strings.TrimSpace(item.FilePath); fp != "" {
-		cfg := s.resolver.Resolve(ctx)
-		root := filepath.Clean(cfg.MediaRoot)
-		cleanFP := filepath.Clean(fp)
-		if root != "" && root != "/" && strings.HasPrefix(cleanFP, root+string(filepath.Separator)) {
-			if rmErr := os.Remove(cleanFP); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
-				fileDeleted = true
-				// Clean up empty parent directory if it's a subdirectory of MediaRoot (never Movies/TV root itself)
-				parent := filepath.Dir(cleanFP)
-				grandparent := filepath.Dir(parent)
-				if grandparent != root && strings.HasPrefix(parent, root+string(filepath.Separator)) {
-					_ = os.Remove(parent)
-				}
-			}
-		}
-	}
+	fileDeleted := s.safeDeleteMediaFile(ctx, item.FilePath)
 
 	if err := s.store.DeleteLibraryItem(ctx, id); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -995,6 +1024,13 @@ func (s *Service) handleDeleteLibraryItem(w http.ResponseWriter, r *http.Request
 	}
 	if s.broker != nil {
 		s.broker.Broadcast(sse.Event{Type: "library.updated", Data: map[string]any{"deleted_id": id}})
+	}
+	dispTitle := formatLibraryItemDisplayTitle(item)
+	reason := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("reason")))
+	if reason == "watched" {
+		s.logActivityFromReq(r, ActivityDeleteWatched, item.MediaType, dispTitle, item.TMDBID, fmt.Sprintf("Deleted %s after watching", dispTitle), map[string]any{"library_item_id": id, "file_deleted": fileDeleted})
+	} else {
+		s.logActivityFromReq(r, ActivityUnmonitorDelete, item.MediaType, dispTitle, item.TMDBID, fmt.Sprintf("Deleted %s from library", dispTitle), map[string]any{"library_item_id": id, "file_deleted": fileDeleted})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -1009,6 +1045,9 @@ func (s *Service) handleListWatchlist(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if r.URL.Query().Get("include_hidden") != "1" {
+		items = filterHiddenWatchlistItems(items, s.loadHiddenSet(r.Context()))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
@@ -1187,6 +1226,7 @@ func (s *Service) handleSmartAddToList(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.logActivityFromReq(r, ActivityWatchlistAdd, wl.MediaType, wl.Title, wl.TMDBID, fmt.Sprintf("Added %s to Watchlist", wl.Title), map[string]any{"auto_download": wl.AutoDownload, "downloaded": downloaded})
 	if s.crossRef != nil {
 		s.crossRef.InvalidateLocal()
 	}
@@ -1230,6 +1270,11 @@ func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	wlSummary := fmt.Sprintf("Saved %s to Watchlist", in.Title)
+	if in.AutoDownload {
+		wlSummary = fmt.Sprintf("Added %s to Watchlist & Monitor", in.Title)
+	}
+	s.logActivityFromReq(r, ActivityWatchlistAdd, in.MediaType, in.Title, in.TMDBID, wlSummary, map[string]any{"auto_download": in.AutoDownload})
 	if s.crossRef != nil {
 		s.crossRef.InvalidateLocal()
 	}
@@ -1237,9 +1282,25 @@ func (s *Service) handleAddWatchlist(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleDeleteWatchlist(w http.ResponseWriter, r *http.Request) {
-	if err := s.store.DeleteWatchlistItem(r.Context(), r.PathValue("id")); err != nil {
+	delID := strings.TrimSpace(r.PathValue("id"))
+	var removedTitle, removedMT string
+	var removedTMDB int
+	if wlItems, err := s.store.ListWatchlistItems(r.Context(), "all"); err == nil {
+		for _, wl := range wlItems {
+			if wl.ID == delID {
+				removedTitle = wl.Title
+				removedMT = wl.MediaType
+				removedTMDB = wl.TMDBID
+				break
+			}
+		}
+	}
+	if err := s.store.DeleteWatchlistItem(r.Context(), delID); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if removedTitle != "" {
+		s.logActivityFromReq(r, ActivityWatchlistRemove, removedMT, removedTitle, removedTMDB, fmt.Sprintf("Removed %s from Watchlist", removedTitle), nil)
 	}
 	if s.crossRef != nil {
 		s.crossRef.InvalidateLocal()

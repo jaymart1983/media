@@ -86,6 +86,14 @@
   // Unified Post-Watch Prompts: Keep/Delete file -> Monitor remaining/future episodes (if not already monitored)
   let postWatchStep = $state<'none' | 'keep' | 'monitor'>('none');
   let postWatchBusy = $state(false);
+  let lastWatchSample = $state<{ position_sec: number; duration_sec: number; completed: boolean } | null>(null);
+
+  // Restrict post-playback Keep/Delete prompt STRICTLY to last 10% of runtime or completed playback
+  function reachedLastTenPercent(posSec: number, durSec: number, completed = false): boolean {
+    if (completed) return true;
+    if (!Number.isFinite(durSec) || durSec <= 0 || !Number.isFinite(posSec) || posSec < 0) return false;
+    return posSec >= durSec * 0.9;
+  }
   let seriesAlreadyMonitored = $state(false);
   let seriesHasIncomplete = $state(false);
   let seriesSeasonNums = $state<number[]>([]);
@@ -506,11 +514,25 @@
     onClose();
   }
 
-  function triggerPostWatchFlow() {
+  function triggerPostWatchFlow(sample?: { position_sec: number; duration_sec: number; completed: boolean }) {
     if (videoEl && !videoEl.paused) {
       videoEl.pause();
     }
     if (!info?.item?.id) {
+      void finishAndClose();
+      return;
+    }
+    const pos =
+      sample?.position_sec ??
+      (videoEl ? videoEl.currentTime : currentTime);
+    const dur =
+      sample?.duration_sec ??
+      (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : info.item.duration_sec || duration);
+    const completed = Boolean(sample?.completed);
+    lastWatchSample = { position_sec: pos, duration_sec: dur, completed };
+    if (!reachedLastTenPercent(pos, dur, completed)) {
       void finishAndClose();
       return;
     }
@@ -522,13 +544,22 @@
     if (!info?.item || postWatchBusy) return;
     postWatchBusy = true;
     try {
-      if (!keepFile) {
-        await fetchJSON(`/api/library/items/${encodeURIComponent(info.item.id)}`, {
-          method: 'DELETE'
-        });
-      }
+      await fetchJSON(`/api/library/${encodeURIComponent(info.item.id)}/post-watch`, {
+        method: 'POST',
+        body: JSON.stringify({
+          action: keepFile ? 'keep' : 'delete',
+          position_sec: lastWatchSample?.position_sec ?? currentTime,
+          duration_sec: lastWatchSample?.duration_sec ?? (info.item.duration_sec || duration),
+          completed: Boolean(lastWatchSample?.completed)
+        })
+      });
     } catch {
-      // non-fatal delete error
+      // fallback for older servers if needed
+      if (!keepFile) {
+        await fetchJSON(`/api/library/items/${encodeURIComponent(info.item.id)}?reason=watched`, {
+          method: 'DELETE'
+        }).catch(() => {});
+      }
     } finally {
       postWatchBusy = false;
     }
@@ -587,7 +618,12 @@
       return;
     }
     await saveProgress(true);
-    triggerPostWatchFlow();
+    const pos = videoEl ? videoEl.currentTime : currentTime;
+    const dur =
+      videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : info?.item?.duration_sec || duration;
+    triggerPostWatchFlow({ position_sec: pos, duration_sec: dur, completed: false });
   }
 
   async function loadStream() {
@@ -711,6 +747,7 @@
     void loadStream();
 
     let sawHidden = false;
+    let handledNativeClose = false;
     const onVisChange = () => {
       if (!nativeHandedOff) {
         if (document.hidden && playing) {
@@ -721,18 +758,50 @@
       if (document.hidden) {
         sawHidden = true;
       } else if (sawHidden) {
-        // User pressed Back or finished playback in native PlayerActivity -> show Keep/Delete + Monitor prompt!
+        // User pressed Back or finished playback in native PlayerActivity.
+        // Wait briefly for mediatv:playerclosed detail; if absent, fetch persisted watch_progress
+        // and show Keep/Delete ONLY when within last 10% (position >= 90% or completed).
         sawHidden = false;
-        triggerPostWatchFlow();
+        window.setTimeout(() => {
+          if (handledNativeClose || postWatchStep !== 'none') return;
+          const libId = info?.item?.id;
+          if (!libId) {
+            void finishAndClose();
+            return;
+          }
+          void fetchJSON<{ progress?: WatchProgress[] }>('/api/watch-progress')
+            .then((res) => {
+              if (handledNativeClose || postWatchStep !== 'none') return;
+              const hit = (res?.progress || []).find((p) => p.library_item_id === libId);
+              if (hit) {
+                handledNativeClose = true;
+                triggerPostWatchFlow({
+                  position_sec: hit.position_sec || 0,
+                  duration_sec: hit.duration_sec || info?.item?.duration_sec || duration,
+                  completed: Boolean(hit.completed)
+                });
+              } else {
+                void finishAndClose();
+              }
+            })
+            .catch(() => {
+              void finishAndClose();
+            });
+        }, 220);
       }
     };
     const onNativeClosed = (ev: Event) => {
       if (!nativeHandedOff) return;
       sawHidden = false;
+      handledNativeClose = true;
       const detail = (ev as CustomEvent<WatchProgress | undefined>).detail;
       if (detail) onProgressSaved?.(detail);
       if (postWatchStep === 'none') {
-        triggerPostWatchFlow();
+        triggerPostWatchFlow({
+          position_sec: detail?.position_sec ?? 0,
+          duration_sec: detail?.duration_sec ?? (info?.item?.duration_sec || duration),
+          completed: Boolean(detail?.completed)
+        });
       }
     };
     const onPageHide = () => {
@@ -891,7 +960,11 @@
         }}
         onended={() => {
           void saveProgress(true);
-          triggerPostWatchFlow();
+          const dur =
+            videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
+              ? videoEl.duration
+              : info?.item?.duration_sec || duration;
+          triggerPostWatchFlow({ position_sec: dur, duration_sec: dur, completed: true });
         }}
       >
         {#if info}

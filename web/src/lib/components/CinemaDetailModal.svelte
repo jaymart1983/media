@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch } from '@mwap/ui';
   import DownloadAndPlayOverlay from '$lib/components/DownloadAndPlayOverlay.svelte';
+  import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
   import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
   import {
     discoverCache,
@@ -65,7 +66,9 @@
     onClose,
     onPlayItem,
     onSelectSimilar,
-    onSelectActor
+    onSelectActor,
+    onHiddenItem,
+    onLibraryChanged
   }: {
     candidate: PreviewCandidate;
     tvToken?: string;
@@ -74,6 +77,8 @@
     onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
     onSelectSimilar?: (next: PreviewCandidate) => void;
     onSelectActor?: (actor: CastMember) => void;
+    onHiddenItem?: (mediaType: 'movie' | 'tv', tmdbId: number) => void;
+    onLibraryChanged?: () => void;
   } = $props();
 
   let sheetEl = $state<HTMLDivElement | null>(null);
@@ -94,6 +99,10 @@
   let savedForLater = $state(false);
   let movieMonitored = $state(false);
   let eyePopupOpen = $state(false);
+
+  // Trashcan Delete (Re-download vs Un-monitor) & Hide Non-Library Item state
+  let deleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
+  let hideBusy = $state(false);
 
   // Full-screen Download & Play trailer theater overlay
   let theaterTarget = $state<{
@@ -780,6 +789,66 @@
   );
   const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
 
+  const isOwnedNonLibraryCheck = $derived.by(() => {
+    if (localPlayableId) return true;
+    const st = details?.local_status || candidate.local_status || '';
+    if (st === 'in_library') return true;
+    if (isTV && tvSeasons.some((s) => s.owned_count > 0)) return true;
+    return false;
+  });
+
+  async function hideCurrentItem() {
+    const tmdbID = details?.tmdb_id || candidate.tmdb_id;
+    if (!tmdbID || hideBusy) return;
+    hideBusy = true;
+    eyePopupOpen = false;
+    feedback = null;
+    try {
+      await reqJSON('/api/hidden', {
+        method: 'POST',
+        body: JSON.stringify({
+          media_type: candidate.media_type,
+          tmdb_id: tmdbID,
+          title: showTitle,
+          year: details?.year || candidate.year || 0,
+          poster_path: details?.poster_url || candidate.poster_url || ''
+        })
+      });
+      discoverCache.clear();
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('media:hidden-changed', {
+            detail: { media_type: candidate.media_type, tmdb_id: tmdbID, hidden: true }
+          })
+        );
+      }
+      onHiddenItem?.(candidate.media_type, tmdbID);
+      onClose();
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Failed to hide item' };
+    } finally {
+      hideBusy = false;
+    }
+  }
+
+  function handleDeleteCompleted(_action: 'redownload' | 'unmonitor', msg: string) {
+    deleteTarget = null;
+    discoverCache.clear();
+    feedback = { tone: 'ok', text: msg };
+    onLibraryChanged?.();
+    if (!tvToken) {
+      void mediaStore.refreshActivities();
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('media:library-changed'));
+    }
+    if (isTV) {
+      void loadTVSeasonsAndMonitor(candidate);
+    } else {
+      void loadRichDetails(candidate);
+    }
+  }
+
   // Primary button mode at Episode / Movie level:
   // 1) localPlayableId or integratedStreamProvider -> Play
   // 2) else if NZBs available -> Download & Play
@@ -885,6 +954,16 @@
     onClose={() => (theaterTarget = null)}
   />
 {/if}
+
+<LibraryDeleteDialog
+  open={Boolean(deleteTarget)}
+  libraryItemId={deleteTarget?.id || ''}
+  title={deleteTarget?.title || ''}
+  mediaType={deleteTarget?.mediaType || 'movie'}
+  {tvToken}
+  onClose={() => (deleteTarget = null)}
+  onCompleted={handleDeleteCompleted}
+/>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <div
@@ -1119,6 +1198,52 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
                 <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+          {/if}
+
+          <!-- Hide (Eye-Off) button immediately right of Watchlist on non-library items -->
+          {#if !isOwnedNonLibraryCheck && candidate.tmdb_id > 0}
+            <button
+              type="button"
+              class="icon-action-btn hide-item-btn"
+              aria-label="Hide from Discover"
+              title="Hide from Discover"
+              disabled={hideBusy}
+              data-tv-focusable
+              onclick={() => void hideCurrentItem()}
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94" />
+                <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19" />
+                <path d="M14.12 14.12a3 3 0 1 1-4.24-4.24" />
+                <line x1="1" y1="1" x2="23" y2="23" />
+              </svg>
+            </button>
+          {/if}
+
+          <!-- Trashcan Delete (Re-download / Un-monitor) button on every downloaded Movie or Episode -->
+          {#if localPlayableId}
+            <button
+              type="button"
+              class="icon-action-btn trash-action-btn"
+              aria-label={`Remove ${isTV ? 'Episode' : 'Movie'}`}
+              title={`Delete / Re-download ${isTV ? 'Episode' : 'Movie'}`}
+              data-tv-focusable
+              onclick={() => {
+                eyePopupOpen = false;
+                deleteTarget = {
+                  id: localPlayableId,
+                  title: activeHeading,
+                  mediaType: isTV ? 'tv' : 'movie'
+                };
+              }}
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                <line x1="10" y1="11" x2="10" y2="17" />
+                <line x1="14" y1="11" x2="14" y2="17" />
               </svg>
             </button>
           {/if}
@@ -1416,47 +1541,72 @@
             {#each selectedSeason.episodes as ep (`s${ep.season_number}e${ep.episode_number}`)}
               {@const epHeading = ep.name && ep.name !== `Episode ${ep.episode_number}` ? `Episode ${ep.episode_number} — ${ep.name}` : `Episode ${ep.episode_number}`}
               {@const epArt = ep.still_url || selectedSeason.poster_url || details?.backdrop_url || candidate.poster_url || ''}
-              <button
-                type="button"
-                class="episode-flow-row"
-                data-tv-focusable
-                title={ep.overview ? `${epHeading} — ${ep.overview}` : epHeading}
-                onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
-              >
-                {#if epArt}
-                  <img
-                    src={tmdbImageUrl(epArt, 'w342', tvToken)}
-                    alt=""
-                    class="episode-flow-still"
-                    loading="lazy"
-                  />
-                {/if}
-                <div class="episode-flow-body">
-                  <div class="episode-flow-title" title={epHeading}>{epHeading}</div>
-                  {#if ep.overview}
-                    <p class="episode-flow-desc" title={ep.overview}>{ep.overview}</p>
+              <div class="episode-flow-item">
+                <button
+                  type="button"
+                  class="episode-flow-row"
+                  data-tv-focusable
+                  title={ep.overview ? `${epHeading} — ${ep.overview}` : epHeading}
+                  onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
+                >
+                  {#if epArt}
+                    <img
+                      src={tmdbImageUrl(epArt, 'w342', tvToken)}
+                      alt=""
+                      class="episode-flow-still"
+                      loading="lazy"
+                    />
                   {/if}
-                  <div class="episode-flow-pills">
-                    {#if ep.owned}
-                      <span class="status-pill ok">In Library</span>
-                    {:else if ep.aired}
-                      <span class="status-pill muted">Not in Library</span>
-                    {:else if ep.air_date}
-                      <span class="status-pill info">Upcoming</span>
-                    {:else}
-                      <span class="status-pill muted">TBA</span>
+                  <div class="episode-flow-body">
+                    <div class="episode-flow-title" title={epHeading}>{epHeading}</div>
+                    {#if ep.overview}
+                      <p class="episode-flow-desc" title={ep.overview}>{ep.overview}</p>
                     {/if}
-                    <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
-                    {#if ep.owned && ep.height}
-                      <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
-                    {/if}
-                    {#if ep.owned && ep.hdr}<span class="status-pill warn">HDR</span>{/if}
-                    {#if ep.owned && ep.audio_channels && ep.audio_channels >= 6}
-                      <span class="status-pill ok">5.1</span>
-                    {/if}
+                    <div class="episode-flow-pills">
+                      {#if ep.owned}
+                        <span class="status-pill ok">In Library</span>
+                      {:else if ep.aired}
+                        <span class="status-pill muted">Not in Library</span>
+                      {:else if ep.air_date}
+                        <span class="status-pill info">Upcoming</span>
+                      {:else}
+                        <span class="status-pill muted">TBA</span>
+                      {/if}
+                      <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
+                      {#if ep.owned && ep.height}
+                        <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
+                      {/if}
+                      {#if ep.owned && ep.hdr}<span class="status-pill warn">HDR</span>{/if}
+                      {#if ep.owned && ep.audio_channels && ep.audio_channels >= 6}
+                        <span class="status-pill ok">5.1</span>
+                      {/if}
+                    </div>
                   </div>
-                </div>
-              </button>
+                </button>
+                {#if ep.owned && ep.library_item_id}
+                  <button
+                    type="button"
+                    class="ep-row-trash-btn"
+                    aria-label={`Remove ${epHeading}`}
+                    title="Delete / Re-download Episode"
+                    data-tv-focusable
+                    onclick={() => {
+                      deleteTarget = {
+                        id: ep.library_item_id || '',
+                        title: `${showTitle} · S${pad2(ep.season_number)}E${pad2(ep.episode_number)}${ep.name ? ` — ${ep.name}` : ''}`,
+                        mediaType: 'tv'
+                      };
+                    }}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="3 6 5 6 21 6" />
+                      <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+                      <line x1="10" y1="11" x2="10" y2="17" />
+                      <line x1="14" y1="11" x2="14" y2="17" />
+                    </svg>
+                  </button>
+                {/if}
+              </div>
             {/each}
           {/if}
         </div>
@@ -2133,5 +2283,43 @@
     .episode-flow-still {
       width: 88px;
     }
+  }
+
+  .trash-action-btn:hover,
+  .trash-action-btn:focus-visible {
+    background: #dc2626;
+    color: #ffffff;
+  }
+
+  .episode-flow-item {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .episode-flow-item > .episode-flow-row {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .ep-row-trash-btn {
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    border: 0;
+    background: rgba(15, 23, 42, 0.72);
+    color: #cbd5e1;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .ep-row-trash-btn:hover,
+  .ep-row-trash-btn:focus-visible {
+    outline: none;
+    background: #dc2626;
+    color: #ffffff;
   }
 </style>

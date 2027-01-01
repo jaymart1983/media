@@ -1100,7 +1100,7 @@ func ScoreReleaseWithProfile(rel NewznabRelease, prof *QualityProfile, blocklist
 	breakdown := make([]string, 0, 8)
 	rejectedReasons := make([]string, 0, 3)
 
-	isBlocklisted := blocklistSet[lower] || (rel.GUID != "" && blocklistSet[strings.ToLower(rel.GUID)])
+	isBlocklisted := ReleaseMatchesBlocklist(rel, blocklistSet)
 
 	// CAM/TS hard rejection
 	if prof.RejectCAMTS {
@@ -1287,6 +1287,16 @@ func containsStringFold(list []string, target string) bool {
 	return false
 }
 
+// ClearSearchCache invalidates cached Newznab interactive search results (e.g. after blocklist updates).
+func (c *NewznabClient) ClearSearchCache() {
+	if c == nil {
+		return
+	}
+	c.cacheMu.Lock()
+	c.searchCache = make(map[string]cachedSearchEntry)
+	c.cacheMu.Unlock()
+}
+
 // SearchInteractive queries all enabled Newznab indexers in parallel using ID-first + clean title/year fallback,
 // caches briefly in memory (90s) when extraBlacklist is empty, and scores every result against QualityProfile & blocklist.
 func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSearchParams, prof *QualityProfile, blEntries []ReleaseBlocklistEntry, extraBlacklist []string) ([]InteractiveRelease, error) {
@@ -1300,6 +1310,12 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 	if len(enabled) == 0 {
 		return nil, fmt.Errorf("no Newznab indexers configured")
 	}
+
+	var nzbBL []NZBBlocklistEntry
+	if c.store != nil {
+		nzbBL, _ = c.store.ListNZBBlocklist(ctx, 500)
+	}
+	blSet := BuildCombinedBlocklistSet(blEntries, nzbBL, extraBlacklist)
 
 	profID := ""
 	if prof != nil {
@@ -1324,24 +1340,19 @@ func (c *NewznabClient) SearchInteractive(ctx context.Context, p InteractiveSear
 			cp := make([]InteractiveRelease, len(ent.releases))
 			copy(cp, ent.releases)
 			c.cacheMu.RUnlock()
+			if len(blSet) > 0 {
+				for i := range cp {
+					if !cp[i].IsBlocklisted && ReleaseMatchesBlocklist(NewznabRelease{Title: cp[i].Title, GUID: cp[i].GUID}, blSet) {
+						cp[i].IsBlocklisted = true
+						cp[i].Rejected = true
+						cp[i].Score = -999
+						cp[i].RejectedReasons = append(cp[i].RejectedReasons, "Previously blocklisted")
+					}
+				}
+			}
 			return cp, nil
 		}
 		c.cacheMu.RUnlock()
-	}
-
-	blSet := make(map[string]bool, len(blEntries)*2+len(extraBlacklist))
-	for _, e := range blEntries {
-		if e.ReleaseTitle != "" {
-			blSet[strings.ToLower(strings.TrimSpace(e.ReleaseTitle))] = true
-		}
-		if e.NZBGUID != "" {
-			blSet[strings.ToLower(strings.TrimSpace(e.NZBGUID))] = true
-		}
-	}
-	for _, b := range extraBlacklist {
-		if b != "" {
-			blSet[strings.ToLower(strings.TrimSpace(b))] = true
-		}
 	}
 
 	type ixOutcome struct {
@@ -2853,6 +2864,23 @@ func (s *Service) handlePutTVMonitor(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	monLabel := ms.Title
+	if monLabel == "" {
+		monLabel = fmt.Sprintf("TV #%d", tmdbID)
+	}
+	monSummary := fmt.Sprintf("Updated monitoring for %s (%s)", monLabel, mode)
+	if mode == "none" {
+		monSummary = fmt.Sprintf("Stopped monitoring %s", monLabel)
+	}
+	s.logActivityFromReq(
+		r,
+		ActivityMonitorChange,
+		"tv",
+		monLabel,
+		tmdbID,
+		monSummary,
+		map[string]any{"monitor_mode": mode, "seasons_count": len(ms.Seasons)},
+	)
 	if in.GrabNow && mode != "none" {
 		uid := userIDFromReq(r)
 		seasonTarget := in.SeasonNumber

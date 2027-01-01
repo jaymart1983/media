@@ -173,9 +173,23 @@ func (p *CinemaPipeline) StartDownload(ctx context.Context, in RequestTitleInput
 	if err := p.store.CreateDownloadActivity(ctx, act); err != nil {
 		return nil, err
 	}
+	_ = p.store.RecordActivity(ctx, &ActivityLogEntry{
+		UserID:     userID,
+		ActionType: ActivityDownloadQueued,
+		MediaType:  in.MediaType,
+		Title:      in.Title,
+		TMDBID:     in.TMDBID,
+		Summary:    fmt.Sprintf("Queued download for %s", in.Title),
+		Details: map[string]any{
+			"activity_id":    act.ID,
+			"season_number":  in.SeasonNumber,
+			"episode_number": in.EpisodeNumber,
+		},
+	})
 	p.broadcast("activity.updated", act)
 
-	go p.executeGrab(context.Background(), act, in)
+	actCopy := *act
+	go p.executeGrab(context.Background(), &actCopy, in)
 	return act, nil
 }
 
@@ -251,6 +265,19 @@ func (p *CinemaPipeline) GrabSpecificRelease(ctx context.Context, in GrabRelease
 		p.broadcast("activity.updated", act)
 		return act, nil, err
 	}
+	_ = p.store.RecordActivity(ctx, &ActivityLogEntry{
+		UserID:     in.UserID,
+		ActionType: ActivityDownloadQueued,
+		MediaType:  in.MediaType,
+		Title:      in.Title,
+		TMDBID:     in.TMDBID,
+		Summary:    fmt.Sprintf("Queued NZB download for %s", in.Title),
+		Details: map[string]any{
+			"activity_id":   act.ID,
+			"release_title": in.ReleaseTitle,
+			"indexer":       in.IndexerName,
+		},
+	})
 	p.broadcast("activity.updated", act)
 	return act, job, nil
 }
@@ -380,6 +407,20 @@ func (p *CinemaPipeline) HandleUsenetJobCompleted(ctx context.Context, job *usen
 	finalPath := p.postProcessCompletedDownloadWithHint(ctx, *act, pp.WorkDir, pp.PrimaryVideo, job.SeasonNumber, job.EpisodeNumber)
 	if finalPath != "" {
 		job.OutputPath = finalPath
+		_ = p.store.RecordActivity(ctx, &ActivityLogEntry{
+			UserID:     act.UserID,
+			ActionType: ActivityDownloadCompleted,
+			MediaType:  act.MediaType,
+			Title:      act.Title,
+			TMDBID:     act.TMDBID,
+			Summary:    fmt.Sprintf("Download completed for %s", act.Title),
+			Details: map[string]any{
+				"job_id":        job.ID,
+				"release_title": job.ReleaseTitle,
+				"indexer":       job.IndexerName,
+				"output_path":   finalPath,
+			},
+		})
 	}
 	return nil
 }

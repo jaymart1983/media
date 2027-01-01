@@ -266,11 +266,13 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 	}
 
 	policy := s.ActiveNonLibraryPolicy(ctx)
+	hiddenSet := s.loadHiddenSet(ctx)
 	cacheKey := fmt.Sprintf("for_you_v2:%s:%s:%s:%s", viewer.ID, localNow.Format("2006-01-02"), strings.ToLower(strings.ReplaceAll(daypart, " ", "_")), policy.PolicyHash)
 	if !refresh {
 		if cached, err := s.store.GetDiscoverCache(ctx, cacheKey); err == nil && cached != nil && time.Now().Before(cached.ExpiresAt) && len(cached.PayloadJSON) > 2 {
 			var resp ForYouResponse
 			if json.Unmarshal(cached.PayloadJSON, &resp) == nil && len(resp.Sections) > 0 {
+				filterHiddenForYouResponse(&resp, hiddenSet)
 				writeJSON(w, http.StatusOK, resp)
 				return
 			}
@@ -590,6 +592,7 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	filterHiddenForYouResponse(&resp, hiddenSet)
 	writeJSON(w, http.StatusOK, resp)
 }
 

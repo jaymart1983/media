@@ -2959,8 +2959,49 @@
         void refreshLiveProgressList();
       }
     };
+    const onHiddenChanged = (ev: Event) => {
+      const d = (ev as CustomEvent<{ media_type: string; tmdb_id: number; hidden: boolean } | undefined>).detail;
+      if (!d || !d.hidden) return;
+      const keepDiscover = (it: DiscoverItem) => !(it.media_type === d.media_type && it.tmdb_id === d.tmdb_id);
+      popularDiscover = popularDiscover.filter(keepDiscover);
+      discoverItems = discoverItems.filter(keepDiscover);
+      searchRemoteItems = searchRemoteItems.filter(keepDiscover);
+      discoverSections = discoverSections.map((sec) => ({
+        ...sec,
+        items: sec.items.filter(keepDiscover)
+      }));
+      if (activeDiscoverSection) {
+        activeDiscoverSection = {
+          ...activeDiscoverSection,
+          popularItems: activeDiscoverSection.popularItems.filter(keepDiscover),
+          allItems: activeDiscoverSection.allItems.filter(keepDiscover)
+        };
+      }
+      myListItems = myListItems.filter((wl) => !(wl.media_type === d.media_type && wl.tmdb_id === d.tmdb_id));
+      if (forYouFeed) {
+        forYouFeed = {
+          ...forYouFeed,
+          sections: forYouFeed.sections
+            .map((sec) => ({ ...sec, items: sec.items.filter(keepDiscover) }))
+            .filter((sec) => sec.items.length > 0)
+        };
+      }
+      if (expandedItem && expandedItem.media_type === d.media_type && expandedItem.tmdb_id === d.tmdb_id) {
+        expandedItem = null;
+      }
+      if (focusedItem && focusedItem.media_type === d.media_type && focusedItem.tmdb_id === d.tmdb_id) {
+        setFocusedImmediate(null);
+      }
+    };
+    const onLibraryChanged = () => {
+      if (paired) {
+        void loadHomeAndLibrary();
+      }
+    };
     document.addEventListener('visibilitychange', onVisRefresh);
     window.addEventListener('focus', onWinFocus);
+    window.addEventListener('media:hidden-changed', onHiddenChanged);
+    window.addEventListener('media:library-changed', onLibraryChanged);
     void bootstrapTV();
     return () => {
       delete win.MediaTVHandleBack;
@@ -2968,6 +3009,8 @@
       delete win.MediaTVOnPlayerClosed;
       document.removeEventListener('visibilitychange', onVisRefresh);
       window.removeEventListener('focus', onWinFocus);
+      window.removeEventListener('media:hidden-changed', onHiddenChanged);
+      window.removeEventListener('media:library-changed', onLibraryChanged);
       clearTileExpandOrigin();
       if (previewDebounceTimer !== null) {
         window.clearTimeout(previewDebounceTimer);

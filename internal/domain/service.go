@@ -471,8 +471,10 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	}
 	policy := s.ActiveNonLibraryPolicy(r.Context())
 	majorOnly := q.Get("major_only") == "1" || strings.EqualFold(q.Get("major_only"), "true")
-	excludeOwned := q.Get("exclude_owned") == "1" || strings.EqualFold(q.Get("exclude_owned"), "true")
-	if policy.Enabled && policy.ExcludeOwned && strings.TrimSpace(q.Get("q")) == "" {
+	rawExcludeOwned := strings.TrimSpace(q.Get("exclude_owned"))
+	excludeOwned := rawExcludeOwned == "1" || strings.EqualFold(rawExcludeOwned, "true")
+	explicitIncludeOwned := rawExcludeOwned == "0" || strings.EqualFold(rawExcludeOwned, "false")
+	if !explicitIncludeOwned && policy.Enabled && policy.ExcludeOwned && strings.TrimSpace(q.Get("q")) == "" {
 		excludeOwned = true
 	}
 
@@ -580,16 +582,20 @@ func (s *Service) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	itemsCopy := make([]DiscoverItem, len(res.Items))
 	copy(itemsCopy, res.Items)
 	s.enrichDiscoverItems(r.Context(), itemsCopy)
+	hiddenSet := s.loadHiddenSet(r.Context())
 	applyFlowFilter := policy.Enabled && policy.FeedDiscover && strings.TrimSpace(q.Get("q")) == ""
-	if excludeOwned || applyFlowFilter {
+	if excludeOwned || applyFlowFilter || len(hiddenSet) > 0 {
 		filtered := make([]DiscoverItem, 0, len(itemsCopy))
 		for _, it := range itemsCopy {
 			isOwned := it.LocalStatus == LocalStatusInLibrary
+			if !isOwned && it.TMDBID > 0 && hiddenSet[hiddenMediaKey(it.MediaType, it.TMDBID)] {
+				continue
+			}
 			if excludeOwned && isOwned {
 				continue
 			}
 			if applyFlowFilter {
-				if ok, _ := policy.MatchesItem(it, isOwned); !ok {
+				if ok, _ := policy.MatchesItem(it, isOwned && !explicitIncludeOwned); !ok {
 					continue
 				}
 			}

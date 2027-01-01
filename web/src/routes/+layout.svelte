@@ -28,6 +28,7 @@
         label: 'Downloads',
         badge: mediaStore.downloadsBadge || undefined
       },
+      { href: '/activity', label: 'Activity' },
       {
         href: '/transcode',
         label: 'Transcode',
@@ -48,6 +49,7 @@
 
   // Profile avatar pop-out links (App Config sits here on Mobile/PWA, NOT inside Profile Settings tabs!)
   const extraUserItems = $derived([
+    { label: 'Activity & Hidden', href: '/activity' },
     { label: 'Flows & Rules', href: '/flows' },
     { label: 'App Configuration', href: '/config' },
     {

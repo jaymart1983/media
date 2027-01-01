@@ -159,15 +159,27 @@ func TestHomeOverviewCuratedRows(t *testing.T) {
 		UpdatedAt:     now,
 	})
 
-	// Pre-warm core.discover_cache for movie/current, tv/current & trending, then reset call counter
-	// to prove GET /api/tv/home makes ZERO live TMDB calls!
-	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: "US", Page: 1}); err != nil {
+	// Pre-warm core.discover_cache for movie/current, tv/current & trending using the active flow policy,
+	// then reset call counter to prove GET /api/tv/home makes ZERO live TMDB calls!
+	policy := svc.ActiveNonLibraryPolicy(ctx)
+	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{
+		MediaType: "movie", ReleaseFilter: "current", Region: "US",
+		OrigLanguage: policy.PrimaryLanguage, ProviderIDs: policy.ProviderIDs,
+		IncludeCinema: policy.IncludeCinema, MajorOnly: true, FlowHash: policy.PolicyHash, Page: 1,
+	}); err != nil {
 		t.Fatalf("prewarm movie discover: %v", err)
 	}
-	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{MediaType: "tv", ReleaseFilter: "current", Region: "US", Page: 1}); err != nil {
+	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{
+		MediaType: "tv", ReleaseFilter: "current", Region: "US",
+		OrigLanguage: policy.PrimaryLanguage, ProviderIDs: policy.ProviderIDs,
+		MajorOnly: true, FlowHash: policy.PolicyHash, Page: 1,
+	}); err != nil {
 		t.Fatalf("prewarm tv discover: %v", err)
 	}
-	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{Section: "trending", Region: "US", Page: 1}); err != nil {
+	if _, err := svc.discoverCache.Discover(ctx, DiscoverQuery{
+		Section: "trending", Region: "US",
+		OrigLanguage: policy.PrimaryLanguage, MajorOnly: true, FlowHash: policy.PolicyHash, Page: 1,
+	}); err != nil {
 		t.Fatalf("prewarm trending discover: %v", err)
 	}
 	svc.crossRef.InvalidateLocal()

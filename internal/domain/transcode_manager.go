@@ -295,6 +295,12 @@ func (m *TranscodeManager) runJob(ctx context.Context, job *TranscodeJob, cancel
 		_ = m.store.UpsertMediaFile(context.Background(), file)
 
 		// Directly update matching local core.library_items entry
+		matchedTitle := file.FileName
+		matchedMediaType := "movie"
+		if strings.Contains(strings.ToLower(file.LibraryFolder), "tv") {
+			matchedMediaType = "tv"
+		}
+		matchedTMDB := 0
 		if items, err := m.store.ListLibraryItems(context.Background(), "all", "", 50000); err == nil {
 			for i := range items {
 				if items[i].FilePath == oldPath || items[i].FilePath == outcome.OutputPath || (items[i].FileID != "" && items[i].FileID == file.ID) {
@@ -309,6 +315,9 @@ func (m *TranscodeManager) runJob(ctx context.Context, job *TranscodeJob, cancel
 					items[i].AudioCodec = file.AudioCodec
 					items[i].AudioChannels = file.AudioChannels
 					_ = m.store.UpsertLibraryItem(context.Background(), &items[i])
+					matchedTitle = formatLibraryItemDisplayTitle(&items[i])
+					matchedMediaType = items[i].MediaType
+					matchedTMDB = items[i].TMDBID
 					break
 				}
 			}
@@ -316,6 +325,21 @@ func (m *TranscodeManager) runJob(ctx context.Context, job *TranscodeJob, cancel
 		if m.onFileUpdated != nil {
 			m.onFileUpdated(file)
 		}
+		_ = m.store.RecordActivity(context.Background(), &ActivityLogEntry{
+			UserID:     job.CreatedBy,
+			ActionType: ActivityTranscodeCompleted,
+			MediaType:  matchedMediaType,
+			Title:      matchedTitle,
+			TMDBID:     matchedTMDB,
+			Summary:    fmt.Sprintf("Transcode completed for %s", matchedTitle),
+			Details: map[string]any{
+				"job_id":      job.ID,
+				"file_name":   file.FileName,
+				"video_codec": file.VideoCodec,
+				"audio_codec": file.AudioCodec,
+				"size_bytes":  file.SizeBytes,
+			},
+		})
 	}
 }
 

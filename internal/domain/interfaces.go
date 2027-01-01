@@ -171,4 +171,16 @@ type Store interface {
 	ListMonitoredSeries(ctx context.Context) ([]MonitoredSeries, error)
 	GetMonitoredSeries(ctx context.Context, tmdbID int) (*MonitoredSeries, error)
 	UpsertMonitoredSeries(ctx context.Context, ms *MonitoredSeries) error
+
+	// Phase 9: NZB Blocklist, Hidden Non-Library Media & Human-Readable Activity Log
+	ListNZBBlocklist(ctx context.Context, limit int) ([]NZBBlocklistEntry, error)
+	AddNZBBlocklist(ctx context.Context, entry *NZBBlocklistEntry) error
+	DeleteNZBBlocklist(ctx context.Context, id string) error
+
+	ListHiddenMedia(ctx context.Context) ([]HiddenMediaItem, error)
+	UpsertHiddenMedia(ctx context.Context, item *HiddenMediaItem) error
+	DeleteHiddenMedia(ctx context.Context, mediaType string, tmdbID int) (*HiddenMediaItem, error)
+
+	RecordActivity(ctx context.Context, entry *ActivityLogEntry) error
+	ListActivityLog(ctx context.Context, category string, query string, limit int) ([]ActivityLogEntry, error)
 }

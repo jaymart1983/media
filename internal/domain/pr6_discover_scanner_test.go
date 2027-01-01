@@ -125,7 +125,7 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	svc.Register(mux, nil)
 
 	// 1. First Discover call populates persistent cache & resolves natively in <1ms
-	req1 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&page=1", nil)
+	req1 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&exclude_owned=0&page=1", nil)
 	rec1 := httptest.NewRecorder()
 	mux.ServeHTTP(rec1, req1)
 	if rec1.Code != http.StatusOK {
@@ -138,7 +138,7 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	}
 
 	// 2. Second Discover call hits cache (zero additional TMDB calls)
-	req2 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&page=1", nil)
+	req2 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&exclude_owned=0&page=1", nil)
 	rec2 := httptest.NewRecorder()
 	mux.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusOK {
@@ -149,12 +149,12 @@ func TestDiscoverPersistentSWRCacheAndZeroLiveBlockingHTTP(t *testing.T) {
 	}
 
 	// 3. Stale-while-revalidate: backdate expires_at (within stale_until) -> serves immediately & refreshes async
-	key, _, _ := svc.discoverCache.discoverCacheKey(context.Background(), DiscoverQuery{MediaType: "movie", ReleaseFilter: "current", Region: "US", Page: 1})
 	svc.discoverCache.mu.Lock()
-	ent := svc.discoverCache.mem[key]
-	ent.ExpiresAt = time.Now().UTC().Add(-1 * time.Minute)
-	ent.StaleUntil = time.Now().UTC().Add(12 * time.Hour)
-	svc.discoverCache.mem[key] = ent
+	for k, ent := range svc.discoverCache.mem {
+		ent.ExpiresAt = time.Now().UTC().Add(-1 * time.Minute)
+		ent.StaleUntil = time.Now().UTC().Add(12 * time.Hour)
+		svc.discoverCache.mem[k] = ent
+	}
 	svc.discoverCache.mu.Unlock()
 
 	req3 := httptest.NewRequest(http.MethodGet, "/api/discover?media_type=movie&release=current&page=1", nil)

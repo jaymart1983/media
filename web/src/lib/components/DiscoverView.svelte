@@ -331,6 +331,32 @@
         void loadCuratedRows();
       });
     }
+    if (typeof window === 'undefined') return;
+    const onHiddenChanged = (ev: Event) => {
+      const d = (ev as CustomEvent<{ media_type: string; tmdb_id: number; hidden: boolean } | undefined>).detail;
+      if (!d) return;
+      if (d.hidden) {
+        const keep = (it: DiscoverItem) => !(it.media_type === d.media_type && it.tmdb_id === d.tmdb_id);
+        if (result) result = { ...result, items: (result.items || []).filter(keep) };
+        trendingItems = trendingItems.filter(keep);
+        futureItems = futureItems.filter(keep);
+        becauseGenreItems = becauseGenreItems.filter(keep);
+        if (focusedItem && focusedItem.media_type === d.media_type && focusedItem.tmdb_id === d.tmdb_id) {
+          focusedItem = null;
+        }
+        if (detailItem && detailItem.media_type === d.media_type && detailItem.tmdb_id === d.tmdb_id) {
+          detailItem = null;
+        }
+        actionNotice = 'Hidden from Discover. Review anytime under Activity → Hidden Items.';
+      } else {
+        void loadDiscover();
+        void loadCuratedRows();
+      }
+    };
+    window.addEventListener('media:hidden-changed', onHiddenChanged);
+    return () => {
+      window.removeEventListener('media:hidden-changed', onHiddenChanged);
+    };
   });
 </script>
 
@@ -410,6 +436,14 @@
         <input type="checkbox" bind:checked={hideInLibrary} />
         <span>Only missing</span>
       </label>
+
+      <a
+        href="/activity?tab=hidden"
+        class="mwap-btn"
+        style="font-size:0.82rem;padding:0.32rem 0.7rem;text-decoration:none;"
+      >
+        Hidden Items
+      </a>
     </div>
   </div>
 

@@ -225,8 +225,22 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"page": 1, "total_pages": 1, "total_results": 2,
 				"results": []map[string]any{
-					{"id": 101, "media_type": "movie", "title": "Prism Horizon", "release_date": "2026-05-01", "vote_average": 8.4},
-					{"id": 202, "media_type": "tv", "name": "Signal Drift", "first_air_date": "2026-02-14", "vote_average": 8.1},
+					{"id": 101, "media_type": "movie", "title": "Prism Horizon", "release_date": "2026-05-01", "vote_average": 8.4, "vote_count": 500, "original_language": "en"},
+					{"id": 202, "media_type": "tv", "name": "Signal Drift", "first_air_date": "2026-02-14", "vote_average": 8.1, "vote_count": 420, "original_language": "en"},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/tmdb/discover/movie"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"page": 1, "total_pages": 1, "total_results": 1,
+				"results": []map[string]any{
+					{"id": 101, "title": "Prism Horizon", "release_date": "2026-05-01", "vote_average": 8.4, "original_language": "en"},
+				},
+			})
+		case strings.HasPrefix(r.URL.Path, "/tmdb/discover/tv"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"page": 1, "total_pages": 1, "total_results": 1,
+				"results": []map[string]any{
+					{"id": 202, "name": "Signal Drift", "first_air_date": "2026-02-14", "vote_average": 8.1, "original_language": "en"},
 				},
 			})
 		case strings.HasPrefix(r.URL.Path, "/tmdb/movie/101"):
@@ -315,7 +329,7 @@ func TestDiscoverCrossRefAuditAndMCPTools(t *testing.T) {
 
 	// 1. Test /api/discover native cross-referencing (Local Library = in_library, Watchlist = monitored)
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/discover?section=trending", nil))
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/discover?section=trending&exclude_owned=0", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /api/discover status=%d body=%s", rec.Code, rec.Body.String())
 	}
