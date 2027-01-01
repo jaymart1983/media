@@ -53,6 +53,7 @@
     listInstalledApps?: () => string;
     launchApp?: (packageName: string) => boolean;
     launchDeepLink?: (packageName: string, deepLinkUrl: string, webUrl: string, title: string) => boolean;
+    openDeviceSettings?: (section?: string) => boolean | void;
     openAndroidSettings?: () => void;
     isDefaultLauncher?: () => boolean;
   }
@@ -151,6 +152,7 @@
 
   // Android TV Custom Home Launcher & App Switcher state (active ONLY inside Media TV Android APK)
   let hasAppSwitcher = $state(false);
+  let hasDeviceSettings = $state(false);
   let installedApps = $state<InstalledTVApp[]>([]);
   let pinnedAppPkgs = $state<string[]>([]);
   let allAppsOpen = $state(false);
@@ -872,6 +874,8 @@
 
   function loadInstalledTVApps() {
     const bridge = getTVBridge();
+    hasDeviceSettings =
+      typeof bridge?.openDeviceSettings === 'function' || typeof bridge?.openAndroidSettings === 'function';
     if (typeof bridge?.listInstalledApps !== 'function') {
       hasAppSwitcher = false;
       installedApps = [];
@@ -929,8 +933,17 @@
     getTVBridge()?.launchApp?.(pkg);
   }
 
+  function openDeviceSettings(section = 'main') {
+    const bridge = getTVBridge();
+    if (typeof bridge?.openDeviceSettings === 'function') {
+      bridge.openDeviceSettings(section);
+      return;
+    }
+    bridge?.openAndroidSettings?.();
+  }
+
   function openAndroidSystemSettings() {
-    getTVBridge()?.openAndroidSettings?.();
+    openDeviceSettings('main');
   }
 
   function openAllAppsModal() {
@@ -3771,6 +3784,21 @@
                     <div class="tv-app-icon-wrap tv-app-all-icon" aria-hidden="true">⊞</div>
                     <span class="tv-app-label">All Apps</span>
                   </button>
+                  <button
+                    type="button"
+                    class="tv-app-tile tv-app-tile-settings"
+                    data-tv-focusable
+                    data-tv-settings-tile
+                    onfocus={() => {
+                      appRowFocused = true;
+                      navBarFocused = false;
+                      setFocusedImmediate(null);
+                    }}
+                    onclick={() => openDeviceSettings('main')}
+                  >
+                    <div class="tv-app-icon-wrap tv-app-all-icon" aria-hidden="true">⚙</div>
+                    <span class="tv-app-label">TV Settings</span>
+                  </button>
                 </div>
               </section>
             {/if}
@@ -4868,6 +4896,29 @@
         </div>
       </section>
 
+      {#if hasDeviceSettings}
+        <section class="tv-settings-group">
+          <h3>Device Settings (Android TV)</h3>
+          <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
+            <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('main')}>
+              ⚙ All Device Settings
+            </button>
+            <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('wifi')}>
+              Network / Wi-Fi
+            </button>
+            <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('bluetooth')}>
+              Remotes &amp; Bluetooth
+            </button>
+            <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('display')}>
+              Display
+            </button>
+            <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('apps')}>
+              Apps
+            </button>
+          </div>
+        </section>
+      {/if}
+
       <section class="tv-settings-group">
         <h3>Server &amp; App</h3>
         <p style="margin:0;color:#94a3b8;font-size:0.88rem;word-break:break-all;">
@@ -4880,11 +4931,6 @@
           <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeUpdateCheck}>
             Check for APK Update
           </button>
-          {#if hasAppSwitcher}
-            <button type="button" class="tv-btn" data-tv-focusable onclick={openAndroidSystemSettings}>
-              ⚙ Android Settings
-            </button>
-          {/if}
           {#if tvToken}
             <button
               type="button"

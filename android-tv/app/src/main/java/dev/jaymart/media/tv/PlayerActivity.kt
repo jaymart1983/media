@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.ProgressBar
@@ -135,6 +136,14 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun setKeepScreenOn(keepOn: Boolean) {
+        if (keepOn) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
     private fun hideSplash() {
         if (firstFrameRendered) return
         firstFrameRendered = true
@@ -189,6 +198,10 @@ class PlayerActivity : AppCompatActivity() {
         }
         exo.playWhenReady = true
         exo.addListener(object : Player.Listener {
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                setKeepScreenOn(isPlaying)
+            }
+
             override fun onRenderedFirstFrame() {
                 transientRetryCount = 0
                 errorText.visibility = View.GONE
@@ -205,13 +218,17 @@ class PlayerActivity : AppCompatActivity() {
                         mainHandler.postDelayed({ hideSplash() }, 250L)
                     }
                 } else if (playbackState == Player.STATE_ENDED) {
+                    setKeepScreenOn(false)
                     lastCompleted = true
                     syncWatchProgress(forceCompleted = true)
                     finishWithProgressResult()
+                } else if (playbackState == Player.STATE_IDLE) {
+                    setKeepScreenOn(false)
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                setKeepScreenOn(false)
                 if (exo.currentPosition > 0) lastKnownPosMs = exo.currentPosition
                 if (exo.duration > 0) lastKnownDurMs = exo.duration
                 // Always persist current watch progress immediately on any playback error
@@ -403,16 +420,19 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        setKeepScreenOn(false)
         syncWatchProgress()
         player?.pause()
     }
 
     override fun onStop() {
         super.onStop()
+        setKeepScreenOn(false)
         syncWatchProgress()
     }
 
     override fun onDestroy() {
+        setKeepScreenOn(false)
         pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         mainHandler.removeCallbacks(progressSyncRunnable)
         syncWatchProgress()

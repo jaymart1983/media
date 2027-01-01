@@ -10,6 +10,5 @@
 
     <style name="Theme.MediaTV.Player" parent="Theme.MediaTV">
         <item name="android:windowBackground">#000000</item>
-        <item name="android:keepScreenOn">true</item>
     </style>
 </resources>

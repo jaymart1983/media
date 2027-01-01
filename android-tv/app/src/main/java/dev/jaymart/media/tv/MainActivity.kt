@@ -636,16 +636,38 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
-        fun openAndroidSettings() {
+        fun openDeviceSettings(section: String?): Boolean {
+            val action = when (section?.trim()?.lowercase()) {
+                "wifi", "network" -> Settings.ACTION_WIFI_SETTINGS
+                "bluetooth", "remotes" -> Settings.ACTION_BLUETOOTH_SETTINGS
+                "display" -> Settings.ACTION_DISPLAY_SETTINGS
+                "apps", "applications" -> Settings.ACTION_APPLICATION_SETTINGS
+                else -> Settings.ACTION_SETTINGS
+            }
             runOnUiThread {
+                val primary = Intent(action).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
                 try {
-                    val intent = Intent(Settings.ACTION_SETTINGS).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    startActivity(intent)
+                    startActivity(primary)
                 } catch (_: Throwable) {
+                    if (action != Settings.ACTION_SETTINGS) {
+                        try {
+                            val fallback = Intent(Settings.ACTION_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(fallback)
+                        } catch (_: Throwable) {
+                        }
+                    }
                 }
             }
+            return true
+        }
+
+        @JavascriptInterface
+        fun openAndroidSettings() {
+            openDeviceSettings("main")
         }
 
         @JavascriptInterface
