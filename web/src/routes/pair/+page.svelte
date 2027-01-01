@@ -69,6 +69,10 @@
   }
 
   $effect(() => {
+    const urlCode = new URLSearchParams(window.location.search).get('code');
+    if (urlCode) {
+      codeInput = formatPairCodeInput(urlCode);
+    }
     void loadDevices();
   });
 </script>

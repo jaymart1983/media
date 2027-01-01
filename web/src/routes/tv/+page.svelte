@@ -1,4 +1,5 @@
 <script lang="ts">
+  import QRCode from 'qrcode';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
@@ -156,13 +157,17 @@
   let tvToken = $state('');
   let paired = $state(false);
   let checkingAuth = $state(true);
+  let reconnectingAuth = $state(false);
+  let reconnectTimer: number | null = null;
 
-  // Pairing / 4-digit Link Code state
+  // TV-Displayed Pairing Code + QR Code state
   let pairOrigin = $state('');
+  let pairCode = $state('');
+  let pairPollSecret = $state('');
+  let pairLoading = $state(false);
   let pairError = $state('');
-  let claimDigits = $state('');
-  let claimBusy = $state(false);
-  const claimKeypad = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Clear', '0', '⌫'];
+  let pairQrCells = $state<{ x: number; y: number }[]>([]);
+  let pairQrSize = $state(0);
 
   // Active 4-tab 10-foot Cinema UI state (ZERO admin controls, ZERO brand logo clutter)
   let activeTab = $state<TVTab>('home');
@@ -1607,6 +1612,10 @@
       window.clearInterval(pollTimer);
       pollTimer = null;
     }
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
   }
 
   function notifyNativeBridgePaired(tok: string) {
@@ -1638,55 +1647,105 @@
     });
   }
 
-  async function submit4DigitLinkCode() {
-    if (claimBusy || claimDigits.length !== 4) return;
-    claimBusy = true;
-    pairError = '';
+  function formatTVPairCode(raw: string): string {
+    const clean = (raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (clean.length === 6) return `${clean.slice(0, 3)}-${clean.slice(3)}`;
+    return clean || '•••-•••';
+  }
+
+  function buildPairQR(url: string) {
     try {
-      const res = await fetch('/api/tv/pair/claim', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          code: claimDigits,
-          device_name: 'Living Room TV'
-        })
-      });
-      const data = (await res.json()) as { ok?: boolean; device_token?: string; error?: string };
-      if (!res.ok || !data.device_token) {
-        pairError = data.error || `HTTP ${res.status}`;
-        claimDigits = '';
-        return;
+      const qr = QRCode.create(url, { errorCorrectionLevel: 'M' });
+      const size = qr.modules.size;
+      const cells: { x: number; y: number }[] = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (qr.modules.get(x, y)) cells.push({ x, y });
+        }
       }
-      tvToken = data.device_token;
-      localStorage.setItem(TV_TOKEN_STORAGE_KEY, tvToken);
-      notifyNativeBridgePaired(tvToken);
-      paired = true;
-      connectTVStream();
-      await loadAllTabs();
+      pairQrSize = size;
+      pairQrCells = cells;
     } catch {
-      pairError = 'Network error linking TV. Try again.';
-      claimDigits = '';
-    } finally {
-      claimBusy = false;
+      pairQrSize = 0;
+      pairQrCells = [];
     }
   }
 
-  function pressClaimKey(k: string) {
-    pairError = '';
-    if (k === 'Clear') {
-      claimDigits = '';
-      return;
-    }
-    if (k === '⌫') {
-      claimDigits = claimDigits.slice(0, -1);
-      return;
-    }
-    if (claimDigits.length < 4 && /^[0-9]$/.test(k)) {
-      claimDigits = claimDigits + k;
-      if (claimDigits.length === 4) {
-        void submit4DigitLinkCode();
+  async function pollTVPairing() {
+    if (paired || !pairCode || !pairPollSecret) return;
+    try {
+      const res = await fetch(
+        `/api/tv/pair/poll?code=${encodeURIComponent(pairCode)}&secret=${encodeURIComponent(pairPollSecret)}`
+      );
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        status?: string;
+        device_token?: string;
+      };
+      if (data.status === 'approved' && data.device_token) {
+        stopPolling();
+        tvToken = data.device_token;
+        localStorage.setItem(TV_TOKEN_STORAGE_KEY, tvToken);
+        notifyNativeBridgePaired(tvToken);
+        paired = true;
+        pairCode = '';
+        pairPollSecret = '';
+        pairError = '';
+        connectTVStream();
+        await loadAllTabs();
+      } else if (data.status === 'expired') {
+        void startTVPairing();
       }
+    } catch {
+      // Transient hiccup — keep polling
     }
+  }
+
+  async function startTVPairing() {
+    stopPolling();
+    pairLoading = true;
+    pairError = '';
+    try {
+      const res = await fetch('/api/tv/pair/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ device_name: 'Living Room TV' })
+      });
+      const data = (await res.json()) as {
+        code?: string;
+        poll_secret?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.code || !data.poll_secret) {
+        pairError = data.error || `HTTP ${res.status}`;
+        return;
+      }
+      pairCode = data.code;
+      pairPollSecret = data.poll_secret;
+      const origin = pairOrigin || window.location.origin;
+      buildPairQR(`${origin}/link?code=${encodeURIComponent(data.code)}`);
+      pollTimer = window.setInterval(() => {
+        void pollTVPairing();
+      }, 2000);
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.tv-pair-refresh')?.focus({ preventScroll: true });
+      });
+    } catch {
+      pairError = 'Could not reach server. Retrying…';
+      reconnectTimer = window.setTimeout(() => {
+        if (!paired) void startTVPairing();
+      }, 3000);
+    } finally {
+      pairLoading = false;
+    }
+  }
+
+  function scheduleAuthReconnect() {
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      if (!paired) void bootstrapTV();
+    }, 2500);
   }
 
   function unpairTV() {
@@ -1697,10 +1756,13 @@
       sseSource = null;
     }
     tvToken = '';
-    claimDigits = '';
+    pairCode = '';
+    pairPollSecret = '';
     pairError = '';
+    reconnectingAuth = false;
     localStorage.removeItem(TV_TOKEN_STORAGE_KEY);
     paired = false;
+    void startTVPairing();
   }
 
   function hydrateSnapshotFromCache() {
@@ -2924,28 +2986,53 @@
     }
     tvToken = saved;
 
-    try {
-      const res = await fetch('/api/tv/me', { headers: tvHeaders() });
-      if (res.ok) {
-        paired = true;
+    if (saved) {
+      try {
+        const res = await fetch('/api/tv/me', { headers: tvHeaders() });
+        if (res.ok) {
+          paired = true;
+          checkingAuth = false;
+          reconnectingAuth = false;
+          if (tvToken) notifyNativeBridgePaired(tvToken);
+          connectTVStream();
+          await loadAllTabs();
+          return;
+        }
+        // NEVER wipe a saved TV token on transient 5xx server restarts — keep retrying!
+        if (res.status !== 401 && res.status !== 403) {
+          checkingAuth = false;
+          reconnectingAuth = true;
+          scheduleAuthReconnect();
+          return;
+        }
+      } catch {
         checkingAuth = false;
-        if (tvToken) notifyNativeBridgePaired(tvToken);
-        connectTVStream();
-        await loadAllTabs();
+        reconnectingAuth = true;
+        scheduleAuthReconnect();
         return;
       }
-    } catch {
-      // fall through to pairing
-    }
-
-    if (saved) {
+      // Explicit 401/403: token was revoked or invalid
       localStorage.removeItem(TV_TOKEN_STORAGE_KEY);
       tvToken = '';
+    } else {
+      try {
+        const res = await fetch('/api/tv/me', { headers: tvHeaders() });
+        if (res.ok) {
+          paired = true;
+          checkingAuth = false;
+          reconnectingAuth = false;
+          connectTVStream();
+          await loadAllTabs();
+          return;
+        }
+      } catch {
+        // fall through to pairing
+      }
     }
+
+    reconnectingAuth = false;
     checkingAuth = false;
-    queueMicrotask(() => {
-      document.querySelector<HTMLElement>('.tv-claim-keypad [data-tv-focusable]')?.focus();
-    });
+    void startTVPairing();
   }
 
   function refreshNativeServiceStatus() {
@@ -3171,37 +3258,67 @@
   style={themeStyle}
   onfocusin={(e) => updateTileExpandOrigin(e.target as HTMLElement | null)}
 >
-  {#if checkingAuth}
+  {#if checkingAuth || reconnectingAuth}
     <div class="tv-center-panel">
-      <p style="font-size:1.35rem;color:#94a3b8;">Connecting…</p>
+      <p style="font-size:1.4rem;color:#cbd5e1;margin:0;">
+        {reconnectingAuth ? 'Reconnecting…' : 'Connecting…'}
+      </p>
+      {#if reconnectingAuth}
+        <button
+          type="button"
+          class="tv-btn"
+          data-tv-focusable
+          onclick={() => void bootstrapTV()}
+        >
+          Retry
+        </button>
+      {/if}
     </div>
   {:else if !paired}
     <div class="tv-center-panel">
-      <h1 style="margin:0;font-size:2rem;">Link this TV</h1>
-      <p style="margin:0;font-size:1.05rem;color:#cbd5e1;max-width:560px;text-align:center;">
-        Open <strong style="color:#a78bfa;">{pairOrigin}/link</strong> on your phone or computer, generate a <strong>4-digit code</strong>, and enter it below:
-      </p>
+      <h1 style="margin:0;font-size:2.1rem;font-weight:800;">Link this TV</h1>
 
-      <div class="tv-pair-code" aria-label="4-digit link code">
-        {claimDigits.padEnd(4, '•').split('').join(' ')}
-      </div>
+      <div class="tv-pair-layout">
+        {#if pairQrSize > 0}
+          <div class="tv-pair-qr-box">
+            <svg
+              viewBox="0 0 {pairQrSize} {pairQrSize}"
+              width="220"
+              height="220"
+              role="img"
+              aria-label="Scan QR code to link TV"
+              shape-rendering="crispEdges"
+            >
+              <rect width={pairQrSize} height={pairQrSize} fill="#ffffff" />
+              {#each pairQrCells as c (`${c.x}-${c.y}`)}
+                <rect x={c.x} y={c.y} width="1" height="1" fill="#0f172a" />
+              {/each}
+            </svg>
+          </div>
+        {/if}
 
-      {#if pairError}
-        <p style="margin:0;color:#fca5a5;font-size:0.95rem;">{pairError}</p>
-      {/if}
-
-      <div class="tv-claim-keypad" role="group" aria-label="4-digit link keypad">
-        {#each claimKeypad as k (k)}
-          <button
-            type="button"
-            class="tv-btn tv-claim-key"
-            disabled={claimBusy}
-            data-tv-focusable
-            onclick={() => pressClaimKey(k)}
-          >
-            {k}
-          </button>
-        {/each}
+        <div class="tv-pair-info">
+          <div class="tv-pair-code" aria-label="TV link code">
+            {pairLoading ? '•••-•••' : formatTVPairCode(pairCode)}
+          </div>
+          <div style="font-size:1.1rem;font-weight:600;color:#a78bfa;">
+            {pairOrigin}/link
+          </div>
+          {#if pairError}
+            <p style="margin:0;color:#fca5a5;font-size:0.95rem;">{pairError}</p>
+          {/if}
+          <div>
+            <button
+              type="button"
+              class="tv-btn tv-pair-refresh"
+              disabled={pairLoading}
+              data-tv-focusable
+              onclick={() => void startTVPairing()}
+            >
+              {pairLoading ? 'Loading…' : 'New Code'}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   {:else}
@@ -5388,28 +5505,39 @@
     padding: 2.5rem;
   }
 
+  .tv-pair-layout {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 2.5rem;
+    flex-wrap: wrap;
+  }
+
+  .tv-pair-qr-box {
+    background: #ffffff;
+    padding: 0.9rem;
+    border-radius: 20px;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .tv-pair-info {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1rem;
+  }
+
   .tv-pair-code {
     font-size: clamp(2.4rem, 6vw, 3.6rem);
     font-weight: 800;
-    letter-spacing: 0.22em;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.16em;
     padding: 0.65rem 1.8rem;
     border-radius: 16px;
     background: var(--tv-accent-soft, #2e1065);
     border: 0;
     color: #fff;
-  }
-
-  .tv-claim-keypad {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(76px, 92px));
-    gap: 0.45rem;
-  }
-
-  .tv-claim-key {
-    min-height: 44px;
-    font-size: 1.05rem;
-    font-weight: 700;
-    text-align: center;
   }
 
   /* Flush, flat, sharp top navigation bar — opaque for zero GPU alpha-blending overhead */

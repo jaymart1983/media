@@ -13,7 +13,14 @@
 
   let origin = $state('');
 
-  // Unified 4-Digit Code (Download Auto-Linked APK OR Link an Already-Installed TV)
+  // Pair TV by Code shown on TV (or QR scan -> /link?code=XXXXXX)
+  let tvCodeInput = $state('');
+  let tvApproveName = $state('');
+  let approvingTV = $state(false);
+  let approveFeedback = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
+  let scannedFromQR = $state(false);
+
+  // 4-Digit APK Download Code (Install pre-linked Google TV APK via /app)
   let deviceNameInput = $state('');
   let mintingCode = $state(false);
   let activePlainCode = $state('');
@@ -43,6 +50,44 @@
     } catch {
       qrSize = 0;
       qrCells = [];
+    }
+  }
+
+  function formatTVCodeInput(raw: string): string {
+    const clean = raw.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (clean.length > 3) return `${clean.slice(0, 3)}-${clean.slice(3)}`;
+    return clean;
+  }
+
+  async function approveTVCode(e?: SubmitEvent) {
+    e?.preventDefault();
+    const cleaned = tvCodeInput.trim().toUpperCase();
+    if (!cleaned) return;
+    approvingTV = true;
+    approveFeedback = null;
+    try {
+      const res = await apiFetch<{ ok: boolean; device: TVDevice }>('/api/tv/pair/approve', {
+        method: 'POST',
+        body: JSON.stringify({
+          code: cleaned,
+          device_name: tvApproveName.trim() || 'Living Room TV'
+        })
+      });
+      tvCodeInput = '';
+      tvApproveName = '';
+      scannedFromQR = false;
+      approveFeedback = {
+        tone: 'ok',
+        text: `Linked "${res.device.device_name}".`
+      };
+      await loadDevices();
+    } catch (err) {
+      approveFeedback = {
+        tone: 'danger',
+        text: err instanceof Error ? err.message : 'Could not link TV code'
+      };
+    } finally {
+      approvingTV = false;
     }
   }
 
@@ -106,6 +151,11 @@
   $effect(() => {
     origin = window.location.origin;
     buildQR(`${window.location.origin}/app`);
+    const urlCode = new URLSearchParams(window.location.search).get('code');
+    if (urlCode) {
+      tvCodeInput = formatTVCodeInput(urlCode);
+      scannedFromQR = true;
+    }
     void Promise.all([loadCodes(), loadDevices()]);
   });
 </script>
@@ -117,25 +167,78 @@
 <section class="media-page" style="max-width:960px;">
   <header class="media-header">
     <div>
-      <h1>Link TV &amp; Google TV App</h1>
-      <p class="media-subtitle">
-        One 4-digit code downloads the pre-linked Google TV app (auto-connects on install) or links an already-installed TV.
-      </p>
+      <h1>Link TV</h1>
     </div>
-    <a href="/tv" class="mwap-btn">Preview 10-Foot /tv Mode</a>
+    <a href="/tv" class="mwap-btn">Open /tv</a>
   </header>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:1rem;align-items:start;">
-    <!-- Unified 4-Digit Code Card -->
+    <!-- Enter Code Shown on TV (or 1-Tap Approve from QR Scan) -->
+    <article class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.95rem;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+        <h2 style="margin:0;font-size:1.12rem;">Pair TV Code</h2>
+        {#if scannedFromQR}
+          <span class="status-pill ok">Scanned from TV</span>
+        {/if}
+      </div>
+
+      <form style="display:grid;gap:0.7rem;" onsubmit={approveTVCode}>
+        <div style="display:flex;flex-direction:column;gap:0.3rem;">
+          <label for="pair-tv-code" style="font-size:0.82rem;font-weight:600;">Code on TV</label>
+          <input
+            id="pair-tv-code"
+            class="mwap-input"
+            required
+            maxlength={7}
+            spellcheck={false}
+            autocomplete="off"
+            autocapitalize="characters"
+            placeholder="ABC-DEF"
+            value={tvCodeInput}
+            oninput={(e) => {
+              const formatted = formatTVCodeInput((e.currentTarget as HTMLInputElement).value);
+              tvCodeInput = formatted;
+              (e.currentTarget as HTMLInputElement).value = formatted;
+            }}
+            style="font-size:1.45rem;letter-spacing:0.22em;text-transform:uppercase;font-weight:700;font-family:ui-monospace,monospace;"
+          />
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:0.3rem;">
+          <label for="pair-tv-name" style="font-size:0.82rem;font-weight:600;">TV Name</label>
+          <input
+            id="pair-tv-name"
+            class="mwap-input"
+            placeholder="Living Room TV"
+            bind:value={tvApproveName}
+          />
+        </div>
+
+        {#if approveFeedback}
+          <div
+            style="padding:0.65rem 0.8rem;border-radius:10px;font-size:0.86rem;background:{approveFeedback.tone === 'ok' ? 'rgba(22,163,74,0.16)' : 'rgba(220,38,38,0.16)'};color:{approveFeedback.tone === 'ok' ? '#86efac' : '#fca5a5'};"
+          >
+            {approveFeedback.text}
+          </div>
+        {/if}
+
+        <button
+          type="submit"
+          class="mwap-btn mwap-btn-primary"
+          disabled={approvingTV || tvCodeInput.replace(/[^A-Z0-9]/gi, '').length < 6}
+        >
+          {approvingTV ? 'Linking…' : 'Approve & Link TV'}
+        </button>
+      </form>
+    </article>
+
+    <!-- 4-Digit APK Download Code Card -->
     <article class="mwap-card" style="padding:1.25rem;display:flex;flex-direction:column;gap:0.95rem;">
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
-          <h2 style="margin:0;font-size:1.12rem;">TV Link &amp; App Code (4-Digit)</h2>
-          <span class="status-pill info">10-Min · Single-Use</span>
+          <h2 style="margin:0;font-size:1.12rem;">Install App (4-Digit Code)</h2>
+          <span class="status-pill info">10-Min</span>
         </div>
-        <p style="margin:0.35rem 0 0;font-size:0.86rem;color:var(--text-muted);line-height:1.45;">
-          Generate a 4-digit code, then enter it at <strong>{appPageUrl}</strong> to download an auto-linked Google TV APK — or type it directly on an already-installed TV to connect immediately.
-        </p>
       </div>
 
       <form style="display:grid;gap:0.65rem;" onsubmit={generateLinkCode}>
