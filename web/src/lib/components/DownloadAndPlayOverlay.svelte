@@ -407,7 +407,6 @@
     font-size: 0.8rem;
     font-weight: 600;
     cursor: pointer;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .theater-btn:hover:not(:disabled),
@@ -416,13 +415,12 @@
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 16px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
   }
 
   .theater-btn:active:not(:disabled) {
-    filter: brightness(1.35);
-    transform: scale(0.95);
+    opacity: 0.78;
   }
 
   .theater-btn:disabled {

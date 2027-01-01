@@ -281,7 +281,9 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 
 	audioTracks := make([]StreamTrackOption, 0)
 	subTracks := make([]StreamTrackOption, 0)
-	if item.FilePath != "" {
+	// Performance: Native TV ExoPlayer demuxes tracks directly in <5ms and does NOT use WebVTT sidecars,
+	// so skip synchronous ffprobe on TV tokens (eliminates 5-10s HDD spinup/probe delay on Play!).
+	if item.FilePath != "" && tvTokenQuery == "" {
 		var probe *ProbeResult
 		if mf, err := s.store.GetMediaFileByPath(ctx, item.FilePath); err == nil && mf != nil {
 			probe = &ProbeResult{
@@ -289,7 +291,9 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 				SubtitleStreams: ExtractSubtitleStreamsFromProbe(mf.ProbeJSON),
 			}
 		} else if s.engine != nil {
-			probe, _ = s.engine.ProbeFile(ctx, item.FilePath)
+			probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			probe, _ = s.engine.ProbeFile(probeCtx, item.FilePath)
+			cancel()
 		}
 		if probe != nil {
 			for _, a := range probe.AudioStreams {

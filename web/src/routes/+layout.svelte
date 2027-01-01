@@ -18,6 +18,7 @@
       { href: '/tv-shows', label: 'TV' },
       { href: '/movies', label: 'Movies' },
       { href: '/discover', label: 'Discover' },
+      { href: '/for-you', label: 'For You' },
       { href: '/saved', label: 'Saved' }
     ];
     // Admin / Ops tools shown ONLY in Web UI & PWA sidebar (never in /tv 10-foot mode)

@@ -307,10 +307,10 @@ func (s *PostgresStore) GetUserSurfaceUIPrefs(ctx context.Context, userID, surfa
 	surf := NormalizeUISurface(surface)
 	var p UserUIPrefs
 	err := s.pool.QueryRow(ctx, `
-		SELECT user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id, updated_at
+		SELECT user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id, prompt_viewer_on_play, updated_at
 		FROM core.user_ui_prefs
 		WHERE user_id = $1 AND surface = $2`, userID, surf).Scan(
-		&p.UserID, &p.Surface, &p.AutoplayTrailers, &p.TrailerDelaySec, &p.GridColumns, &p.ThemeID, &p.UpdatedAt,
+		&p.UserID, &p.Surface, &p.AutoplayTrailers, &p.TrailerDelaySec, &p.GridColumns, &p.ThemeID, &p.PromptViewerOnPlay, &p.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -327,15 +327,16 @@ func (s *PostgresStore) UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPref
 		prefs.ThemeID = "midnight"
 	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO core.user_ui_prefs (user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO core.user_ui_prefs (user_id, surface, autoplay_trailers, trailer_delay_sec, grid_columns, theme_id, prompt_viewer_on_play)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (user_id, surface) DO UPDATE SET
 			autoplay_trailers = EXCLUDED.autoplay_trailers,
 			trailer_delay_sec = EXCLUDED.trailer_delay_sec,
 			grid_columns = EXCLUDED.grid_columns,
 			theme_id = EXCLUDED.theme_id,
+			prompt_viewer_on_play = EXCLUDED.prompt_viewer_on_play,
 			updated_at = now()
 		RETURNING updated_at`,
-		prefs.UserID, prefs.Surface, prefs.AutoplayTrailers, prefs.TrailerDelaySec, prefs.GridColumns, prefs.ThemeID,
+		prefs.UserID, prefs.Surface, prefs.AutoplayTrailers, prefs.TrailerDelaySec, prefs.GridColumns, prefs.ThemeID, prefs.PromptViewerOnPlay,
 	).Scan(&prefs.UpdatedAt)
 }

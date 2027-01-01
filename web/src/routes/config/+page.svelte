@@ -1,6 +1,6 @@
 <script lang="ts">
   import { apiFetch, ConnectedAiPanel, ThemePicker } from '@mwap/ui';
-  import { mediaStore, type SettingView } from '$lib/media.svelte';
+  import { mediaStore, type HouseholdViewer, type SettingView } from '$lib/media.svelte';
 
   interface TestResult {
     service: string;
@@ -19,6 +19,79 @@
   let testing = $state(false);
   let saveMsg = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let testResults = $state<TestResult[]>([]);
+
+  // Admin Household Viewer Profiles ("Who's Watching?" + "For You")
+  let viewers = $state<HouseholdViewer[]>([]);
+  let newViewerName = $state('');
+  let newViewerColor = $state('#7c3aed');
+  let newViewerRating = $state('');
+  let viewerBusy = $state(false);
+  let viewerMsg = $state('');
+
+  const VIEWER_COLORS = ['#10b981', '#7c3aed', '#ec4899', '#3b82f6', '#f59e0b', '#ef4444', '#06b6d4'];
+
+  async function loadViewers() {
+    try {
+      const res = await apiFetch<{ viewers: HouseholdViewer[] }>('/api/viewers');
+      viewers = res.viewers || [];
+    } catch {
+      // ignore
+    }
+  }
+
+  async function addViewer(e: SubmitEvent) {
+    e.preventDefault();
+    const name = newViewerName.trim();
+    if (!name || viewerBusy) return;
+    viewerBusy = true;
+    viewerMsg = '';
+    try {
+      await apiFetch('/api/viewers', {
+        method: 'POST',
+        body: JSON.stringify({
+          name,
+          avatar_color: newViewerColor,
+          max_rating: newViewerRating,
+          sort_order: viewers.length + 1
+        })
+      });
+      newViewerName = '';
+      newViewerRating = '';
+      await loadViewers();
+    } catch (err) {
+      viewerMsg = err instanceof Error ? err.message : 'Unable to add profile';
+    } finally {
+      viewerBusy = false;
+    }
+  }
+
+  async function updateViewerRating(v: HouseholdViewer, nextRating: string) {
+    viewerBusy = true;
+    try {
+      await apiFetch(`/api/viewers/${encodeURIComponent(v.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: v.name,
+          avatar_color: v.avatar_color,
+          max_rating: nextRating,
+          sort_order: v.sort_order
+        })
+      });
+      await loadViewers();
+    } finally {
+      viewerBusy = false;
+    }
+  }
+
+  async function removeViewer(id: string) {
+    viewerBusy = true;
+    try {
+      await apiFetch(`/api/viewers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      await loadViewers();
+    } finally {
+      viewerBusy = false;
+    }
+  }
 
   const groupedSettings = $derived.by(() => {
     const map = new Map<string, SettingView[]>();
@@ -121,6 +194,7 @@
 
   $effect(() => {
     void loadIntegrations();
+    void loadViewers();
   });
 </script>
 
@@ -289,6 +363,19 @@
           <span><strong>Auto-play trailers on tile focus</strong></span>
         </label>
 
+        <label style="display:inline-flex;align-items:center;gap:0.55rem;font-size:0.9rem;cursor:pointer;">
+          <input
+            type="checkbox"
+            checked={Boolean(mediaStore.uiPrefs.prompt_viewer_on_play)}
+            onchange={(e) => {
+              void mediaStore.saveUIPrefs({
+                prompt_viewer_on_play: (e.currentTarget as HTMLInputElement).checked
+              });
+            }}
+          />
+          <span><strong>Ask "Who's Watching?" on Play</strong></span>
+        </label>
+
         <div style="display:flex;flex-wrap:wrap;gap:1.25rem;align-items:center;">
           <label style="display:flex;align-items:center;gap:0.5rem;font-size:0.86rem;">
             <span>Auto-play delay (seconds):</span>
@@ -322,6 +409,98 @@
             />
           </label>
         </div>
+      </div>
+
+      <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+          <strong style="font-size:0.95rem;">Household Viewer Profiles</strong>
+          <span class="status-pill muted">{viewers.length} profiles</span>
+        </div>
+
+        {#if viewerMsg}
+          <div style="color:#f87171;font-size:0.84rem;">{viewerMsg}</div>
+        {/if}
+
+        <div style="display:flex;flex-direction:column;gap:0.45rem;">
+          {#each viewers as v (v.id)}
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;padding:0.45rem 0.65rem;border:1px solid var(--border);border-radius:10px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;gap:0.55rem;">
+                <span style="width:28px;height:28px;border-radius:999px;background:{v.avatar_color || '#7c3aed'};color:#fff;display:grid;place-items:center;font-weight:700;font-size:0.82rem;">
+                  {v.name.slice(0, 1).toUpperCase()}
+                </span>
+                <strong>{v.name}</strong>
+                {#if v.watch_count}
+                  <span class="status-pill muted">{v.watch_count} watched</span>
+                {/if}
+              </div>
+              <div style="display:flex;align-items:center;gap:0.45rem;">
+                {#if isAdmin}
+                  <select
+                    class="mwap-input"
+                    aria-label={`Max rating for ${v.name}`}
+                    style="width:auto;min-height:32px;padding:0.2rem 0.5rem;font-size:0.8rem;"
+                    value={v.max_rating || ''}
+                    disabled={viewerBusy}
+                    onchange={(e) => void updateViewerRating(v, (e.currentTarget as HTMLSelectElement).value)}
+                  >
+                    <option value="">All Ratings</option>
+                    <option value="PG-13">Max PG-13</option>
+                    <option value="PG">Max PG</option>
+                    <option value="G">Max G</option>
+                  </select>
+                  <button
+                    type="button"
+                    class="mwap-btn"
+                    style="padding:0.22rem 0.55rem;font-size:0.78rem;"
+                    disabled={viewerBusy || viewers.length <= 1}
+                    onclick={() => void removeViewer(v.id)}
+                  >
+                    ✕
+                  </button>
+                {:else if v.max_rating}
+                  <span class="status-pill info">Max {v.max_rating}</span>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+
+        {#if isAdmin}
+          <form onsubmit={addViewer} style="display:flex;flex-wrap:wrap;gap:0.5rem;align-items:center;padding-top:0.25rem;">
+            <input
+              type="text"
+              class="mwap-input"
+              placeholder="Profile name"
+              style="flex:1 1 160px;"
+              bind:value={newViewerName}
+              maxlength={40}
+            />
+            <select
+              class="mwap-input"
+              style="width:auto;"
+              bind:value={newViewerRating}
+              aria-label="Max content rating"
+            >
+              <option value="">All Ratings</option>
+              <option value="PG-13">Max PG-13</option>
+              <option value="PG">Max PG</option>
+              <option value="G">Max G</option>
+            </select>
+            <div style="display:inline-flex;gap:0.25rem;align-items:center;">
+              {#each VIEWER_COLORS as col (col)}
+                <button
+                  type="button"
+                  aria-label={`Color ${col}`}
+                  style="width:22px;height:22px;border-radius:999px;background:{col};border:2px solid {newViewerColor === col ? '#ffffff' : 'transparent'};cursor:pointer;padding:0;"
+                  onclick={() => (newViewerColor = col)}
+                ></button>
+              {/each}
+            </div>
+            <button type="submit" class="mwap-btn mwap-btn-primary" disabled={viewerBusy || !newViewerName.trim()}>
+              Add Profile
+            </button>
+          </form>
+        {/if}
       </div>
 
       <div class="mwap-card" style="padding:1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.75rem;">

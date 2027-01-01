@@ -149,19 +149,7 @@
 
   function triggerStreamingLaunch(target: StreamingLaunchTarget) {
     eyePopupOpen = false;
-    launchingSplash = {
-      label: target.appLabel || target.providerName || target.title,
-      coverUrl: backdropUrl
-    };
-    if (launchingTimer !== null) window.clearTimeout(launchingTimer);
-    launchingTimer = window.setTimeout(() => {
-      launchingSplash = null;
-      launchingTimer = null;
-    }, 6000);
-    // Let the browser paint the full-screen cover art + spinner frame before native Activity switch
-    requestAnimationFrame(() => {
-      onLaunchStreamingApp?.(target);
-    });
+    onLaunchStreamingApp?.(target);
   }
 
   // Auto-play trailers: follows explicit override (e.g. TV session quick-toggle) or global dark/TV pref
@@ -235,7 +223,7 @@
 
   const activeHeading = $derived.by(() => {
     if (expanded && isTV && drillLevel === 'episode' && selectedEpisode) {
-      return `${showTitle} · S${pad2(selectedEpisode.season_number)}E${pad2(selectedEpisode.episode_number)}`;
+      return `${showTitle}: Season ${selectedEpisode.season_number} · Episode ${selectedEpisode.episode_number}`;
     }
     if (expanded && isTV && drillLevel === 'season' && selectedSeason) {
       return `${showTitle}: ${selectedSeason.name || `Season ${selectedSeason.season_number}`}`;
@@ -719,17 +707,35 @@
       tvSeasons = fallbackSeasonsFromGroup(target.show_group);
       return;
     }
-    tvSeasonsLoading = true;
+
+    type MonResp = {
+      monitor: { monitor_mode?: 'all' | 'future' | 'missing' | 'none' };
+      seasons: TVSeasonMonitorView[];
+    };
+    const cached = discoverCache.getTVMonitor<MonResp>(target.tmdb_id);
+    if (cached) {
+      tvMonitorMode = cached.data.monitor?.monitor_mode || 'none';
+      tvSeasons =
+        cached.data.seasons && cached.data.seasons.length > 0
+          ? cached.data.seasons
+          : fallbackSeasonsFromGroup(target.show_group);
+      tvSeasonsLoading = false;
+      if (!cached.stale) return;
+    } else {
+      // Immediately render local library seasons if available so UI never stalls!
+      const fb = fallbackSeasonsFromGroup(target.show_group);
+      if (fb.length > 0) tvSeasons = fb;
+      tvSeasonsLoading = fb.length === 0;
+    }
+
     try {
-      const res = await reqJSON<{
-        monitor: { monitor_mode?: 'all' | 'future' | 'missing' | 'none' };
-        seasons: TVSeasonMonitorView[];
-      }>(`/api/tv/${target.tmdb_id}/monitor`);
+      const res = await reqJSON<MonResp>(`/api/tv/${target.tmdb_id}/monitor`);
+      discoverCache.setTVMonitor(target.tmdb_id, res);
       if (lastItemKey !== currentKey) return;
       tvMonitorMode = res.monitor?.monitor_mode || 'none';
       tvSeasons = res.seasons && res.seasons.length > 0 ? res.seasons : fallbackSeasonsFromGroup(target.show_group);
     } catch {
-      if (lastItemKey === currentKey) {
+      if (lastItemKey === currentKey && tvSeasons.length === 0) {
         tvSeasons = fallbackSeasonsFromGroup(target.show_group);
       }
     } finally {
@@ -2050,50 +2056,76 @@
           {:else if isTV && drillLevel === 'season' && selectedSeason}
             <!-- Horizontal Episode Rows (1..N): Row 1 Title, Row 2 2-line Description, Row 3 Info Pills -->
             <div class="expanded-episodes">
-              {#each selectedSeason.episodes as ep (ep.episode_number)}
-                <button
-                  type="button"
-                  class="exp-ep-row"
-                  data-tv-focusable
-                  onfocus={() => {
-                    focusedEpisodeOverview = ep.overview || '';
-                  }}
-                  onmouseenter={() => {
-                    if (ep.overview) focusedEpisodeOverview = ep.overview;
-                  }}
-                  onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
-                >
-                  <div class="exp-ep-title" title={`S${pad2(ep.season_number)}E${pad2(ep.episode_number)} — ${ep.name || `Episode ${ep.episode_number}`}`}>
-                    <strong>S{pad2(ep.season_number)}E{pad2(ep.episode_number)}</strong>
-                    <span>{ep.name || `Episode ${ep.episode_number}`}</span>
+              {#if selectedSeason.episodes.length === 0}
+                <div class="exp-ep-row" style="cursor:default;">
+                  <div class="exp-ep-title">
+                    <strong>{selectedSeason.name || `Season ${selectedSeason.season_number}`}</strong>
                   </div>
-                  {#if ep.overview}
-                    <p class="exp-ep-desc" title={ep.overview}>{ep.overview}</p>
-                  {/if}
                   <div class="exp-ep-pills">
-                    {#if ep.owned}
-                      <span class="status-pill ok">In Library</span>
-                    {:else if ep.aired}
-                      <span class="status-pill muted">Not in Library</span>
-                    {:else}
-                      <span class="status-pill info">Upcoming</span>
-                    {/if}
-                    {#if ep.air_date}
-                      <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
-                    {/if}
-                    {#if ep.height}
-                      <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
-                    {/if}
-                    {#if ep.hdr}<span class="status-pill warn">HDR</span>{/if}
-                    {#if ep.audio_channels && ep.audio_channels >= 6}
-                      <span class="status-pill ok">5.1</span>
-                    {/if}
-                    {#if ep.duration_sec}
-                      <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
-                    {/if}
+                    <span class="status-pill info">Upcoming</span>
+                    <span class="status-pill muted">{selectedSeason.air_date ? formatAirDate(selectedSeason.air_date) : 'TBA'}</span>
                   </div>
-                </button>
-              {/each}
+                </div>
+              {:else}
+                {#each selectedSeason.episodes as ep (ep.episode_number)}
+                  {@const epArt = ep.still_url || selectedSeason.poster_url || details?.backdrop_url || item.backdrop_url || item.poster_url || ''}
+                  <button
+                    type="button"
+                    class="exp-ep-row"
+                    data-tv-focusable
+                    onfocus={() => {
+                      focusedEpisodeOverview = ep.overview || '';
+                    }}
+                    onmouseenter={() => {
+                      if (ep.overview) focusedEpisodeOverview = ep.overview;
+                    }}
+                    onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
+                  >
+                    <div class="exp-ep-thumb">
+                      {#if epArt}
+                        <img
+                          use:cachedImg={tmdbImageUrl(epArt, 'w342', tvToken)}
+                          alt={ep.name || `Episode ${ep.episode_number}`}
+                          decoding="async"
+                        />
+                      {:else}
+                        <div class="exp-ep-thumb-fb">E{ep.episode_number}</div>
+                      {/if}
+                    </div>
+                    <div class="exp-ep-body">
+                      <div class="exp-ep-title" title={`Episode ${ep.episode_number}${ep.name && ep.name !== `Episode ${ep.episode_number}` ? ` — ${ep.name}` : ''}`}>
+                        <strong>Episode {ep.episode_number}</strong>
+                        {#if ep.name && ep.name !== `Episode ${ep.episode_number}`}
+                          <span>{ep.name}</span>
+                        {/if}
+                      </div>
+                      {#if ep.overview}
+                        <p class="exp-ep-desc" title={ep.overview}>{ep.overview}</p>
+                      {/if}
+                      <div class="exp-ep-pills">
+                        {#if ep.owned}
+                          <span class="status-pill ok">In Library</span>
+                        {:else if ep.aired}
+                          <span class="status-pill muted">Not in Library</span>
+                        {:else}
+                          <span class="status-pill info">Upcoming</span>
+                        {/if}
+                        <span class="status-pill muted">{ep.air_date ? formatAirDate(ep.air_date) : 'TBA'}</span>
+                        {#if ep.height}
+                          <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
+                        {/if}
+                        {#if ep.hdr}<span class="status-pill warn">HDR</span>{/if}
+                        {#if ep.audio_channels && ep.audio_channels >= 6}
+                          <span class="status-pill ok">5.1</span>
+                        {/if}
+                        {#if ep.duration_sec}
+                          <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
+                        {/if}
+                      </div>
+                    </div>
+                  </button>
+                {/each}
+              {/if}
             </div>
           {/if}
 
@@ -2569,7 +2601,6 @@
     display: inline-flex;
     align-items: center;
     gap: 0.45rem;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-btn-primary {
@@ -2591,8 +2622,7 @@
   .exp-btn:active,
   .exp-eye-btn:active,
   .exp-eye-opt:active {
-    filter: brightness(1.35);
-    transform: scale(0.95);
+    opacity: 0.78;
   }
 
   .exp-icon-btn {
@@ -2650,7 +2680,6 @@
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-eye-btn.active {
@@ -2691,7 +2720,6 @@
     gap: 0.3rem;
     min-width: 38px;
     min-height: 36px;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .exp-eye-opt-accent {
@@ -2733,11 +2761,11 @@
   .exp-eye-btn:focus-visible,
   .exp-eye-opt:focus,
   .exp-eye-opt:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .exp-season-tile:focus,
@@ -2748,10 +2776,10 @@
   .exp-cast-card:focus-visible,
   .exp-similar-card:focus,
   .exp-similar-card:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 1px;
     border-color: var(--tv-accent, #7c3aed);
-    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 28%, #05070d);
-    box-shadow: 0 0 0 2px var(--tv-accent, #7c3aed);
+    background: var(--tv-accent-soft, #1e1b4b);
   }
 
   .launch-splash-overlay {
@@ -2875,14 +2903,49 @@
     color: #f8fafc;
     border: 2px solid var(--tv-card-border, #1e293b);
     border-radius: 10px;
-    padding: 0.6rem 0.85rem;
+    padding: 0.5rem 0.7rem;
     display: flex;
-    flex-direction: column;
-    gap: 0.3rem;
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 0.75rem;
     text-align: left;
     font: inherit;
     font-size: 0.84rem;
     cursor: pointer;
+  }
+
+  .exp-ep-thumb {
+    flex: 0 0 132px;
+    width: 132px;
+    aspect-ratio: 16 / 9;
+    border-radius: 7px;
+    overflow: hidden;
+    background: #050812;
+  }
+
+  .exp-ep-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .exp-ep-thumb-fb {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    font-weight: 700;
+    font-size: 0.85rem;
+    color: #94a3b8;
+  }
+
+  .exp-ep-body {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
   }
 
   .exp-ep-title {

@@ -79,6 +79,7 @@ export interface DiscoverItem {
   vote_average: number;
   local_status: 'in_library' | 'downloading' | 'monitored' | 'not_in_library';
   local_detail?: string;
+  library_item_id?: string;
 }
 
 export interface DiscoverResult {
@@ -129,6 +130,30 @@ export interface UserUIPrefs {
   trailer_delay_sec: number;
   grid_columns: number;
   theme_id?: string;
+  prompt_viewer_on_play?: boolean;
+}
+
+export interface HouseholdViewer {
+  id: string;
+  name: string;
+  avatar_color: string;
+  max_rating: string;
+  sort_order: number;
+  watch_count?: number;
+}
+
+export interface ForYouSection {
+  id: string;
+  title: string;
+  items: DiscoverItem[];
+}
+
+export interface ForYouResponse {
+  viewer: HouseholdViewer;
+  context_label: string;
+  holiday_label?: string;
+  sections: ForYouSection[];
+  generated_at?: string;
 }
 
 export function detectUISurface(tvToken = ''): UISurface {
@@ -875,7 +900,8 @@ class MediaStore {
     autoplay_trailers: true,
     trailer_delay_sec: 5,
     grid_columns: 6,
-    theme_id: 'midnight'
+    theme_id: 'midnight',
+    prompt_viewer_on_play: false
   });
 
   private hub: StreamHub | null = null;
@@ -893,7 +919,8 @@ class MediaStore {
             autoplay_trailers: parsed.autoplay_trailers ?? true,
             trailer_delay_sec: Math.min(30, Math.max(1, Number(parsed.trailer_delay_sec) || 5)),
             grid_columns: Math.min(8, Math.max(4, Number(parsed.grid_columns) || (surf === 'mobile' ? 4 : 6))),
-            theme_id: parsed.theme_id || 'midnight'
+            theme_id: parsed.theme_id || 'midnight',
+            prompt_viewer_on_play: parsed.prompt_viewer_on_play ?? (surf === 'tv')
           };
         } else {
           this.uiPrefs = {
@@ -901,7 +928,8 @@ class MediaStore {
             autoplay_trailers: true,
             trailer_delay_sec: 5,
             grid_columns: surf === 'mobile' ? 4 : 6,
-            theme_id: 'midnight'
+            theme_id: 'midnight',
+            prompt_viewer_on_play: surf === 'tv'
           };
         }
       } catch {
@@ -962,7 +990,8 @@ class MediaStore {
         autoplay_trailers: data.autoplay_trailers ?? true,
         trailer_delay_sec: Math.min(30, Math.max(1, Number(data.trailer_delay_sec) || 5)),
         grid_columns: Math.min(8, Math.max(4, Number(data.grid_columns) || (surf === 'mobile' ? 4 : 6))),
-        theme_id: data.theme_id || this.uiPrefs.theme_id || 'midnight'
+        theme_id: data.theme_id || this.uiPrefs.theme_id || 'midnight',
+        prompt_viewer_on_play: data.prompt_viewer_on_play ?? (surf === 'tv')
       };
       if (typeof window !== 'undefined') {
         window.localStorage.setItem(`media.ui.prefs.${surf}`, JSON.stringify(this.uiPrefs));
@@ -980,7 +1009,8 @@ class MediaStore {
       autoplay_trailers: patch.autoplay_trailers ?? this.uiPrefs.autoplay_trailers,
       trailer_delay_sec: Math.min(30, Math.max(1, Number(patch.trailer_delay_sec ?? this.uiPrefs.trailer_delay_sec) || 5)),
       grid_columns: Math.min(8, Math.max(4, Number(patch.grid_columns ?? this.uiPrefs.grid_columns) || 6)),
-      theme_id: patch.theme_id ?? this.uiPrefs.theme_id ?? 'midnight'
+      theme_id: patch.theme_id ?? this.uiPrefs.theme_id ?? 'midnight',
+      prompt_viewer_on_play: patch.prompt_viewer_on_play ?? this.uiPrefs.prompt_viewer_on_play ?? (surf === 'tv')
     };
     this.uiPrefs = next;
     if (typeof window !== 'undefined') {
@@ -1174,6 +1204,7 @@ class DiscoverClientCache {
   private trailerStreams = new Map<string, CacheBox<TrailerStreamMeta>>();
   private persons = new Map<string, CacheBox<PersonCreditsResponse>>();
   private nzbReleases = new Map<string, CacheBox<InteractiveRelease[]>>();
+  private tvMonitors = new Map<number, CacheBox<unknown>>();
   private metaBox: CacheBox<DiscoverMetaResponse> | null = null;
 
   getMeta(): { data: DiscoverMetaResponse; stale: boolean } | null {
@@ -1266,11 +1297,27 @@ class DiscoverClientCache {
     this.nzbReleases.set(key, { data, fetchedAt: Date.now() });
   }
 
+  getTVMonitor<T>(tmdbId: number): { data: T; stale: boolean } | null {
+    const hit = this.tvMonitors.get(tmdbId);
+    if (!hit) return null;
+    const age = Date.now() - hit.fetchedAt;
+    if (age > 60 * 60 * 1000) {
+      this.tvMonitors.delete(tmdbId);
+      return null;
+    }
+    return { data: hit.data as T, stale: age > 10 * 60 * 1000 };
+  }
+
+  setTVMonitor(tmdbId: number, data: unknown): void {
+    this.tvMonitors.set(tmdbId, { data, fetchedAt: Date.now() });
+  }
+
   clear(): void {
     this.results.clear();
     this.details.clear();
     this.trailers.clear();
     this.trailerStreams.clear();
+    this.tvMonitors.clear();
     this.persons.clear();
     this.nzbReleases.clear();
     this.metaBox = null;

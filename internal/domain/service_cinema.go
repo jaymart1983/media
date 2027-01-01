@@ -44,6 +44,14 @@ func (s *Service) registerCinemaRoutes(
 	mux.Handle("GET /api/ui-prefs", reqCinemaAuth(s.handleGetUIPrefs))
 	mux.Handle("PUT /api/ui-prefs", reqCinemaAuth(s.handlePutUIPrefs))
 
+	// Household Viewer Profiles ("Who's Watching?") & Contextual "For You" Recommendations
+	mux.Handle("GET /api/viewers", reqCinemaAuth(s.handleListHouseholdViewers))
+	mux.Handle("POST /api/viewers", reqAdmin(s.handleCreateHouseholdViewer))
+	mux.Handle("PUT /api/viewers/{id}", reqAdmin(s.handleUpdateHouseholdViewer))
+	mux.Handle("DELETE /api/viewers/{id}", reqAdmin(s.handleDeleteHouseholdViewer))
+	mux.Handle("POST /api/viewers/watch-event", reqCinemaAuth(s.handleRecordViewerWatchEvent))
+	mux.Handle("GET /api/for-you", reqCinemaAuth(s.handleForYou))
+
 	// Watchlist / My List (Smart Add-to-List + Auto-Download)
 	mux.Handle("GET /api/watchlist", reqCinemaAuth(s.handleListWatchlist))
 	mux.Handle("POST /api/watchlist", reqCinemaAuth(s.handleAddWatchlist))
@@ -705,16 +713,20 @@ func surfaceFromReq(r *http.Request, explicit string) string {
 
 func defaultSurfaceUIPrefs(uid, surf string) *UserUIPrefs {
 	cols := 6
+	promptViewer := false
 	if surf == "mobile" {
 		cols = 4
+	} else if surf == "tv" {
+		promptViewer = true
 	}
 	return &UserUIPrefs{
-		UserID:           uid,
-		Surface:          surf,
-		AutoplayTrailers: true,
-		TrailerDelaySec:  5,
-		GridColumns:      cols,
-		ThemeID:          "midnight",
+		UserID:             uid,
+		Surface:            surf,
+		AutoplayTrailers:   true,
+		TrailerDelaySec:    5,
+		GridColumns:        cols,
+		ThemeID:            "midnight",
+		PromptViewerOnPlay: promptViewer,
 	}
 }
 
@@ -730,11 +742,12 @@ func (s *Service) handleGetUIPrefs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Surface          string `json:"surface"`
-		AutoplayTrailers *bool  `json:"autoplay_trailers"`
-		TrailerDelaySec  *int   `json:"trailer_delay_sec"`
-		GridColumns      *int   `json:"grid_columns"`
-		ThemeID          string `json:"theme_id"`
+		Surface            string `json:"surface"`
+		AutoplayTrailers   *bool  `json:"autoplay_trailers"`
+		TrailerDelaySec    *int   `json:"trailer_delay_sec"`
+		GridColumns        *int   `json:"grid_columns"`
+		ThemeID            string `json:"theme_id"`
+		PromptViewerOnPlay *bool  `json:"prompt_viewer_on_play"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid UI prefs payload")
@@ -772,6 +785,9 @@ func (s *Service) handlePutUIPrefs(w http.ResponseWriter, r *http.Request) {
 	}
 	if t := strings.TrimSpace(in.ThemeID); t != "" && len(t) <= 40 {
 		cur.ThemeID = t
+	}
+	if in.PromptViewerOnPlay != nil {
+		cur.PromptViewerOnPlay = *in.PromptViewerOnPlay
 	}
 	if err := s.store.UpsertUserUIPrefs(r.Context(), cur); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

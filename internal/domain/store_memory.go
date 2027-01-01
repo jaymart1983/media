@@ -39,6 +39,8 @@ type MemoryStore struct {
 	blocklist       map[string]ReleaseBlocklistEntry
 	usenetJobs      map[string]usenet.Job
 	monitoredSeries map[int]MonitoredSeries
+	viewers         map[string]HouseholdViewer
+	viewerEvents    []ViewerWatchEvent
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.

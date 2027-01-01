@@ -95,6 +95,7 @@ type DiscoverItem struct {
 	GenreIDs      []int    `json:"genre_ids,omitempty"`
 	LocalStatus   string   `json:"local_status"` // in_library | downloading | monitored | not_in_library
 	LocalDetail   string   `json:"local_detail,omitempty"`
+	LibraryItemID string   `json:"library_item_id,omitempty"`
 	ProviderNames []string `json:"provider_names,omitempty"`
 }
 
@@ -765,13 +766,62 @@ type LibraryScanStatus struct {
 
 // UserUIPrefs stores persisted Cinema UI preferences scoped per surface (web, mobile, tv).
 type UserUIPrefs struct {
-	UserID           string    `json:"user_id,omitempty"`
-	Surface          string    `json:"surface,omitempty"`
-	AutoplayTrailers bool      `json:"autoplay_trailers"`
-	TrailerDelaySec  int       `json:"trailer_delay_sec"`
-	GridColumns      int       `json:"grid_columns"`
-	ThemeID          string    `json:"theme_id,omitempty"`
-	UpdatedAt        time.Time `json:"updated_at,omitempty"`
+	UserID             string    `json:"user_id,omitempty"`
+	Surface            string    `json:"surface,omitempty"`
+	AutoplayTrailers   bool      `json:"autoplay_trailers"`
+	TrailerDelaySec    int       `json:"trailer_delay_sec"`
+	GridColumns        int       `json:"grid_columns"`
+	ThemeID            string    `json:"theme_id,omitempty"`
+	PromptViewerOnPlay bool      `json:"prompt_viewer_on_play"`
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+}
+
+// HouseholdViewer is an admin-managed viewer profile (e.g. Family, Adults, Emily, Jason, Hayden)
+// used by "Who's Watching?" and the "For You" recommendation tab.
+type HouseholdViewer struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	AvatarColor string    `json:"avatar_color"`
+	MaxRating   string    `json:"max_rating"`
+	SortOrder   int       `json:"sort_order"`
+	WatchCount  int       `json:"watch_count,omitempty"`
+	CreatedAt   time.Time `json:"created_at,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+}
+
+// ViewerWatchEvent records who watched what and when (day of week, hour of day, date)
+// to power seasonal, time-aware, and taste-aware "For You" picks.
+type ViewerWatchEvent struct {
+	ID            string    `json:"id"`
+	ViewerID      string    `json:"viewer_id"`
+	TMDBID        int       `json:"tmdb_id"`
+	MediaType     string    `json:"media_type"`
+	LibraryItemID string    `json:"library_item_id,omitempty"`
+	Title         string    `json:"title"`
+	Genres        []string  `json:"genres,omitempty"`
+	SeasonNumber  int       `json:"season_number,omitempty"`
+	EpisodeNumber int       `json:"episode_number,omitempty"`
+	Source        string    `json:"source,omitempty"`
+	DayOfWeek     int       `json:"day_of_week"`
+	HourOfDay     int       `json:"hour_of_day"`
+	Completed     bool      `json:"completed"`
+	WatchedAt     time.Time `json:"watched_at"`
+}
+
+// ForYouSection is a curated recommendation shelf on the "For You" tab.
+type ForYouSection struct {
+	ID    string         `json:"id"`
+	Title string         `json:"title"`
+	Items []DiscoverItem `json:"items"`
+}
+
+// ForYouResponse is returned by GET /api/for-you.
+type ForYouResponse struct {
+	Viewer       HouseholdViewer `json:"viewer"`
+	ContextLabel string          `json:"context_label"`
+	HolidayLabel string          `json:"holiday_label,omitempty"`
+	Sections     []ForYouSection `json:"sections"`
+	GeneratedAt  time.Time       `json:"generated_at"`
 }
 
 // NormalizeUISurface returns a canonical UI profile surface ("web", "mobile", or "tv").

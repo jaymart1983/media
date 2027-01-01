@@ -131,6 +131,15 @@ type Store interface {
 	GetUserSurfaceUIPrefs(ctx context.Context, userID, surface string) (*UserUIPrefs, error)
 	UpsertUserUIPrefs(ctx context.Context, prefs *UserUIPrefs) error
 
+	// Phase 7: Household Viewer Profiles & Contextual "For You" Watch Events
+	ListHouseholdViewers(ctx context.Context) ([]HouseholdViewer, error)
+	GetHouseholdViewer(ctx context.Context, id string) (*HouseholdViewer, error)
+	CreateHouseholdViewer(ctx context.Context, v *HouseholdViewer) error
+	UpdateHouseholdViewer(ctx context.Context, v *HouseholdViewer) error
+	DeleteHouseholdViewer(ctx context.Context, id string) error
+	RecordViewerWatchEvent(ctx context.Context, ev *ViewerWatchEvent) error
+	ListViewerWatchEvents(ctx context.Context, viewerID string, limit int) ([]ViewerWatchEvent, error)
+
 	// Phase 6: Native Go Usenet Engine, Quality Profiles, Blocklist & TV Monitoring
 	ListUsenetServers(ctx context.Context) ([]UsenetServerRecord, error)
 	UpsertUsenetServer(ctx context.Context, srv *UsenetServerRecord) error

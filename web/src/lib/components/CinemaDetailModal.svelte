@@ -149,7 +149,7 @@
 
   const activeHeading = $derived.by(() => {
     if (isTV && drillLevel === 'episode' && selectedEpisode) {
-      return `${showTitle} · S${pad2(selectedEpisode.season_number)}E${pad2(selectedEpisode.episode_number)}`;
+      return `${showTitle}: Season ${selectedEpisode.season_number} · Episode ${selectedEpisode.episode_number}`;
     }
     if (isTV && drillLevel === 'season' && selectedSeason) {
       return `${showTitle}: ${selectedSeason.name || `Season ${selectedSeason.season_number}`}`;
@@ -484,16 +484,33 @@
       tvSeasons = fallbackSeasonsFromGroup(target.show_group);
       return;
     }
-    tvSeasonsLoading = true;
+    type MonResp = {
+      monitor: { monitor_mode?: 'all' | 'future' | 'missing' | 'none' };
+      seasons: TVSeasonMonitorView[];
+    };
+    const cached = discoverCache.getTVMonitor<MonResp>(target.tmdb_id);
+    if (cached) {
+      tvMonitorMode = cached.data.monitor?.monitor_mode || 'none';
+      tvSeasons =
+        cached.data.seasons && cached.data.seasons.length > 0
+          ? cached.data.seasons
+          : fallbackSeasonsFromGroup(target.show_group);
+      tvSeasonsLoading = false;
+      if (!cached.stale) return;
+    } else {
+      const fb = fallbackSeasonsFromGroup(target.show_group);
+      if (fb.length > 0) tvSeasons = fb;
+      tvSeasonsLoading = fb.length === 0;
+    }
     try {
-      const res = await reqJSON<{
-        monitor: { monitor_mode?: 'all' | 'future' | 'missing' | 'none' };
-        seasons: TVSeasonMonitorView[];
-      }>(`/api/tv/${target.tmdb_id}/monitor`);
+      const res = await reqJSON<MonResp>(`/api/tv/${target.tmdb_id}/monitor`);
+      discoverCache.setTVMonitor(target.tmdb_id, res);
       tvMonitorMode = res.monitor?.monitor_mode || 'none';
       tvSeasons = res.seasons && res.seasons.length > 0 ? res.seasons : fallbackSeasonsFromGroup(target.show_group);
     } catch {
-      tvSeasons = fallbackSeasonsFromGroup(target.show_group);
+      if (tvSeasons.length === 0) {
+        tvSeasons = fallbackSeasonsFromGroup(target.show_group);
+      }
     } finally {
       tvSeasonsLoading = false;
     }
@@ -1285,53 +1302,74 @@
         <div style="font-size:0.84rem;color:#94a3b8;">Loading seasons…</div>
       {/if}
 
-      <!-- SEASON LEVEL: Borderless Horizontal Episode Rows in Order 1..N (Title + 2-line Description + Info Pills Row) -->
+      <!-- SEASON LEVEL: Borderless Horizontal Episode Rows in Order 1..N (Episode N + Cover Art + 2-line Description + Info Pills) -->
       {#if isTV && drillLevel === 'season' && selectedSeason}
         <div class="episodes-flow-list">
-          {#each selectedSeason.episodes as ep (`s${ep.season_number}e${ep.episode_number}`)}
-            {@const epHeading = `${ep.episode_number}. ${ep.name || `Episode ${ep.episode_number}`}`}
-            <button
-              type="button"
-              class="episode-flow-row"
-              data-tv-focusable
-              title={ep.overview ? `${epHeading} — ${ep.overview}` : epHeading}
-              onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
-            >
-              {#if ep.still_url}
+          {#if selectedSeason.episodes.length === 0}
+            <div class="episode-flow-row" style="cursor:default;">
+              {#if selectedSeason.poster_url || details?.backdrop_url}
                 <img
-                  src={tmdbImageUrl(ep.still_url, 'w342', tvToken)}
+                  src={tmdbImageUrl(selectedSeason.poster_url || details?.backdrop_url || '', 'w342', tvToken)}
                   alt=""
                   class="episode-flow-still"
                   loading="lazy"
                 />
               {/if}
               <div class="episode-flow-body">
-                <div class="episode-flow-title" title={epHeading}>{epHeading}</div>
-                {#if ep.overview}
-                  <p class="episode-flow-desc" title={ep.overview}>{ep.overview}</p>
-                {/if}
+                <div class="episode-flow-title">{selectedSeason.name || `Season ${selectedSeason.season_number}`}</div>
                 <div class="episode-flow-pills">
-                  {#if ep.owned}
-                    <span class="status-pill ok">In Library</span>
-                  {:else if ep.aired}
-                    <span class="status-pill muted">Not in Library</span>
-                  {:else if ep.air_date}
-                    <span class="status-pill info">Upcoming</span>
-                  {:else}
-                    <span class="status-pill muted">TBA</span>
-                  {/if}
-                  <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
-                  {#if ep.owned && ep.height}
-                    <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
-                  {/if}
-                  {#if ep.owned && ep.hdr}<span class="status-pill warn">HDR</span>{/if}
-                  {#if ep.owned && ep.audio_channels && ep.audio_channels >= 6}
-                    <span class="status-pill ok">5.1</span>
-                  {/if}
+                  <span class="status-pill info">Upcoming</span>
+                  <span class="status-pill muted">{selectedSeason.air_date ? formatAirDate(selectedSeason.air_date) : 'TBA'}</span>
                 </div>
               </div>
-            </button>
-          {/each}
+            </div>
+          {:else}
+            {#each selectedSeason.episodes as ep (`s${ep.season_number}e${ep.episode_number}`)}
+              {@const epHeading = ep.name && ep.name !== `Episode ${ep.episode_number}` ? `Episode ${ep.episode_number} — ${ep.name}` : `Episode ${ep.episode_number}`}
+              {@const epArt = ep.still_url || selectedSeason.poster_url || details?.backdrop_url || candidate.poster_url || ''}
+              <button
+                type="button"
+                class="episode-flow-row"
+                data-tv-focusable
+                title={ep.overview ? `${epHeading} — ${ep.overview}` : epHeading}
+                onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
+              >
+                {#if epArt}
+                  <img
+                    src={tmdbImageUrl(epArt, 'w342', tvToken)}
+                    alt=""
+                    class="episode-flow-still"
+                    loading="lazy"
+                  />
+                {/if}
+                <div class="episode-flow-body">
+                  <div class="episode-flow-title" title={epHeading}>{epHeading}</div>
+                  {#if ep.overview}
+                    <p class="episode-flow-desc" title={ep.overview}>{ep.overview}</p>
+                  {/if}
+                  <div class="episode-flow-pills">
+                    {#if ep.owned}
+                      <span class="status-pill ok">In Library</span>
+                    {:else if ep.aired}
+                      <span class="status-pill muted">Not in Library</span>
+                    {:else if ep.air_date}
+                      <span class="status-pill info">Upcoming</span>
+                    {:else}
+                      <span class="status-pill muted">TBA</span>
+                    {/if}
+                    <span class="status-pill muted">{formatAirDate(ep.air_date)}</span>
+                    {#if ep.owned && ep.height}
+                      <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
+                    {/if}
+                    {#if ep.owned && ep.hdr}<span class="status-pill warn">HDR</span>{/if}
+                    {#if ep.owned && ep.audio_channels && ep.audio_channels >= 6}
+                      <span class="status-pill ok">5.1</span>
+                    {/if}
+                  </div>
+                </div>
+              </button>
+            {/each}
+          {/if}
         </div>
       {/if}
 

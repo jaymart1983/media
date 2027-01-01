@@ -1196,22 +1196,20 @@
     font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .player-btn:hover,
   .player-btn:focus,
   .player-btn:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .player-btn:active {
-    filter: brightness(1.35);
-    transform: scale(0.95);
+    opacity: 0.78;
   }
 
   .player-btn-primary {

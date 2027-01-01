@@ -1,6 +1,7 @@
 <script lang="ts">
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
+  import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
   import {
     cachedImg,
     CINEMA_THEMES,
@@ -14,8 +15,10 @@
     type DiscoverItem,
     type DiscoverMetaResponse,
     type DiscoverResult,
+    type ForYouResponse,
     type Genre,
     type GenreLibraryRow,
+    type HouseholdViewer,
     type LibraryGenreStat,
     type PersonCreditsResponse,
     type PreviewCandidate,
@@ -100,7 +103,19 @@
     letter: string; // '' = All, '#' = 0-9, 'A'..'Z'
   }
 
-  type TVTab = 'search' | 'home' | 'tv' | 'movies' | 'discover';
+  type TVTab = 'search' | 'home' | 'tv' | 'movies' | 'discover' | 'for_you';
+
+  // Household Viewer Profiles ("Who's Watching?") & "For You" tab state
+  let householdViewers = $state<HouseholdViewer[]>([]);
+  let forYouViewer = $state<HouseholdViewer | null>(null);
+  let forYouFeed = $state<ForYouResponse | null>(null);
+  let forYouLoading = $state(false);
+  let whoPrompt = $state<
+    | null
+    | { kind: 'for_you' }
+    | { kind: 'play'; itemId: string; fromZero: boolean; cand: PreviewCandidate | null }
+    | { kind: 'stream'; target: StreamingLaunchTarget; cand: PreviewCandidate | null }
+  >(null);
 
   let tvToken = $state('');
   let paired = $state(false);
@@ -696,6 +711,11 @@
         discoverSections.find((s) => s.items.length > 0)?.items[0] ||
         discoverItems[0];
       if (firstDisc) setFocusedImmediate(fromDiscover(firstDisc));
+    } else if (tab === 'for_you') {
+      if (householdViewers.length > 0) {
+        whoPrompt = { kind: 'for_you' };
+        return;
+      }
     }
     queueMicrotask(() => {
       const firstTile =
@@ -982,6 +1002,103 @@
     };
   }
 
+  async function loadHouseholdViewers() {
+    try {
+      const res = await tvFetch<{ viewers: HouseholdViewer[] }>('/api/viewers');
+      householdViewers = res.viewers || [];
+    } catch {
+      householdViewers = [];
+    }
+  }
+
+  function recordTVWatchEvent(
+    viewer: HouseholdViewer,
+    source: 'local' | 'streaming_app',
+    itemId: string,
+    cand: PreviewCandidate | null,
+    titleFallback = ''
+  ) {
+    const now = new Date();
+    void tvFetch('/api/viewers/watch-event', {
+      method: 'POST',
+      body: JSON.stringify({
+        viewer_id: viewer.id,
+        tmdb_id: cand?.tmdb_id || 0,
+        media_type: cand?.media_type === 'tv' ? 'tv' : 'movie',
+        library_item_id: itemId,
+        title: cand?.title || titleFallback || 'Video',
+        genres: cand?.genres || [],
+        source,
+        day_of_week: now.getDay(),
+        hour_of_day: now.getHours()
+      })
+    }).catch(() => {});
+  }
+
+  async function loadForYouForViewer(viewer: HouseholdViewer, refresh = false) {
+    forYouViewer = viewer;
+    forYouLoading = true;
+    try {
+      const tzOffset = new Date().getTimezoneOffset();
+      const qs = new URLSearchParams({
+        viewer_id: viewer.id,
+        tz_offset: String(tzOffset)
+      });
+      if (refresh) qs.set('refresh', '1');
+      const res = await tvFetch<ForYouResponse>(`/api/for-you?${qs.toString()}`);
+      forYouFeed = res;
+      const first = res.sections?.find((s) => s.items.length > 0)?.items[0];
+      if (first && !navBarFocused) {
+        setFocusedImmediate(fromDiscover(first));
+      }
+      queueMicrotask(() => {
+        const tile = leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]');
+        if (tile) focusTVElement(tile);
+      });
+    } catch {
+      // keep previous feed if transient error
+    } finally {
+      forYouLoading = false;
+    }
+  }
+
+  function requestPlayWithViewerPrompt(itemId: string, fromZero = false, cand: PreviewCandidate | null = null) {
+    if (householdViewers.length > 0) {
+      whoPrompt = { kind: 'play', itemId, fromZero, cand: cand || expandedItem || focusedItem };
+      return;
+    }
+    playStartFromZero = fromZero;
+    playingItemId = itemId;
+  }
+
+  function requestStreamWithViewerPrompt(target: StreamingLaunchTarget) {
+    if (householdViewers.length > 0) {
+      whoPrompt = { kind: 'stream', target, cand: expandedItem || focusedItem };
+      return;
+    }
+    launchStreamingDeepLink(target);
+  }
+
+  function handleWhoViewerSelected(viewer: HouseholdViewer) {
+    const req = whoPrompt;
+    whoPrompt = null;
+    if (!req) return;
+    if (req.kind === 'for_you') {
+      void loadForYouForViewer(viewer, false);
+      return;
+    }
+    if (req.kind === 'play') {
+      recordTVWatchEvent(viewer, 'local', req.itemId, req.cand);
+      playStartFromZero = req.fromZero;
+      playingItemId = req.itemId;
+      return;
+    }
+    if (req.kind === 'stream') {
+      recordTVWatchEvent(viewer, 'streaming_app', '', req.cand, req.target.title);
+      launchStreamingDeepLink(req.target);
+    }
+  }
+
   function launchStreamingDeepLink(target: StreamingLaunchTarget) {
     const bridge = getTVBridge();
     if (bridge?.launchDeepLink) {
@@ -1005,6 +1122,7 @@
       backdrop_url: d.backdrop_url,
       vote_average: d.vote_average,
       local_status: d.local_status,
+      library_item_id: d.library_item_id || '',
       release_date: d.release_date
     };
   }
@@ -1792,6 +1910,7 @@
     if (tvPrefs.theme_id && CINEMA_THEMES.some((t) => t.id === tvPrefs.theme_id)) {
       themeId = tvPrefs.theme_id;
     }
+    void loadHouseholdViewers();
     await Promise.all([loadHomeAndLibrary(), loadDiscoverMeta()]);
     void loadDiscover();
   }
@@ -2032,6 +2151,10 @@
   // 3. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
   // 4. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
+    if (whoPrompt) {
+      whoPrompt = null;
+      return 'handled';
+    }
     if (allAppsOpen) {
       closeAllAppsModal();
       return 'handled';
@@ -2126,7 +2249,7 @@
 
   // 100% Deterministic Zone-Aware 10-foot D-pad Navigation
   function handleTVKeydown(e: KeyboardEvent) {
-    if (playingItemId) return;
+    if (playingItemId || whoPrompt) return;
 
     const activeEl = document.activeElement as HTMLElement | null;
     if (activeEl && activeEl.tagName === 'INPUT') {
@@ -2790,6 +2913,17 @@
         >
           Discover
         </button>
+        <button
+          type="button"
+          class="tv-nav-tab"
+          class:active={activeTab === 'for_you' && !actorFilter}
+          data-tv-focusable
+          data-tv-topbar
+          onfocus={() => switchTabOnNavFocus('for_you')}
+          onclick={() => activateTabAndFocusFirst('for_you')}
+        >
+          For You
+        </button>
       </nav>
 
       <div class="tv-topbar-actions">
@@ -3060,6 +3194,49 @@
           Auto-Play: {effectiveTrailerAutoPlay ? 'ON' : 'OFF'}
         </button>
       </div>
+    {:else if activeTab === 'for_you' && !actorFilter}
+      <div class="tv-subbar" role="toolbar" aria-label="For You controls">
+        <button
+          type="button"
+          class="tv-sub-btn"
+          class:active={Boolean(forYouViewer)}
+          data-tv-focusable
+          data-tv-subbar
+          onclick={() => {
+            if (householdViewers.length > 0) whoPrompt = { kind: 'for_you' };
+          }}
+        >
+          {forYouViewer ? `${forYouViewer.name} ▾` : "Who's Watching? ▾"}
+        </button>
+        {#if forYouFeed?.context_label}
+          <span class="tv-subbar-sep" aria-hidden="true"></span>
+          <span style="font-size:0.84rem;color:#cbd5e1;white-space:nowrap;">{forYouFeed.context_label}</span>
+        {/if}
+        {#if forYouViewer}
+          <button
+            type="button"
+            class="tv-sub-btn tv-sub-right"
+            aria-label="Refresh picks"
+            title="Refresh picks"
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => forYouViewer && void loadForYouForViewer(forYouViewer, true)}
+          >
+            ↻
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="tv-sub-btn"
+          class:tv-sub-right={!forYouViewer}
+          class:active={effectiveTrailerAutoPlay}
+          data-tv-focusable
+          data-tv-subbar
+          onclick={toggleSessionTrailerAutoPlay}
+        >
+          Auto-Play: {effectiveTrailerAutoPlay ? 'ON' : 'OFF'}
+        </button>
+      </div>
     {/if}
 
     {#if readyToast}
@@ -3083,6 +3260,49 @@
             Dismiss
           </button>
         </div>
+      </div>
+    {:else if activeTab === 'for_you' && !actorFilter}
+      <div class="tv-subbar" role="toolbar" aria-label="For You controls">
+        <button
+          type="button"
+          class="tv-sub-btn"
+          class:active={Boolean(forYouViewer)}
+          data-tv-focusable
+          data-tv-subbar
+          onclick={() => {
+            if (householdViewers.length > 0) whoPrompt = { kind: 'for_you' };
+          }}
+        >
+          {forYouViewer ? `${forYouViewer.name} ▾` : "Who's Watching? ▾"}
+        </button>
+        {#if forYouFeed?.context_label}
+          <span class="tv-subbar-sep" aria-hidden="true"></span>
+          <span style="font-size:0.84rem;color:#cbd5e1;white-space:nowrap;">{forYouFeed.context_label}</span>
+        {/if}
+        {#if forYouViewer}
+          <button
+            type="button"
+            class="tv-sub-btn tv-sub-right"
+            aria-label="Refresh picks"
+            title="Refresh picks"
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => forYouViewer && void loadForYouForViewer(forYouViewer, true)}
+          >
+            ↻
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="tv-sub-btn"
+          class:tv-sub-right={!forYouViewer}
+          class:active={effectiveTrailerAutoPlay}
+          data-tv-focusable
+          data-tv-subbar
+          onclick={toggleSessionTrailerAutoPlay}
+        >
+          Auto-Play: {effectiveTrailerAutoPlay ? 'ON' : 'OFF'}
+        </button>
       </div>
     {/if}
 
@@ -3985,6 +4205,53 @@
                 {/if}
               {/each}
             {/if}
+          {:else if activeTab === 'for_you'}
+            {#if !forYouViewer}
+              <section class="tv-section" style="padding:1.25rem 0;">
+                <button
+                  type="button"
+                  class="tv-btn tv-btn-primary"
+                  data-tv-focusable
+                  onclick={() => {
+                    if (householdViewers.length > 0) whoPrompt = { kind: 'for_you' };
+                  }}
+                >
+                  Select Who's Watching
+                </button>
+              </section>
+            {:else if forYouLoading && !forYouFeed}
+              <p class="tv-empty">Loading picks for {forYouViewer.name}…</p>
+            {:else if forYouFeed && forYouFeed.sections.length > 0}
+              {#each forYouFeed.sections as sec (sec.id)}
+                {#if sec.items.length > 0}
+                  <section class="tv-section">
+                    <h2>{sec.title}</h2>
+                    <div class="cinema-grid">
+                      {#each sec.items as item (`fy-${sec.id}-${item.media_type}-${item.tmdb_id}`)}
+                        {@const cand = fromDiscover(item)}
+                        <button
+                          type="button"
+                          class="tv-card"
+                          class:selected={selectedKey === cand.key}
+                          data-tv-focusable
+                          onfocus={() => scheduleFocusedItem(cand)}
+                          onmouseenter={() => scheduleFocusedItem(cand)}
+                          onclick={(e) => openTileDetails(cand, e)}
+                        >
+                          <div class="tv-poster">
+                            {#if item.poster_url}
+                              <img use:cachedImg={tmdbImageUrl(item.poster_url, 'w185', tvToken)} alt={item.title} decoding="async" />
+                            {:else}
+                              <div class="tv-poster-fallback">{item.title}</div>
+                            {/if}
+                          </div>
+                        </button>
+                      {/each}
+                    </div>
+                  </section>
+                {/if}
+              {/each}
+            {/if}
           {/if}
         </div>
 
@@ -4014,11 +4281,10 @@
             expanded={Boolean(expandedItem)}
             paused={Boolean(playingItemId) || hidePreviewPane || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
             {installedApps}
-            onLaunchStreamingApp={launchStreamingDeepLink}
+            onLaunchStreamingApp={requestStreamWithViewerPrompt}
             onListChanged={() => void loadHomeAndLibrary()}
             onPlayItem={(id, fromZero = false) => {
-              playStartFromZero = fromZero;
-              playingItemId = id;
+              requestPlayWithViewerPrompt(id, fromZero, expandedItem || focusedItem);
             }}
             onWatch={(it, fromZero = false) => {
               const id =
@@ -4027,8 +4293,7 @@
                 it.show_group?.watch_progress?.library_item_id ||
                 it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
               if (id) {
-                playStartFromZero = fromZero;
-                playingItemId = id;
+                requestPlayWithViewerPrompt(id, fromZero, it);
               } else {
                 openTileDetails(it);
               }
@@ -4573,6 +4838,14 @@
   <div class="tv-exit-toast" role="status">Press Back again to exit</div>
 {/if}
 
+{#if whoPrompt && householdViewers.length > 0}
+  <WhosWatchingModal
+    viewers={householdViewers}
+    onSelect={handleWhoViewerSelected}
+    onCancel={() => (whoPrompt = null)}
+  />
+{/if}
+
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
@@ -4671,7 +4944,6 @@
     font-weight: 600;
     cursor: pointer;
     position: relative;
-    transition: background 110ms ease, box-shadow 110ms ease;
   }
 
   .tv-nav-tab.active {
@@ -4689,7 +4961,7 @@
     outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: inset 0 -3px 0 #ffffff, 0 0 16px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
+    box-shadow: inset 0 -3px 0 #ffffff;
   }
 
   .tv-topbar-actions {
@@ -4747,7 +5019,6 @@
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .tv-sub-btn:hover {
@@ -4759,7 +5030,6 @@
     background: #05070d;
     border-color: #ffffff;
     color: #ffffff;
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.4);
   }
 
   .tv-sub-dropdown {
@@ -4778,11 +5048,11 @@
 
   .tv-sub-btn:focus,
   .tv-sub-btn:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 16px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .tv-sub-btn:active,
@@ -4791,8 +5061,7 @@
   .tv-theme-btn:active,
   .tv-alpha-btn:active,
   .tv-inline-opt:active {
-    filter: brightness(1.35);
-    transform: scale(0.95);
+    opacity: 0.78;
   }
 
   .tv-dropdown-grid {
@@ -4847,7 +5116,6 @@
     font-weight: 600;
     cursor: pointer;
     text-align: left;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .tv-theme-btn.active {
@@ -4857,11 +5125,11 @@
 
   .tv-theme-btn:focus,
   .tv-theme-btn:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 16px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .tv-theme-swatch {
@@ -4882,7 +5150,6 @@
     font-size: 0.92rem;
     font-weight: 600;
     cursor: pointer;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .tv-chip {
@@ -4895,7 +5162,6 @@
     font-size: 0.85rem;
     font-weight: 600;
     cursor: pointer;
-    transition: background 110ms ease, border-color 110ms ease, box-shadow 110ms ease, transform 90ms ease;
   }
 
   .tv-chip.active,
@@ -4909,18 +5175,18 @@
   .tv-btn:focus-visible,
   .tv-chip:focus,
   .tv-chip:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     background: var(--tv-accent, #7c3aed);
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .tv-card:focus,
   .tv-card:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 1px;
     border-color: var(--tv-accent, #7c3aed);
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .tv-main {
@@ -5353,11 +5619,11 @@
   .tv-app-tile:hover,
   .tv-app-tile:focus,
   .tv-app-tile:focus-visible {
-    outline: none;
+    outline: 3px solid var(--tv-accent, #7c3aed);
+    outline-offset: 2px;
     border-color: var(--tv-accent, #7c3aed);
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
-    box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
   }
 
   .tv-app-icon-wrap {

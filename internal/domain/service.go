@@ -229,6 +229,7 @@ func (s *Service) Start(ctx context.Context) {
 				if s.discoverCache != nil {
 					s.discoverCache.Prewarm(jobCtx)
 				}
+				s.prewarmLibraryTVSeasons(jobCtx)
 				return nil
 			},
 		})
