@@ -608,6 +608,27 @@ export interface ContinueWatchingItem {
   progress_pct: number;
 }
 
+export interface ExternalWatchProgress {
+  id: string;
+  user_id: string;
+  package_name: string;
+  app_name: string;
+  content_key: string;
+  title: string;
+  subtitle?: string;
+  media_type: 'movie' | 'tv' | 'video' | string;
+  tmdb_id?: number;
+  artwork_url?: string;
+  deep_link_url?: string;
+  web_url?: string;
+  position_sec: number;
+  duration_sec: number;
+  progress_pct: number;
+  completed: boolean;
+  source: string;
+  updated_at: string;
+}
+
 export interface PlaybackButtonState {
   mode: 'play' | 'resume' | 'watch_again';
   label: string;

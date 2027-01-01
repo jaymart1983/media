@@ -270,6 +270,11 @@ func (s *Service) Register(mux *http.ServeMux, mcpSrv *mcp.Server) {
 	mux.Handle("DELETE /api/flows/{id}", reqAdmin(s.handleDeleteMediaFlow))
 	mux.Handle("POST /api/flows/{id}/reset", reqAdmin(s.handleResetMediaFlow))
 	mux.Handle("POST /api/flows/{id}/simulate", reqAuth(s.handleSimulateMediaFlow))
+
+	// Cross-App Continue Watching (Android TV MediaSession + WatchNext)
+	mux.Handle("GET /api/continue-watching/external", s.requireMediaOrTVAuth(s.handleListExternalContinueWatching))
+	mux.Handle("POST /api/continue-watching/external", s.requireMediaOrTVAuth(s.handleUpsertExternalContinueWatching))
+	mux.Handle("DELETE /api/continue-watching/external/{id}", s.requireMediaOrTVAuth(s.handleDeleteExternalContinueWatching))
 	mux.Handle("GET /api/requests", reqAuth(s.handleListRequests))
 	mux.Handle("POST /api/requests", reqAuth(s.handleCreateRequest))
 

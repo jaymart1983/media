@@ -15,6 +15,7 @@
     type DiscoverItem,
     type DiscoverMetaResponse,
     type DiscoverResult,
+    type ExternalWatchProgress,
     type ForYouResponse,
     type Genre,
     type GenreLibraryRow,
@@ -56,7 +57,40 @@
     openDeviceSettings?: (section?: string) => boolean | void;
     openAndroidSettings?: () => void;
     isDefaultLauncher?: () => boolean;
+    isWatchTrackerEnabled?: () => boolean;
+    openNotificationListenerSettings?: () => boolean;
+    isRemoteRemapperEnabled?: () => boolean;
+    openAccessibilitySettings?: () => boolean;
+    getRemoteButtonMappings?: () => string;
+    setRemoteButtonMapping?: (keyCode: number, action: string, label: string) => string;
+    removeRemoteButtonMapping?: (keyCode: number) => string;
+    startRemoteKeyCapture?: () => boolean;
+    cancelRemoteKeyCapture?: () => void;
   }
+
+  interface RemoteButtonMapping {
+    key_code: number;
+    action: string;
+    label: string;
+  }
+
+  const REMOTE_ACTION_OPTIONS: { action: string; label: string }[] = [
+    { action: 'tab:home', label: 'Home' },
+    { action: 'tab:for_you', label: 'For You' },
+    { action: 'tab:discover', label: 'Discover (All)' },
+    { action: 'discover:8', label: 'Discover: Netflix' },
+    { action: 'discover:337', label: 'Discover: Disney+' },
+    { action: 'discover:9', label: 'Discover: Prime Video' },
+    { action: 'discover:15', label: 'Discover: Hulu' },
+    { action: 'discover:1899', label: 'Discover: Max' },
+    { action: 'discover:520', label: 'Discover: Discovery+' },
+    { action: 'discover:350', label: 'Discover: Apple TV+' },
+    { action: 'discover:386', label: 'Discover: Peacock' },
+    { action: 'discover:531', label: 'Discover: Paramount+' },
+    { action: 'tab:movies', label: 'Movies' },
+    { action: 'tab:tv', label: 'TV Shows' },
+    { action: 'tab:search', label: 'Search' }
+  ];
 
   function getTVBridge(): MediaTVBridgeAPI | undefined {
     if (typeof window === 'undefined') return undefined;
@@ -133,6 +167,12 @@
   // Active 4-tab 10-foot Cinema UI state (ZERO admin controls, ZERO brand logo clutter)
   let activeTab = $state<TVTab>('home');
   let continueWatching = $state<ContinueWatchingItem[]>([]);
+  let externalContinueWatching = $state<ExternalWatchProgress[]>([]);
+  let watchTrackerEnabled = $state(false);
+  let remoteRemapperEnabled = $state(false);
+  let remoteMappings = $state<RemoteButtonMapping[]>([]);
+  let capturingRemoteKey = $state(false);
+  let capturedRemoteKey = $state<{ keyCode: number; label: string } | null>(null);
   let myListItems = $state<WatchlistItem[]>([]);
   let popularUnwatched = $state<CinemaLibraryItem[]>([]);
   let popularDiscover = $state<DiscoverItem[]>([]);
@@ -1730,6 +1770,7 @@
       const [homeRes, libRes] = await Promise.all([
         tvFetch<{
           continue_watching: ContinueWatchingItem[];
+          external_continue_watching?: ExternalWatchProgress[];
           popular_unwatched?: CinemaLibraryItem[];
           popular_discover?: DiscoverItem[];
           top_rated?: CinemaLibraryItem[];
@@ -1740,6 +1781,7 @@
         tvFetch<{ movies: CinemaLibraryItem[]; shows: TVShowGroup[] }>('/api/library')
       ]);
       continueWatching = homeRes.continue_watching || [];
+      externalContinueWatching = homeRes.external_continue_watching || [];
       popularUnwatched = homeRes.popular_unwatched || [];
       popularDiscover = homeRes.popular_discover || [];
       topRated = homeRes.top_rated || [];
@@ -2906,13 +2948,100 @@
     });
   }
 
+  function refreshNativeServiceStatus() {
+    const bridge = getTVBridge();
+    watchTrackerEnabled = Boolean(bridge?.isWatchTrackerEnabled?.());
+    remoteRemapperEnabled = Boolean(bridge?.isRemoteRemapperEnabled?.());
+    try {
+      const raw = bridge?.getRemoteButtonMappings?.() || '[]';
+      const parsed = JSON.parse(raw) as RemoteButtonMapping[];
+      remoteMappings = Array.isArray(parsed) ? parsed : [];
+    } catch {
+      remoteMappings = [];
+    }
+  }
+
+  function handleRemoteAction(action: string) {
+    const clean = (action || '').trim();
+    if (!clean) return;
+    allAppsOpen = false;
+    settingsOpen = false;
+    moreGenresOpen = false;
+    platformDropdownOpen = false;
+    libGenreModalOpen = false;
+    libSortModalOpen = false;
+    expandedItem = null;
+    actorFilter = null;
+    playingItemId = null;
+
+    if (clean.startsWith('discover:')) {
+      const pid = Number(clean.slice('discover:'.length)) || 0;
+      activeTab = 'discover';
+      activeDiscoverSection = null;
+      discoverKind = 'all';
+      discoverRelease = 'current';
+      discoverGenre = 0;
+      discoverProvider = pid;
+      navBarFocused = false;
+      appRowFocused = false;
+      void loadDiscover().then(() => {
+        queueMicrotask(() => {
+          const first = leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]');
+          if (first) focusTVElement(first);
+        });
+      });
+      return;
+    }
+
+    if (clean.startsWith('tab:')) {
+      const t = clean.slice('tab:'.length) as TVTab;
+      if (t === 'home' || t === 'tv' || t === 'movies' || t === 'discover' || t === 'for_you' || t === 'search') {
+        if (t === 'discover') {
+          discoverProvider = 0;
+        }
+        activateTabAndFocusFirst(t);
+      }
+    }
+  }
+
+  function resumeExternalContinueWatching(ext: ExternalWatchProgress) {
+    const bridge = getTVBridge();
+    if (bridge?.launchDeepLink) {
+      bridge.launchDeepLink(ext.package_name, ext.deep_link_url || '', ext.web_url || '', ext.title);
+      return;
+    }
+    if (bridge?.launchApp && ext.package_name) {
+      bridge.launchApp(ext.package_name);
+      return;
+    }
+    if (ext.web_url) {
+      window.open(ext.web_url, '_blank', 'noopener,noreferrer');
+    }
+  }
+
+  function remoteActionLabel(action: string): string {
+    return REMOTE_ACTION_OPTIONS.find((o) => o.action === action)?.label || action;
+  }
+
   $effect(() => {
     const win = window as unknown as {
       MediaTVHandleBack?: () => 'handled' | 'exit';
       MediaTVOnHomePressed?: () => void;
       MediaTVOnPlayerClosed?: (payload?: Partial<WatchProgress>) => void;
+      MediaTVHandleRemoteAction?: (action: string) => void;
+      MediaTVOnRemoteKeyCaptured?: (keyCode: number, label: string) => void;
     };
     win.MediaTVHandleBack = handleSmartTVBack;
+    win.MediaTVHandleRemoteAction = handleRemoteAction;
+    win.MediaTVOnRemoteKeyCaptured = (keyCode: number, label: string) => {
+      capturingRemoteKey = false;
+      capturedRemoteKey = { keyCode, label };
+    };
+    const onPreloadError = () => {
+      window.location.reload();
+    };
+    window.addEventListener('vite:preloadError', onPreloadError);
+    refreshNativeServiceStatus();
     win.MediaTVOnPlayerClosed = (payload?: Partial<WatchProgress>) => {
       if (payload?.library_item_id) {
         const wp: WatchProgress = {
@@ -2951,11 +3080,14 @@
     };
     const onVisRefresh = () => {
       if (!document.hidden && paired) {
+        refreshNativeServiceStatus();
         void refreshLiveProgressList();
+        void loadHomeAndLibrary();
       }
     };
     const onWinFocus = () => {
       if (paired) {
+        refreshNativeServiceStatus();
         void refreshLiveProgressList();
       }
     };
@@ -3007,6 +3139,9 @@
       delete win.MediaTVHandleBack;
       delete win.MediaTVOnHomePressed;
       delete win.MediaTVOnPlayerClosed;
+      delete win.MediaTVHandleRemoteAction;
+      delete win.MediaTVOnRemoteKeyCaptured;
+      window.removeEventListener('vite:preloadError', onPreloadError);
       document.removeEventListener('visibilitychange', onVisRefresh);
       window.removeEventListener('focus', onWinFocus);
       window.removeEventListener('media:hidden-changed', onHiddenChanged);
@@ -3804,8 +3939,8 @@
               </section>
             {/if}
 
-            <!-- Row 1 (First Media Line on Home): Continue Watching -->
-            {#if continueWatching.length > 0}
+            <!-- Row 1 (First Media Line on Home): Continue Watching (Local Library + Cross-App Streaming) -->
+            {#if continueWatching.length > 0 || externalContinueWatching.length > 0}
               <section class="tv-section tv-home-row-section">
                 <h2>Continue Watching</h2>
                 <div class="tv-home-strip tv-poster-strip" data-tv-horiz-strip data-tv-home-row="continue_watching">
@@ -3828,6 +3963,42 @@
                         {:else}
                           <div class="tv-poster-fallback">{item.title}</div>
                         {/if}
+                        <div class="tv-progress-bar">
+                          <div style="width:{pct}%;"></div>
+                        </div>
+                      </div>
+                    </button>
+                  {/each}
+                  {#each externalContinueWatching as ext (`home-ext-${ext.id}`)}
+                    {@const pct = Math.min(100, Math.max(5, Math.round(ext.progress_pct || 0)))}
+                    <button
+                      type="button"
+                      class="tv-card tv-strip-card"
+                      data-tv-focusable
+                      title={`${ext.title} (${ext.app_name})`}
+                      onfocus={() => {
+                        appRowFocused = false;
+                        navBarFocused = false;
+                        setFocusedImmediate({
+                          key: `ext:${ext.id}`,
+                          media_type: ext.media_type === 'tv' ? 'tv' : 'movie',
+                          tmdb_id: ext.tmdb_id || 0,
+                          title: ext.title,
+                          overview: ext.subtitle ? `${ext.app_name} · ${ext.subtitle}` : `Continue on ${ext.app_name}`,
+                          poster_url: ext.artwork_url,
+                          backdrop_url: ext.artwork_url,
+                          local_status: 'not_in_library'
+                        });
+                      }}
+                      onclick={() => resumeExternalContinueWatching(ext)}
+                    >
+                      <div class="tv-poster">
+                        {#if ext.artwork_url}
+                          <img src={ext.artwork_url} alt={ext.title} decoding="async" />
+                        {:else}
+                          <div class="tv-poster-fallback">{ext.title}</div>
+                        {/if}
+                        <span class="tv-ext-app-badge">{ext.app_name}</span>
                         <div class="tv-progress-bar">
                           <div style="width:{pct}%;"></div>
                         </div>
@@ -4919,6 +5090,119 @@
 
       {#if hasDeviceSettings}
         <section class="tv-settings-group">
+          <h3>Cross-App Continue Watching</h3>
+          <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center;">
+            <span class="status-pill {watchTrackerEnabled ? 'ok' : 'warn'}">
+              {watchTrackerEnabled ? 'Active (YouTube, Netflix, Prime…)' : 'Notification Access Needed'}
+            </span>
+            <button
+              type="button"
+              class="tv-btn"
+              data-tv-focusable
+              onclick={() => getTVBridge()?.openNotificationListenerSettings?.()}
+            >
+              {watchTrackerEnabled ? 'Manage Access' : 'Enable Tracker'}
+            </button>
+          </div>
+        </section>
+
+        <section class="tv-settings-group">
+          <h3>Remote Button Remapper</h3>
+          <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center;">
+            <span class="status-pill {remoteRemapperEnabled ? 'ok' : 'warn'}">
+              {remoteRemapperEnabled ? 'Helper Active' : 'Accessibility Off'}
+            </span>
+            <button
+              type="button"
+              class="tv-btn"
+              data-tv-focusable
+              onclick={() => getTVBridge()?.openAccessibilitySettings?.()}
+            >
+              {remoteRemapperEnabled ? 'Accessibility' : 'Enable Helper'}
+            </button>
+            <button
+              type="button"
+              class="tv-btn tv-btn-primary"
+              data-tv-focusable
+              onclick={() => {
+                if (capturingRemoteKey) {
+                  capturingRemoteKey = false;
+                  getTVBridge()?.cancelRemoteKeyCapture?.();
+                } else {
+                  capturedRemoteKey = null;
+                  capturingRemoteKey = true;
+                  getTVBridge()?.startRemoteKeyCapture?.();
+                }
+              }}
+            >
+              {capturingRemoteKey ? 'Press Remote Button Now…' : '+ Capture Remote Button'}
+            </button>
+          </div>
+
+          {#if capturedRemoteKey}
+            <div style="display:flex;flex-direction:column;gap:0.45rem;padding-top:0.35rem;">
+              <strong style="font-size:0.86rem;color:#38bdf8;">
+                Captured: {capturedRemoteKey.label} — Pick action:
+              </strong>
+              <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                {#each REMOTE_ACTION_OPTIONS as opt (opt.action)}
+                  <button
+                    type="button"
+                    class="tv-chip"
+                    data-tv-focusable
+                    onclick={() => {
+                      if (!capturedRemoteKey) return;
+                      const updated = getTVBridge()?.setRemoteButtonMapping?.(
+                        capturedRemoteKey.keyCode,
+                        opt.action,
+                        capturedRemoteKey.label
+                      );
+                      if (updated) {
+                        try {
+                          remoteMappings = JSON.parse(updated) as RemoteButtonMapping[];
+                        } catch {
+                          // ignore
+                        }
+                      }
+                      capturedRemoteKey = null;
+                    }}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          {#if remoteMappings.length > 0}
+            <div style="display:flex;flex-direction:column;gap:0.4rem;padding-top:0.25rem;">
+              {#each remoteMappings as rm (rm.key_code)}
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;padding:0.4rem 0.65rem;border-radius:10px;background:#121622;font-size:0.82rem;">
+                  <span><strong>{rm.label}</strong> → {remoteActionLabel(rm.action)}</span>
+                  <button
+                    type="button"
+                    class="tv-chip"
+                    data-tv-focusable
+                    onclick={() => {
+                      const updated = getTVBridge()?.removeRemoteButtonMapping?.(rm.key_code);
+                      if (updated) {
+                        try {
+                          remoteMappings = JSON.parse(updated) as RemoteButtonMapping[];
+                        } catch {
+                          // ignore
+                        }
+                      }
+                    }}
+                  >
+                    ✕
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </section>
+
+        <section class="tv-settings-group">
           <h3>Device Settings (Android TV)</h3>
           <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
             <button type="button" class="tv-btn" data-tv-focusable onclick={() => openDeviceSettings('main')}>
@@ -5760,6 +6044,20 @@
   .tv-progress-bar > div {
     height: 100%;
     background: var(--tv-accent, #7c3aed);
+  }
+
+  .tv-ext-app-badge {
+    position: absolute;
+    left: 6px;
+    bottom: 9px;
+    padding: 0.12rem 0.42rem;
+    border-radius: 6px;
+    background: rgba(5, 8, 18, 0.88);
+    color: #f8fafc;
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    pointer-events: none;
   }
 
   .tv-dropdown-anchor {

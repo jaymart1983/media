@@ -556,9 +556,12 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	externalCW, _ := s.store.ListExternalWatchProgress(ctx, userIDFromReq(r), 16)
+
 	writeJSON(w, http.StatusOK, HomeOverview{
-		ContinueWatching:  continueWatching,
-		PopularUnwatched:  popularUnwatched,
+		ContinueWatching:         continueWatching,
+		ExternalContinueWatching: externalCW,
+		PopularUnwatched:         popularUnwatched,
 		PopularDiscover:   popularDiscover,
 		RecentMovies:      recentMovies,
 		RecentTV:          recentTV,

@@ -13,14 +13,19 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -54,6 +59,20 @@ class MainActivity : AppCompatActivity() {
 
     private var lastBackHandledMs: Long = 0L
     private var lastUnloadedBackMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var backLongPressFired = false
+    private var pendingRouteAction: String? = null
+    private var retryReloadCount = 0
+
+    private val backLongPressRunnable = Runnable {
+        backLongPressFired = true
+        if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
+            webView.evaluateJavascript(
+                "(function(){ if (typeof window.MediaTVOnHomePressed === 'function') window.MediaTVOnHomePressed(); })();",
+                null
+            )
+        }
+    }
 
     private val appsCacheLock = Any()
     @Volatile private var cachedAppsJson: String? = null
@@ -71,6 +90,9 @@ class MainActivity : AppCompatActivity() {
 
         configureWebView()
         registerBackNavigation()
+        intent?.getStringExtra(RemoteButtonService.EXTRA_ROUTE_ACTION)?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            pendingRouteAction = it
+        }
 
         connectButton.setOnClickListener {
             val normalized = normalizeServerUrl(serverUrlInput.text.toString())
@@ -231,6 +253,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        Thread {
+            AppWatchSessionService.syncFromWatchNext(applicationContext)
+        }.start()
         val closed = PlayerActivity.lastClosedProgress
         if (closed != null) {
             PlayerActivity.lastClosedProgress = null
@@ -252,12 +277,44 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val routeAction = intent.getStringExtra(RemoteButtonService.EXTRA_ROUTE_ACTION)?.trim().orEmpty()
+        if (routeAction.isNotEmpty()) {
+            dispatchRouteActionToWeb(routeAction)
+            return
+        }
         if (intent.hasCategory(Intent.CATEGORY_HOME) && ::webView.isInitialized && webView.visibility == View.VISIBLE) {
             webView.evaluateJavascript(
                 "(function(){ if (typeof window.MediaTVOnHomePressed === 'function') window.MediaTVOnHomePressed(); })();",
                 null
             )
         }
+    }
+
+    private fun dispatchRouteActionToWeb(action: String) {
+        val clean = action.trim()
+        if (clean.isEmpty()) return
+        pendingRouteAction = clean
+        if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
+            val quoted = JSONObject.quote(clean)
+            webView.evaluateJavascript(
+                "(function(){ if (typeof window.MediaTVHandleRemoteAction === 'function') { window.MediaTVHandleRemoteAction($quoted); return 'ok'; } return 'pending'; })();"
+            ) { res ->
+                if (res?.contains("ok") == true) {
+                    pendingRouteAction = null
+                }
+            }
+        }
+    }
+
+    private fun scheduleWebViewRecovery() {
+        val serverUrl = prefs.getString(KEY_SERVER_URL, null) ?: return
+        if (retryReloadCount >= 4) return
+        retryReloadCount++
+        mainHandler.postDelayed({
+            if (!isFinishing && ::webView.isInitialized && webView.visibility == View.VISIBLE) {
+                webView.loadUrl("$serverUrl/tv", mapOf("Cache-Control" to "no-cache"))
+            }
+        }, 1800L * retryReloadCount)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -280,6 +337,45 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): Boolean {
                 return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                retryReloadCount = 0
+                pendingRouteAction?.let { act ->
+                    mainHandler.postDelayed({ dispatchRouteActionToWeb(act) }, 250L)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    scheduleWebViewRecovery()
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                val code = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true && code >= 500) {
+                    scheduleWebViewRecovery()
+                }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                scheduleWebViewRecovery()
+                return true
             }
         }
         webView.addJavascriptInterface(MediaTVJsBridge(), "MediaTVBridge")
@@ -487,7 +583,9 @@ class MainActivity : AppCompatActivity() {
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if (event == null || event.repeatCount == 0) {
-                handleTVBackPress()
+                backLongPressFired = false
+                mainHandler.removeCallbacks(backLongPressRunnable)
+                mainHandler.postDelayed(backLongPressRunnable, 550L)
             }
             return true
         }
@@ -500,6 +598,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
+            mainHandler.removeCallbacks(backLongPressRunnable)
+            if (!backLongPressFired) {
+                handleTVBackPress()
+            }
+            backLongPressFired = false
             return true
         }
         return super.onKeyUp(keyCode, event)
@@ -673,6 +776,89 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isDefaultLauncher(): Boolean {
             return isDefaultHomeLauncher()
+        }
+
+        @JavascriptInterface
+        fun isWatchTrackerEnabled(): Boolean {
+            return AppWatchSessionService.isEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun openNotificationListenerSettings(): Boolean {
+            runOnUiThread {
+                val intents = listOf(
+                    Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"),
+                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                    Intent(Settings.ACTION_SETTINGS)
+                )
+                for (it in intents) {
+                    try {
+                        it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(it)
+                        return@runOnUiThread
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun isRemoteRemapperEnabled(): Boolean {
+            return RemoteButtonService.isEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun openAccessibilitySettings(): Boolean {
+            runOnUiThread {
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                    )
+                } catch (_: Throwable) {
+                    openDeviceSettings("main")
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun getRemoteButtonMappings(): String {
+            return RemoteButtonService.getMappingsJson(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setRemoteButtonMapping(keyCode: Int, action: String, label: String): String {
+            return RemoteButtonService.setMapping(this@MainActivity, keyCode, action, label)
+        }
+
+        @JavascriptInterface
+        fun removeRemoteButtonMapping(keyCode: Int): String {
+            return RemoteButtonService.removeMapping(this@MainActivity, keyCode)
+        }
+
+        @JavascriptInterface
+        fun startRemoteKeyCapture(): Boolean {
+            RemoteButtonService.captureListener = { code, name ->
+                runOnUiThread {
+                    if (::webView.isInitialized) {
+                        val qName = JSONObject.quote(name)
+                        webView.evaluateJavascript(
+                            "(function(){ if (typeof window.MediaTVOnRemoteKeyCaptured === 'function') window.MediaTVOnRemoteKeyCaptured($code, $qName); })();",
+                            null
+                        )
+                    }
+                }
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun cancelRemoteKeyCapture(): Boolean {
+            RemoteButtonService.captureListener = null
+            return true
         }
 
         @JavascriptInterface

@@ -14,6 +14,7 @@
     type ContinueWatchingItem,
     type DiscoverItem,
     type DownloadActivity,
+    type ExternalWatchProgress,
     type PreviewCandidate,
     type TVShowGroup
   } from '$lib/media.svelte';
@@ -26,6 +27,7 @@
   let detailItem = $state<PreviewCandidate | null>(null);
 
   let continueWatching = $state<ContinueWatchingItem[]>([]);
+  let externalContinueWatching = $state<ExternalWatchProgress[]>([]);
   let popularUnwatched = $state<CinemaLibraryItem[]>([]);
   let popularDiscover = $state<DiscoverItem[]>([]);
   let recentTV = $state<TVShowGroup[]>([]);
@@ -160,6 +162,7 @@
     try {
       const res = await apiFetch<{
         continue_watching?: ContinueWatchingItem[];
+        external_continue_watching?: ExternalWatchProgress[];
         popular_unwatched?: CinemaLibraryItem[];
         popular_discover?: DiscoverItem[];
         recent_movies?: CinemaLibraryItem[];
@@ -168,6 +171,7 @@
         activities?: DownloadActivity[];
       }>('/api/home');
       continueWatching = res.continue_watching || [];
+      externalContinueWatching = res.external_continue_watching || [];
       recentTV = res.recent_tv || [];
       popularUnwatched =
         res.popular_unwatched && res.popular_unwatched.length > 0
@@ -331,7 +335,7 @@
   <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
     <!-- Left Curated Home Rows (Continue Watching FIRST -> Popular Unwatched -> Popular on Discover) -->
     <div style="display:flex;flex-direction:column;gap:1.5rem;min-width:0;">
-      {#if continueWatching.length > 0}
+      {#if continueWatching.length > 0 || externalContinueWatching.length > 0}
         <section style="display:flex;flex-direction:column;gap:0.65rem;">
           <h2 style="margin:0;font-size:1.08rem;">Continue Watching</h2>
           <div class="cinema-grid">
@@ -352,6 +356,31 @@
                   {:else}
                     <div class="poster-placeholder">{item.title}</div>
                   {/if}
+                  <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
+                    <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
+                  </div>
+                </div>
+              </button>
+            {/each}
+            {#each externalContinueWatching as ext (`ext-cw-${ext.id}`)}
+              {@const pct = Math.min(100, Math.max(5, Math.round(ext.progress_pct || 0)))}
+              <button
+                type="button"
+                class="cinema-tile"
+                title={`${ext.title} (${ext.app_name})`}
+                onclick={() => {
+                  if (ext.web_url) window.open(ext.web_url, '_blank', 'noopener,noreferrer');
+                }}
+              >
+                <div class="poster-media">
+                  {#if ext.artwork_url}
+                    <img src={ext.artwork_url} alt={ext.title} loading="lazy" />
+                  {:else}
+                    <div class="poster-placeholder">{ext.title}</div>
+                  {/if}
+                  <span style="position:absolute;left:6px;bottom:9px;padding:0.12rem 0.42rem;border-radius:6px;background:rgba(5,8,18,0.88);color:#f8fafc;font-size:0.66rem;font-weight:700;">
+                    {ext.app_name}
+                  </span>
                   <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
                     <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                   </div>

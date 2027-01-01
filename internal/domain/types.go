@@ -864,8 +864,9 @@ type GenreLibraryRow struct {
 
 // HomeOverview is the unified response for GET /api/home and GET /api/tv/home.
 type HomeOverview struct {
-	ContinueWatching  []ContinueWatchingItem `json:"continue_watching"`
-	PopularUnwatched  []CinemaLibraryItem    `json:"popular_unwatched"`
+	ContinueWatching         []ContinueWatchingItem  `json:"continue_watching"`
+	ExternalContinueWatching []ExternalWatchProgress `json:"external_continue_watching,omitempty"`
+	PopularUnwatched         []CinemaLibraryItem     `json:"popular_unwatched"`
 	PopularDiscover   []DiscoverItem         `json:"popular_discover"`
 	RecentMovies      []CinemaLibraryItem    `json:"recent_movies"`
 	RecentTV          []TVShowGroup          `json:"recent_tv"`

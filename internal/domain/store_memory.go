@@ -46,6 +46,7 @@ type MemoryStore struct {
 	nzbBlocklist    map[string]NZBBlocklistEntry
 	hiddenMedia     map[string]HiddenMediaItem
 	activityLog     []ActivityLogEntry
+	externalWatch   map[string]ExternalWatchProgress
 }
 
 // NewMemoryStore initializes a MemoryStore seeded with the default TranscodeProfile.

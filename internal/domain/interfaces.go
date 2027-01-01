@@ -183,4 +183,9 @@ type Store interface {
 
 	RecordActivity(ctx context.Context, entry *ActivityLogEntry) error
 	ListActivityLog(ctx context.Context, category string, query string, limit int) ([]ActivityLogEntry, error)
+
+	// Phase 10: Cross-App Continue Watching (MediaSession + WatchNext)
+	UpsertExternalWatchProgress(ctx context.Context, p *ExternalWatchProgress) error
+	ListExternalWatchProgress(ctx context.Context, userID string, limit int) ([]ExternalWatchProgress, error)
+	DeleteExternalWatchProgress(ctx context.Context, userID, id string) error
 }

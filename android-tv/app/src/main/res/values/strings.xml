@@ -5,4 +5,7 @@
     <string name="setup_subtitle">Enter the full URL of your self-hosted Media instance (for example: https://media.example.com). Press Menu on your remote anytime to change servers.</string>
     <string name="setup_hint">https://media.example.com</string>
     <string name="setup_connect">Connect &amp; Launch TV Mode</string>
+    <string name="watch_tracker_label">Media TV Continue Watching</string>
+    <string name="remote_remapper_label">Media TV Remote Helper</string>
+    <string name="remote_remapper_description">Remap dedicated TV remote shortcut buttons (Free TV, Paramount+, Netflix, Disney+, etc.) to open Media TV or Discover filtered to that service.</string>
 </resources>
