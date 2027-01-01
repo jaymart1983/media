@@ -20,25 +20,36 @@ import (
 )
 
 type hlsSession struct {
-	key         string
-	dir         string
-	item        *CinemaLibraryItem
-	audioTrack  int
-	segDuration int
-	totalSegs   int
-	mu          sync.Mutex
-	workerStart int
-	cancel      context.CancelFunc
-	lastAccess  time.Time
+	key           string
+	dir           string
+	item          *CinemaLibraryItem
+	audioTrack    int
+	segDuration   int
+	totalSegs     int
+	mu            sync.Mutex
+	workerStart   int
+	workerRunning bool
+	workerGen     uint64
+	workerStarted time.Time
+	lastExitErr   string
+	useSWFallback bool
+	cancel        context.CancelFunc
+	lastAccess    time.Time
 }
 
-// StreamEngine serves HTTP 206 Direct Play, on-the-fly Intel QSV (or CPU fallback) HLS transcoding
+// StreamEngine serves HTTP 206 Direct Play, on-the-fly Intel VAAPI/QSV (or CPU fallback) HLS transcoding
 // under /temp/hls/<session> with idle reaper cleanup, and on-demand WebVTT subtitle extraction.
 type StreamEngine struct {
 	store    Store
 	resolver *SettingsResolver
 	engine   TranscodeEngine
 	logger   *slog.Logger
+
+	segWaitTimeout time.Duration // defaults to 25s; overridable in tests
+	disableSpawn   bool          // test hook to avoid spawning real ffmpeg in unit tests
+
+	vaapiOnce  sync.Once
+	vaapiAvail bool
 
 	mu       sync.Mutex
 	sessions map[string]*hlsSession
@@ -50,12 +61,70 @@ func NewStreamEngine(store Store, resolver *SettingsResolver, engine TranscodeEn
 		logger = slog.Default()
 	}
 	return &StreamEngine{
-		store:    store,
-		resolver: resolver,
-		engine:   engine,
-		logger:   logger,
-		sessions: make(map[string]*hlsSession),
+		store:          store,
+		resolver:       resolver,
+		engine:         engine,
+		logger:         logger,
+		segWaitTimeout: 25 * time.Second,
+		sessions:       make(map[string]*hlsSession),
 	}
+}
+
+func (se *StreamEngine) segmentWaitTimeout() time.Duration {
+	if se.segWaitTimeout > 0 {
+		return se.segWaitTimeout
+	}
+	return 25 * time.Second
+}
+
+func hlsSessionKey(itemID string, audioTrack int) string {
+	h := sha256.Sum256([]byte(fmt.Sprintf("vod:%s:%d", itemID, audioTrack)))
+	return hex.EncodeToString(h[:8])
+}
+
+func (se *StreamEngine) vaapiAvailable(ctx context.Context) bool {
+	se.vaapiOnce.Do(func() {
+		if _, err := os.Stat("/dev/dri/renderD128"); err != nil {
+			return
+		}
+		if se.engine != nil {
+			caps := se.engine.Capabilities(ctx)
+			if !caps.FFmpegAvailable || !caps.DRIAvailable {
+				return
+			}
+		}
+		out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-encoders").Output()
+		if err == nil && strings.Contains(string(out), "h264_vaapi") {
+			se.vaapiAvail = true
+		}
+	})
+	return se.vaapiAvail
+}
+
+func highestWrittenSeg(dir string, minSeg int) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return -1
+	}
+	highest := -1
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "seg_") || !strings.HasSuffix(name, ".ts") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(name, "seg_"), ".ts"))
+		if err != nil || n < minSeg {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || info.Size() <= 0 {
+			continue
+		}
+		if n > highest {
+			highest = n
+		}
+	}
+	return highest
 }
 
 // Start launches the periodic idle HLS session reaper (cleans up /temp/hls/<session> after 10m idle).
@@ -123,33 +192,84 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 	sessCtx, cancel := context.WithCancel(context.Background())
 	sess.cancel = cancel
 	sess.workerStart = startSeg
+	sess.workerRunning = true
+	sess.workerGen++
+	gen := sess.workerGen
+	sess.workerStarted = time.Now()
+	useSWFallback := sess.useSWFallback
 	sess.mu.Unlock()
+
+	if se.disableSpawn {
+		return
+	}
 
 	segDur := sess.segDuration
 	startSec := startSeg * segDur
 	item := sess.item
-	caps := se.engine.Capabilities(context.Background())
-
-	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
-	if startSec > 0 {
-		args = append(args, "-ss", strconv.Itoa(startSec))
+	var caps TranscodeCapabilities
+	if se.engine != nil {
+		caps = se.engine.Capabilities(context.Background())
 	}
-	args = append(args, "-i", item.FilePath, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack))
 
-	// Hardware Intel QSV 1080p H.264 with exact forced keyframes every segDur seconds so VOD segment numbers & timestamps align
 	kfExpr := fmt.Sprintf("expr:gte(t,n_forced*%d)", segDur)
 	vc := strings.ToLower(item.VideoCodec)
+	useVAAPI := !useSWFallback && se.vaapiAvailable(context.Background())
+	pipeline := "libx264"
+
+	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
 	if (vc == "h264" || vc == "avc") && item.Width > 0 && item.Width <= 1920 && startSeg == 0 {
-		args = append(args, "-c:v", "copy")
-	} else if caps.QSVAvailable {
+		pipeline = "copy"
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
+		args = append(args, "-i", item.FilePath, "-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack), "-c:v", "copy")
+	} else if useVAAPI {
+		// Full Intel VAAPI hardware decode + hardware scale + hardware H.264 encode (>1.7x-3.5x realtime on 4K 10-bit HEVC).
+		pipeline = "vaapi"
+		targetW := item.Width
+		if targetW <= 0 || targetW > 1920 {
+			targetW = 1920
+		}
+		targetW &^= 1
+		if targetW < 2 {
+			targetW = 1920
+		}
 		args = append(args,
+			"-hwaccel", "vaapi",
+			"-hwaccel_device", "/dev/dri/renderD128",
+			"-hwaccel_output_format", "vaapi",
+		)
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
+		args = append(args,
+			"-i", item.FilePath,
+			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
+			"-vf", fmt.Sprintf("scale_vaapi=w=%d:h=-2:format=nv12", targetW),
+			"-c:v", "h264_vaapi", "-qp", "23",
+			"-force_key_frames", kfExpr,
+		)
+	} else if caps.QSVAvailable {
+		pipeline = "qsv"
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
+		args = append(args,
+			"-i", item.FilePath,
+			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
 			"-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
 			"-vf", "scale=min(1920\\,iw):-2,format=nv12",
 			"-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
 			"-force_key_frames", kfExpr,
 		)
 	} else {
+		pipeline = "libx264"
+		if startSec > 0 {
+			args = append(args, "-ss", strconv.Itoa(startSec))
+		}
 		args = append(args,
+			"-i", item.FilePath,
+			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
 			"-vf", "scale=min(1920\\,iw):-2,format=yuv420p",
 			"-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
 			"-force_key_frames", kfExpr,
@@ -168,36 +288,66 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 		filepath.Join(sess.dir, "ffmpeg_index.m3u8"),
 	)
 
+	se.logger.Info("hls ffmpeg worker started", "item", item.ID, "title", item.Title, "session", sess.key, "start_seg", startSeg, "pipeline", pipeline)
+
 	go func() {
+		startedAt := time.Now()
 		cmd := exec.CommandContext(sessCtx, "ffmpeg", args...)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil && sessCtx.Err() == nil {
-			se.logger.Warn("hls ffmpeg transcode exited", "item", item.ID, "start_seg", startSeg, "err", err, "stderr", strings.TrimSpace(stderr.String()))
+		err := cmd.Run()
+		elapsed := time.Since(startedAt)
+		errText := strings.TrimSpace(stderr.String())
+
+		shouldFallback := false
+		sess.mu.Lock()
+		if sess.workerGen == gen {
+			sess.workerRunning = false
+			if err != nil && sessCtx.Err() == nil {
+				sess.lastExitErr = errText
+				if sess.lastExitErr == "" {
+					sess.lastExitErr = err.Error()
+				}
+				if pipeline == "vaapi" && !sess.useSWFallback && elapsed < 10*time.Second {
+					firstSeg := filepath.Join(sess.dir, fmt.Sprintf("seg_%05d.ts", startSeg))
+					if info, serr := os.Stat(firstSeg); serr != nil || info.Size() == 0 {
+						sess.useSWFallback = true
+						shouldFallback = true
+					}
+				}
+			}
+		}
+		sess.mu.Unlock()
+
+		if err != nil && sessCtx.Err() == nil {
+			se.logger.Warn("hls ffmpeg transcode exited with error",
+				"item", item.ID,
+				"session", sess.key,
+				"start_seg", startSeg,
+				"pipeline", pipeline,
+				"elapsed", elapsed.Round(time.Millisecond).String(),
+				"fallback", shouldFallback,
+				"err", err,
+				"stderr", errText,
+			)
+			if shouldFallback {
+				se.startHLSWorker(sess, startSeg)
+			}
+		} else if sessCtx.Err() == nil {
+			se.logger.Info("hls ffmpeg transcode finished",
+				"item", item.ID,
+				"session", sess.key,
+				"start_seg", startSeg,
+				"pipeline", pipeline,
+				"elapsed", elapsed.Round(time.Millisecond).String(),
+			)
 		}
 	}()
 }
 
-func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, startSec int) (*hlsSession, error) {
-	if startSec < 0 {
-		startSec = 0
-	}
-	if audioTrack < 0 {
-		audioTrack = 0
-	}
-	h := sha256.Sum256([]byte(fmt.Sprintf("vod:%s:%d", item.ID, audioTrack)))
-	key := hex.EncodeToString(h[:8])
-
-	se.mu.Lock()
-	if existing, ok := se.sessions[key]; ok {
-		existing.lastAccess = time.Now()
-		se.mu.Unlock()
-		return existing, nil
-	}
-
+func (se *StreamEngine) buildHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, key string) (*hlsSession, error) {
 	sessDir := filepath.Join(se.hlsRootDir(ctx), key)
 	if err := os.MkdirAll(sessDir, 0o755); err != nil {
-		se.mu.Unlock()
 		return nil, err
 	}
 	const segDur = 4
@@ -214,7 +364,7 @@ func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibrar
 	}
 
 	itemCopy := *item
-	sess := &hlsSession{
+	return &hlsSession{
 		key:         key,
 		dir:         sessDir,
 		item:        &itemCopy,
@@ -222,18 +372,43 @@ func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibrar
 		segDuration: segDur,
 		totalSegs:   totalSegs,
 		lastAccess:  time.Now(),
+	}, nil
+}
+
+func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, startSec int) (*hlsSession, error) {
+	if startSec < 0 {
+		startSec = 0
+	}
+	if audioTrack < 0 {
+		audioTrack = 0
+	}
+	key := hlsSessionKey(item.ID, audioTrack)
+
+	se.mu.Lock()
+	if existing, ok := se.sessions[key]; ok {
+		existing.lastAccess = time.Now()
+		se.mu.Unlock()
+		return existing, nil
+	}
+
+	sess, err := se.buildHLSSession(ctx, item, audioTrack, key)
+	if err != nil {
+		se.mu.Unlock()
+		return nil, err
 	}
 	se.sessions[key] = sess
 	se.mu.Unlock()
 
-	startSeg := startSec / segDur
-	if startSeg >= totalSegs {
+	startSeg := startSec / sess.segDuration
+	if startSeg >= sess.totalSegs {
 		startSeg = 0
 	}
-	se.startHLSWorker(sess, startSeg)
+	firstSeg := filepath.Join(sess.dir, fmt.Sprintf("seg_%05d.ts", startSeg))
+	if info, err := os.Stat(firstSeg); err != nil || info.Size() == 0 {
+		se.startHLSWorker(sess, startSeg)
+	}
 
 	// Wait briefly (up to 4s) for the initial segment so playback starts cleanly without buffering retries
-	firstSeg := filepath.Join(sessDir, fmt.Sprintf("seg_%05d.ts", startSeg))
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		if info, err := os.Stat(firstSeg); err == nil && info.Size() > 0 {
@@ -246,6 +421,41 @@ func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibrar
 		}
 	}
 	return sess, nil
+}
+
+func (se *StreamEngine) recoverHLSSession(ctx context.Context, item *CinemaLibraryItem, sessKey string) (*hlsSession, bool) {
+	if item == nil || item.FilePath == "" {
+		return nil, false
+	}
+	matchedAudio := -1
+	for track := 0; track < 12; track++ {
+		if hlsSessionKey(item.ID, track) == sessKey {
+			matchedAudio = track
+			break
+		}
+	}
+	if matchedAudio < 0 {
+		// Allow recovery if an existing directory for sessKey is already on disk
+		if info, err := os.Stat(filepath.Join(se.hlsRootDir(ctx), sessKey)); err == nil && info.IsDir() {
+			matchedAudio = 0
+		} else {
+			return nil, false
+		}
+	}
+
+	se.mu.Lock()
+	defer se.mu.Unlock()
+	if existing, ok := se.sessions[sessKey]; ok {
+		existing.lastAccess = time.Now()
+		return existing, true
+	}
+	sess, err := se.buildHLSSession(ctx, item, matchedAudio, sessKey)
+	if err != nil {
+		return nil, false
+	}
+	se.sessions[sessKey] = sess
+	se.logger.Info("hls session recovered", "item", item.ID, "session", sessKey, "audio_track", matchedAudio)
+	return sess, true
 }
 
 func (s *Service) registerStreamingRoutes(mux *http.ServeMux) {
@@ -493,6 +703,8 @@ func (s *Service) handleStreamHLSPlaylist(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) handleStreamHLSSegment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	itemID := r.PathValue("id")
 	sessKey := r.PathValue("session")
 	fileName := filepath.Base(r.PathValue("file"))
 	if strings.Contains(sessKey, "/") || strings.Contains(sessKey, "..") || (!strings.HasSuffix(fileName, ".ts") && !strings.HasSuffix(fileName, ".m4s")) {
@@ -506,50 +718,99 @@ func (s *Service) handleStreamHLSSegment(w http.ResponseWriter, r *http.Request)
 	}
 	s.streamEngine.mu.Unlock()
 	if !ok {
-		http.NotFound(w, r)
-		return
+		item, err := s.store.GetLibraryItem(ctx, itemID)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		sess, ok = s.streamEngine.recoverHLSSession(ctx, item, sessKey)
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
 	}
 	segPath := filepath.Join(sess.dir, fileName)
 
-	// Parse requested segment index so we can wait briefly or seek-restart ffmpeg when user scrubs!
+	// Parse requested segment index so we can wait cleanly or seek-restart ffmpeg only on genuine seeks.
 	segNum := -1
 	if strings.HasPrefix(fileName, "seg_") && strings.HasSuffix(fileName, ".ts") {
 		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(fileName, "seg_"), ".ts")); err == nil {
 			segNum = n
 		}
 	}
+	if segNum >= 0 && sess.totalSegs > 0 && segNum >= sess.totalSegs {
+		http.NotFound(w, r)
+		return
+	}
 
-	if _, err := os.Stat(segPath); err != nil && segNum >= 0 {
-		// If user scrubbed backward or far ahead of ffmpeg's current worker, restart ffmpeg at segNum
-		sess.mu.Lock()
-		curStart := sess.workerStart
-		sess.mu.Unlock()
-		if segNum < curStart || segNum > curStart+10 {
-			// Check if an adjacent prior segment exists (meaning ffmpeg is actively transcoding near here)
-			prevPath := filepath.Join(sess.dir, fmt.Sprintf("seg_%05d.ts", segNum-3))
-			if segNum < curStart {
-				s.streamEngine.startHLSWorker(sess, segNum)
-			} else if _, perr := os.Stat(prevPath); perr != nil {
-				s.streamEngine.startHLSWorker(sess, segNum)
-			}
-		}
+	if info, err := os.Stat(segPath); err != nil || info.Size() == 0 {
+		if segNum >= 0 {
+			sess.mu.Lock()
+			workerRunning := sess.workerRunning
+			curStart := sess.workerStart
+			sess.mu.Unlock()
 
-		// Wait up to 10s for ffmpeg to finish atomically writing this segment (temp_file flag guarantees atomic rename)
-		deadline := time.Now().Add(10 * time.Second)
-		for time.Now().Before(deadline) {
-			if info, serr := os.Stat(segPath); serr == nil && info.Size() > 0 {
-				break
+			// Never kill an active ffmpeg worker that is already transcoding nearby!
+			// Only start/restart ffmpeg if:
+			//  1) no worker is running, OR
+			//  2) user scrubbed backward before curStart, OR
+			//  3) user scrubbed >15 segments (~60s) ahead of the active worker's written frontier.
+			if !workerRunning {
+				s.streamEngine.startHLSWorker(sess, segNum)
+			} else if segNum < curStart {
+				s.streamEngine.startHLSWorker(sess, segNum)
+			} else {
+				highest := highestWrittenSeg(sess.dir, curStart)
+				frontier := curStart
+				if highest > frontier {
+					frontier = highest
+				}
+				if segNum > frontier+15 {
+					s.streamEngine.startHLSWorker(sess, segNum)
+				}
 			}
-			select {
-			case <-r.Context().Done():
-				return
-			case <-time.After(100 * time.Millisecond):
+
+			// Wait up to 25s for ffmpeg to finish atomically writing this segment (temp_file flag guarantees atomic rename).
+			restartedOnce := false
+			deadline := time.Now().Add(s.streamEngine.segmentWaitTimeout())
+			for time.Now().Before(deadline) {
+				if info, serr := os.Stat(segPath); serr == nil && info.Size() > 0 {
+					break
+				}
+				sess.mu.Lock()
+				stillRunning := sess.workerRunning
+				sess.mu.Unlock()
+				if !stillRunning && !restartedOnce {
+					restartedOnce = true
+					s.streamEngine.startHLSWorker(sess, segNum)
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(100 * time.Millisecond):
+				}
 			}
 		}
 	}
 
-	if _, err := os.Stat(segPath); err != nil {
-		http.NotFound(w, r)
+	if info, err := os.Stat(segPath); err != nil || info.Size() == 0 {
+		sess.mu.Lock()
+		running := sess.workerRunning
+		curStart := sess.workerStart
+		lastErr := sess.lastExitErr
+		sess.mu.Unlock()
+		s.streamEngine.logger.Warn("hls segment unavailable after wait; returning 503 retry",
+			"item", itemID,
+			"session", sessKey,
+			"seg", segNum,
+			"worker_running", running,
+			"worker_start", curStart,
+			"highest_seg", highestWrittenSeg(sess.dir, curStart),
+			"last_err", lastErr,
+		)
+		w.Header().Set("Retry-After", "2")
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, "segment transcoding in progress, please retry", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp2t")

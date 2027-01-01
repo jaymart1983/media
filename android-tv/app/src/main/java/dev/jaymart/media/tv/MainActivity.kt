@@ -229,6 +229,26 @@ class MainActivity : AppCompatActivity() {
         }.start()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val closed = PlayerActivity.lastClosedProgress
+        if (closed != null) {
+            PlayerActivity.lastClosedProgress = null
+            if (::webView.isInitialized && webView.visibility == View.VISIBLE) {
+                val payload = JSONObject().apply {
+                    put("library_item_id", closed.itemId)
+                    put("position_sec", closed.positionSec)
+                    put("duration_sec", closed.durationSec)
+                    put("completed", closed.completed)
+                }.toString()
+                webView.evaluateJavascript(
+                    "(function(){ if (typeof window.MediaTVOnPlayerClosed === 'function') window.MediaTVOnPlayerClosed($payload); })();",
+                    null
+                )
+            }
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

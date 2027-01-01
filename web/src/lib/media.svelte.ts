@@ -611,8 +611,17 @@ export interface ContinueWatchingItem {
 export interface PlaybackButtonState {
   mode: 'play' | 'resume' | 'watch_again';
   label: string;
+  resumeTimestamp: string;
   startFromZero: boolean;
   remainingSec: number;
+}
+
+export function formatTimestamp(sec: number): string {
+  const total = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  return `${hours}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
 export function formatRemainingTime(sec: number): string {
@@ -636,16 +645,18 @@ export function getPlaybackButtonState(
     return {
       mode: 'watch_again',
       label: '↺ Watch Again',
+      resumeTimestamp: '',
       startFromZero: true,
       remainingSec: 0
     };
   }
   if (pos >= 30) {
     const rem = dur > pos ? dur - pos : 0;
-    const label = rem > 0 ? `▶ Resume · ${formatRemainingTime(rem)}` : '▶ Resume';
+    const ts = formatTimestamp(pos);
     return {
       mode: 'resume',
-      label,
+      label: `▶ Resume | ${ts}`,
+      resumeTimestamp: ts,
       startFromZero: false,
       remainingSec: rem
     };
@@ -653,6 +664,7 @@ export function getPlaybackButtonState(
   return {
     mode: 'play',
     label: '▶ Play',
+    resumeTimestamp: '',
     startFromZero: false,
     remainingSec: dur
   };
@@ -1253,6 +1265,10 @@ class DiscoverClientCache {
 
   setDetails(key: string, data: TitleDetails): void {
     this.details.set(key, { data, fetchedAt: Date.now() });
+  }
+
+  deleteDetails(key: string): void {
+    this.details.delete(key);
   }
 
   getTrailer(key: string): TrailerInfo | null {

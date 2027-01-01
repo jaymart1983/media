@@ -145,7 +145,7 @@
     padding: 0.85rem 0.65rem;
     border-radius: 12px;
     border: 0;
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     color: #ffffff;
     font: inherit;
     display: flex;
@@ -153,23 +153,38 @@
     align-items: center;
     gap: 0.5rem;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .who-card.is-last {
-    background: rgba(255, 255, 255, 0.16);
+    background: #1b2132;
   }
 
   .who-card:hover,
   .who-card:focus,
   .who-card:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .who-card:active {
-    opacity: 0.8;
+    animation: whoBtnPulse 220ms ease-out;
+  }
+
+  @keyframes whoBtnPulse {
+    0% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    45% {
+      transform: scale(0.93);
+      filter: brightness(1.28);
+    }
+    100% {
+      transform: scale(1.03);
+      filter: brightness(1);
+    }
   }
 
   .who-avatar {

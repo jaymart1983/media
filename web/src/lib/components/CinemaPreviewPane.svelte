@@ -132,6 +132,7 @@
   let savedForLater = $state(false);
   let movieMonitored = $state(false);
   let eyePopupOpen = $state(false);
+  let liveProgress = $state<WatchProgress | null>(null);
 
   // NZB availability (per-movie or per-show/season/episode)
   let nzbChecking = $state(false);
@@ -487,6 +488,9 @@
   });
 
   const effectiveProgress = $derived.by(() => {
+    if (liveProgress && activePlayableId && liveProgress.library_item_id === activePlayableId) {
+      return liveProgress;
+    }
     if (isTV && expanded && drillLevel === 'episode') {
       return selectedEpisode?.watch_progress || null;
     }
@@ -621,6 +625,20 @@
     });
     if (!res.ok) throw new Error(await res.text());
     return res.json() as Promise<T>;
+  }
+
+  async function refreshLiveWatchProgress(targetId?: string) {
+    const id = targetId || activePlayableId;
+    if (!id) return;
+    try {
+      const res = await reqJSON<{ progress?: WatchProgress[] }>('/api/watch-progress');
+      const match = (res.progress || []).find((p) => p.library_item_id === id) || null;
+      if (id === activePlayableId && match) {
+        liveProgress = match;
+      }
+    } catch {
+      // non-fatal background progress poll
+    }
   }
 
   async function fetchTrailerMeta(target: PreviewCandidate): Promise<TrailerInfo | null> {
@@ -1283,6 +1301,7 @@
     savedForLater = false;
     movieMonitored = false;
     eyePopupOpen = false;
+    liveProgress = null;
     nzbCount = null;
     lastNzbCheckTag = '';
     lastAutoFocusedPrimaryTag = '';
@@ -1361,6 +1380,64 @@
         forceStopVideo(activeVideoEl);
       }
     }
+  });
+
+  $effect(() => {
+    const id = activePlayableId;
+    const isExp = expanded;
+    if (!id) {
+      liveProgress = null;
+      return;
+    }
+    if (isExp) {
+      void refreshLiveWatchProgress(id);
+    }
+    if (typeof window === 'undefined') return;
+    const onVis = () => {
+      if (!document.hidden && id) {
+        void refreshLiveWatchProgress(id);
+      }
+    };
+    const onFocus = () => {
+      if (id) void refreshLiveWatchProgress(id);
+    };
+    const onProgressEvent = (ev: Event) => {
+      const wp = (ev as CustomEvent<WatchProgress | undefined>).detail;
+      if (wp && wp.library_item_id === id) {
+        liveProgress = wp;
+      }
+    };
+    const onPlayerClosed = (ev: Event) => {
+      const wp = (ev as CustomEvent<WatchProgress | undefined>).detail;
+      if (wp && wp.library_item_id === id) {
+        liveProgress = wp;
+      }
+      window.setTimeout(() => {
+        if (id === activePlayableId) void refreshLiveWatchProgress(id);
+      }, 350);
+    };
+
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('mediatv:progress', onProgressEvent);
+    window.addEventListener('mediatv:playerclosed', onPlayerClosed);
+
+    // Refresh watch progress every 60s while details pane is active
+    const timer = isExp
+      ? window.setInterval(() => {
+          if (!document.hidden && id === activePlayableId) {
+            void refreshLiveWatchProgress(id);
+          }
+        }, 60_000)
+      : null;
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('mediatv:progress', onProgressEvent);
+      window.removeEventListener('mediatv:playerclosed', onPlayerClosed);
+      if (timer !== null) window.clearInterval(timer);
+    };
   });
 
   $effect(() => {
@@ -1635,6 +1712,7 @@
                   <button
                     type="button"
                     class="exp-btn exp-btn-primary exp-icon-btn"
+                    class:exp-resume-btn={playbackState.mode === 'resume'}
                     aria-label={playbackState.label}
                     title={playbackState.label}
                     data-tv-focusable
@@ -1645,9 +1723,20 @@
                       else if (onWatch && item) onWatch(item, playbackState.startFromZero);
                     }}
                   >
-                    <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    {#if playbackState.mode === 'resume'}
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                      <span>Resume</span>
+                      <span class="exp-pipe" aria-hidden="true">|</span>
+                      <span class="exp-resume-ts">{playbackState.resumeTimestamp}</span>
+                    {:else if playbackState.mode === 'watch_again'}
+                      <span>↺ Watch Again</span>
+                    {:else}
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                    {/if}
                   </button>
                 {:else if matchedStreamingApps.length > 0}
                   {@const primaryApp = matchedStreamingApps[0]}
@@ -1856,9 +1945,20 @@
                       else if (onWatch && item) onWatch(item, playbackState.startFromZero);
                     }}
                   >
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    {#if playbackState.mode === 'resume'}
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                      <span>Resume</span>
+                      <span class="exp-pipe" aria-hidden="true">|</span>
+                      <span class="exp-resume-ts">{playbackState.resumeTimestamp}</span>
+                    {:else if playbackState.mode === 'watch_again'}
+                      <span>↺ Watch Again</span>
+                    {:else}
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                        <polygon points="6 4 20 12 6 20 6 4" />
+                      </svg>
+                    {/if}
                   </button>
                 {:else if webStreamingProvider}
                   <button
@@ -2588,27 +2688,28 @@
   }
 
   .exp-btn {
-    background: rgba(255, 255, 255, 0.09);
+    background: #121622;
     color: #ffffff;
     border: 0;
-    border-radius: 8px;
-    padding: 0.48rem 0.9rem;
+    border-radius: 10px;
+    padding: 0.48rem 0.92rem;
     font: inherit;
     font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 0.45rem;
+    gap: 0.42rem;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .exp-btn-primary {
-    background: rgba(255, 255, 255, 0.16);
+    background: #1a2030;
     color: #ffffff;
   }
 
   .exp-btn-listed {
-    background: rgba(255, 255, 255, 0.2);
+    background: #1f2638;
     color: #ffffff;
   }
 
@@ -2616,10 +2717,38 @@
     padding: 0.36rem 0.65rem 0.36rem 0.45rem;
   }
 
+  .exp-resume-btn {
+    padding: 0.44rem 0.85rem;
+    white-space: nowrap;
+  }
+
+  .exp-resume-ts {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+  }
+
   .exp-btn:active,
   .exp-eye-btn:active,
-  .exp-eye-opt:active {
-    opacity: 0.78;
+  .exp-eye-opt:active,
+  :global(.tv-btn-pulsing).exp-btn,
+  :global(.tv-btn-pulsing).exp-eye-btn,
+  :global(.tv-btn-pulsing).exp-eye-opt {
+    animation: expBtnPulse 220ms ease-out;
+  }
+
+  @keyframes expBtnPulse {
+    0% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    45% {
+      transform: scale(0.93);
+      filter: brightness(1.28);
+    }
+    100% {
+      transform: scale(1.03);
+      filter: brightness(1);
+    }
   }
 
   .exp-icon-btn {
@@ -2670,17 +2799,18 @@
     padding: 0;
     border-radius: 10px;
     border: 0;
-    background: rgba(255, 255, 255, 0.1);
+    background: #121622;
     color: #ffffff;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .exp-eye-btn.active {
-    background: rgba(255, 255, 255, 0.22);
+    background: #1f2638;
     color: #ffffff;
   }
 
@@ -2696,14 +2826,14 @@
     padding: 0.45rem;
     border-radius: 10px;
     border: 0;
-    background: rgba(15, 23, 42, 0.92);
+    background: rgba(15, 23, 42, 0.94);
   }
 
   .exp-eye-opt {
     padding: 0.38rem 0.65rem;
     border-radius: 8px;
     border: 0;
-    background: rgba(255, 255, 255, 0.1);
+    background: #121622;
     color: #ffffff;
     font: inherit;
     font-size: 0.8rem;
@@ -2715,10 +2845,11 @@
     gap: 0.3rem;
     min-width: 38px;
     min-height: 36px;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .exp-eye-opt-accent {
-    background: rgba(255, 255, 255, 0.18);
+    background: #1a2030;
     color: #ffffff;
   }
 
@@ -2738,38 +2869,75 @@
     margin: -0.25rem -0.55rem 0;
     cursor: default;
     display: block;
+    transition: background-color 140ms ease;
   }
 
   .pane-desc-btn:focus-visible,
   .pane-desc-btn:focus {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
-    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 22%, #05070d);
+    outline: none;
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 26%, #0b1120);
   }
 
+  .exp-btn:hover,
   .exp-btn:focus,
   .exp-btn:focus-visible,
+  .exp-eye-btn:hover,
   .exp-eye-btn:focus,
   .exp-eye-btn:focus-visible,
+  .exp-eye-opt:hover,
   .exp-eye-opt:focus,
   .exp-eye-opt:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
+  .exp-ep-row:hover,
+  .exp-ep-row:focus,
+  .exp-ep-row:focus-visible {
+    outline: none;
+    background: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+  }
+
+  .exp-ep-row:focus .exp-ep-title strong,
+  .exp-ep-row:focus-visible .exp-ep-title strong,
+  .exp-ep-row:focus .exp-ep-desc,
+  .exp-ep-row:focus-visible .exp-ep-desc {
+    color: #ffffff;
+  }
+
+  .exp-season-tile,
+  .exp-cast-card,
+  .exp-similar-card {
+    position: relative;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+    transform-origin: center center;
+  }
+
   .exp-season-tile:focus,
   .exp-season-tile:focus-visible,
-  .exp-ep-row:focus,
-  .exp-ep-row:focus-visible,
   .exp-cast-card:focus,
   .exp-cast-card:focus-visible,
   .exp-similar-card:focus,
   .exp-similar-card:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
-    background: var(--tv-accent-soft, #1e1b4b);
+    outline: none;
+    background: transparent;
+    transform: scale(1.07);
+    z-index: 4;
+  }
+
+  .exp-season-tile:global(.tv-neighbor),
+  .exp-cast-card:global(.tv-neighbor),
+  .exp-similar-card:global(.tv-neighbor),
+  .exp-season-tile:focus + .exp-season-tile,
+  .exp-season-tile:has(+ .exp-season-tile:focus),
+  .exp-cast-card:focus + .exp-cast-card,
+  .exp-cast-card:has(+ .exp-cast-card:focus),
+  .exp-similar-card:focus + .exp-similar-card,
+  .exp-similar-card:has(+ .exp-similar-card:focus) {
+    transform: scale(0.91);
+    opacity: 0.8;
   }
 
   .launch-splash-overlay {
@@ -2820,9 +2988,9 @@
   /* Borderless Season Cover Art Tiles */
   .exp-season-strip {
     display: flex;
-    gap: 0.65rem;
+    gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.15rem 0.15rem 0.35rem;
+    padding: 0.45rem 0.4rem 0.55rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
@@ -3003,9 +3171,9 @@
 
   .exp-horiz-strip {
     display: flex;
-    gap: 0.6rem;
+    gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.2rem 0.2rem 0.35rem;
+    padding: 0.45rem 0.4rem 0.55rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }

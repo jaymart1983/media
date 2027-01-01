@@ -1,7 +1,7 @@
 <script lang="ts">
   import Hls from 'hls.js';
   import { apiFetch } from '@mwap/ui';
-  import { formatBytes, formatDuration, tmdbImageUrl, type StreamInfo } from '$lib/media.svelte';
+  import { formatBytes, formatDuration, tmdbImageUrl, type StreamInfo, type WatchProgress } from '$lib/media.svelte';
 
   interface MediaTVBridge {
     play?: (
@@ -47,7 +47,8 @@
     coverUrl = '',
     titleHint = '',
     onClose,
-    onPlayNext
+    onPlayNext,
+    onProgressSaved
   }: {
     itemId: string;
     tvToken?: string;
@@ -56,6 +57,7 @@
     titleHint?: string;
     onClose: () => void;
     onPlayNext?: (nextId: string) => void;
+    onProgressSaved?: (wp: WatchProgress) => void;
   } = $props();
 
   let containerEl = $state<HTMLDivElement | null>(null);
@@ -171,10 +173,10 @@
     if (!info) return;
     const pos = videoEl ? videoEl.currentTime : currentTime;
     const dur = videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : info.item.duration_sec || duration;
-    if (!force && Math.abs(pos - lastSavedSec) < 8) return;
+    if (!force && Math.abs(pos - lastSavedSec) < 5) return;
     lastSavedSec = pos;
     try {
-      await fetchJSON(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
+      const res = await fetchJSON<{ progress?: WatchProgress }>(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
           position_sec: Math.floor(pos),
@@ -183,6 +185,9 @@
           subtitle_track: selectedSub
         })
       });
+      if (res?.progress) {
+        onProgressSaved?.(res.progress);
+      }
     } catch {
       // non-fatal progress sync error
     }
@@ -250,6 +255,15 @@
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
         if (data.fatal) {
+          void saveProgress(true);
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            hls.startLoad();
+            return;
+          }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+            return;
+          }
           errorMsg = `Playback interrupted (${data.details}). Try switching between HLS and Direct Play.`;
         }
       });
@@ -698,7 +712,12 @@
 
     let sawHidden = false;
     const onVisChange = () => {
-      if (!nativeHandedOff) return;
+      if (!nativeHandedOff) {
+        if (document.hidden && playing) {
+          void saveProgress(true);
+        }
+        return;
+      }
       if (document.hidden) {
         sawHidden = true;
       } else if (sawHidden) {
@@ -707,14 +726,31 @@
         triggerPostWatchFlow();
       }
     };
+    const onNativeClosed = (ev: Event) => {
+      if (!nativeHandedOff) return;
+      sawHidden = false;
+      const detail = (ev as CustomEvent<WatchProgress | undefined>).detail;
+      if (detail) onProgressSaved?.(detail);
+      if (postWatchStep === 'none') {
+        triggerPostWatchFlow();
+      }
+    };
+    const onPageHide = () => {
+      if (!nativeHandedOff && playing) void saveProgress(true);
+    };
     document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('mediatv:playerclosed', onNativeClosed);
+    window.addEventListener('pagehide', onPageHide);
 
+    // Save watch progress to Postgres every 1 minute (60s) during active playback
     const interval = window.setInterval(() => {
-      if (playing) void saveProgress(false);
-    }, 10000);
+      if (playing) void saveProgress(true);
+    }, 60_000);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('mediatv:playerclosed', onNativeClosed);
+      window.removeEventListener('pagehide', onPageHide);
       window.clearInterval(interval);
       destroyHls();
     };
@@ -1187,35 +1223,48 @@
   }
 
   .player-btn {
-    background: #05070d;
+    background: #121622;
     color: #ffffff;
-    border: 2px solid rgba(255, 255, 255, 0.35);
-    border-radius: 8px;
-    padding: 0.45rem 0.9rem;
+    border: 0;
+    border-radius: 10px;
+    padding: 0.48rem 0.95rem;
     font: inherit;
     font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .player-btn:hover,
   .player-btn:focus,
   .player-btn:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
-    border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .player-btn:active {
-    opacity: 0.78;
+    animation: btnPulse 220ms ease-out;
   }
 
   .player-btn-primary {
-    background: #05070d;
-    border-color: rgba(255, 255, 255, 0.72);
+    background: #1a2030;
     color: #ffffff;
+  }
+
+  @keyframes btnPulse {
+    0% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    45% {
+      transform: scale(0.93);
+      filter: brightness(1.28);
+    }
+    100% {
+      transform: scale(1.03);
+      filter: brightness(1);
+    }
   }
 
   .player-select {

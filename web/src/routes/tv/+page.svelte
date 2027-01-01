@@ -26,7 +26,8 @@
     type StreamingLaunchTarget,
     type StreamingProvider,
     type TVShowGroup,
-    type WatchlistItem
+    type WatchlistItem,
+    type WatchProgress
   } from '$lib/media.svelte';
 
   const TV_TOKEN_STORAGE_KEY = 'media.tv.token';
@@ -631,6 +632,136 @@
 
   let pollTimer: number | null = null;
   let sseSource: EventSource | null = null;
+  let activeNeighborEls: HTMLElement[] = [];
+
+  function clearTileNeighbors() {
+    for (const el of activeNeighborEls) {
+      el.classList.remove('tv-neighbor');
+    }
+    activeNeighborEls = [];
+  }
+
+  function updateTileNeighborClasses(target: HTMLElement | null) {
+    clearTileNeighbors();
+    if (!target) return;
+    const isTile =
+      target.classList.contains('tv-card') ||
+      target.classList.contains('tv-app-tile') ||
+      target.classList.contains('exp-season-tile') ||
+      target.classList.contains('exp-cast-card') ||
+      target.classList.contains('exp-similar-card');
+    if (!isTile) return;
+
+    const nextNeighbors: HTMLElement[] = [];
+    const strip = target.closest<HTMLElement>('.tv-home-strip, .exp-season-strip, .exp-horiz-strip');
+    if (strip) {
+      const prev = target.previousElementSibling as HTMLElement | null;
+      const next = target.nextElementSibling as HTMLElement | null;
+      if (prev) nextNeighbors.push(prev);
+      if (next) nextNeighbors.push(next);
+    } else {
+      const grid = target.closest<HTMLElement>('.cinema-grid');
+      if (grid) {
+        const children = Array.from(grid.children).filter(
+          (c): c is HTMLElement => c instanceof HTMLElement && c.classList.contains('tv-card')
+        );
+        const idx = children.indexOf(target);
+        if (idx >= 0) {
+          const cols = grid.hasAttribute('data-tv-virtual-movies')
+            ? movieCols
+            : getGridColumnCount(grid, children);
+          const col = idx % cols;
+          if (col > 0 && idx - 1 >= 0) nextNeighbors.push(children[idx - 1]);
+          if (col + 1 < cols && idx + 1 < children.length) nextNeighbors.push(children[idx + 1]);
+          if (idx - cols >= 0) nextNeighbors.push(children[idx - cols]);
+          if (idx + cols < children.length) nextNeighbors.push(children[idx + cols]);
+        }
+      }
+    }
+
+    for (const n of nextNeighbors) {
+      n.classList.add('tv-neighbor');
+    }
+    activeNeighborEls = nextNeighbors;
+  }
+
+  function triggerButtonPulse(el: HTMLElement | null) {
+    if (!el) return;
+    const btn = el.closest<HTMLElement>(
+      '.tv-btn, .tv-sub-btn, .tv-chip, .tv-theme-btn, .tv-alpha-btn, .tv-inline-opt, .tv-nav-tab, .tv-section-link, .tv-all-apps-launch, .tv-all-apps-pin, .exp-btn, .exp-eye-btn, .exp-eye-opt, .player-btn, .who-card'
+    );
+    if (!btn) return;
+    btn.classList.remove('tv-btn-pulsing');
+    void btn.offsetWidth;
+    btn.classList.add('tv-btn-pulsing');
+    window.setTimeout(() => btn.classList.remove('tv-btn-pulsing'), 240);
+  }
+
+  function syncCandidateWithProgress(cand: PreviewCandidate | null, wpMap: Map<string, WatchProgress>): PreviewCandidate | null {
+    if (!cand) return null;
+    const libId = cand.library_item_id || cand.watch_progress?.library_item_id || '';
+    if (libId && wpMap.has(libId)) {
+      const wp = wpMap.get(libId)!;
+      return {
+        ...cand,
+        watch_progress: wp,
+        library_item: cand.library_item ? { ...cand.library_item, watch_progress: wp } : cand.library_item
+      };
+    }
+    return cand;
+  }
+
+  function applyWatchProgressToState(wp: WatchProgress) {
+    if (!wp || !wp.library_item_id) return;
+    const id = wp.library_item_id;
+    const map = new Map<string, WatchProgress>([[id, wp]]);
+    movies = movies.map((m) => (m.id === id ? { ...m, watch_progress: wp } : m));
+    popularUnwatched = popularUnwatched.map((m) => (m.id === id ? { ...m, watch_progress: wp } : m));
+    shows = shows.map((sh) => {
+      let changed = false;
+      const nextSeasons = sh.seasons.map((sea) => ({
+        ...sea,
+        episodes: sea.episodes.map((ep) => {
+          if (ep.id === id) {
+            changed = true;
+            return { ...ep, watch_progress: wp };
+          }
+          return ep;
+        })
+      }));
+      return changed ? { ...sh, watch_progress: wp, seasons: nextSeasons } : sh;
+    });
+    if (expandedItem) {
+      const nextExp = syncCandidateWithProgress(expandedItem, map);
+      if (nextExp && nextExp !== expandedItem) {
+        expandedItem = nextExp;
+        if (nextExp.tmdb_id > 0) {
+          discoverCache.deleteDetails(`${nextExp.media_type}:${nextExp.tmdb_id}`);
+        }
+      }
+    }
+    if (focusedItem) {
+      const nextFoc = syncCandidateWithProgress(focusedItem, map);
+      if (nextFoc && nextFoc !== focusedItem) {
+        focusedItem = nextFoc;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('mediatv:progress', { detail: wp }));
+    }
+  }
+
+  async function refreshLiveProgressList() {
+    if (!paired) return;
+    try {
+      const res = await tvFetch<{ progress?: WatchProgress[] }>('/api/watch-progress');
+      for (const wp of res.progress || []) {
+        applyWatchProgressToState(wp);
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 
   function setFocusedImmediate(cand: PreviewCandidate | null) {
     if (previewDebounceTimer !== null) {
@@ -1607,6 +1738,29 @@
       myListItems = combinedList;
       movies = libRes.movies || [];
       shows = libRes.shows || [];
+      // Keep currently expanded/focused candidate watch_progress live (e.g. immediately after exiting PlayerActivity!)
+      const wpMap = new Map<string, WatchProgress>();
+      for (const cw of continueWatching) {
+        if (cw.progress?.library_item_id) wpMap.set(cw.progress.library_item_id, cw.progress);
+      }
+      for (const m of movies) {
+        if (m.watch_progress) wpMap.set(m.id, m.watch_progress);
+      }
+      for (const sh of shows) {
+        for (const sea of sh.seasons) {
+          for (const ep of sea.episodes) {
+            if (ep.watch_progress) wpMap.set(ep.id, ep.watch_progress);
+          }
+        }
+      }
+      if (expandedItem) {
+        const nextExp = syncCandidateWithProgress(expandedItem, wpMap);
+        if (nextExp) expandedItem = nextExp;
+      }
+      if (focusedItem) {
+        const nextFoc = syncCandidateWithProgress(focusedItem, wpMap);
+        if (nextFoc) focusedItem = nextFoc;
+      }
       persistSnapshotToCache();
       if (!navBarFocused && !appRowFocused && !focusedItem) {
         if (homeUnwatchedItems.length > 0) setFocusedImmediate(candidateFromHomeUnwatched(homeUnwatchedItems[0]));
@@ -2214,6 +2368,11 @@
       return;
     }
 
+    if (e.key === 'Enter' || e.key === ' ') {
+      triggerButtonPulse(activeEl);
+      return;
+    }
+
     if (e.key === 'Backspace' || e.key === 'Escape') {
       e.preventDefault();
       handleSmartTVBack();
@@ -2727,8 +2886,30 @@
     const win = window as unknown as {
       MediaTVHandleBack?: () => 'handled' | 'exit';
       MediaTVOnHomePressed?: () => void;
+      MediaTVOnPlayerClosed?: (payload?: Partial<WatchProgress>) => void;
     };
     win.MediaTVHandleBack = handleSmartTVBack;
+    win.MediaTVOnPlayerClosed = (payload?: Partial<WatchProgress>) => {
+      if (payload?.library_item_id) {
+        const wp: WatchProgress = {
+          user_id: payload.user_id ?? '',
+          library_item_id: payload.library_item_id,
+          position_sec: payload.position_sec ?? 0,
+          duration_sec: payload.duration_sec ?? 0,
+          completed: Boolean(payload.completed),
+          audio_track: payload.audio_track ?? 0,
+          subtitle_track: payload.subtitle_track ?? -1,
+          updated_at: new Date().toISOString()
+        };
+        applyWatchProgressToState(wp);
+        window.dispatchEvent(new CustomEvent('mediatv:playerclosed', { detail: wp }));
+      } else {
+        window.dispatchEvent(new CustomEvent('mediatv:playerclosed'));
+      }
+      window.setTimeout(() => {
+        void loadHomeAndLibrary();
+      }, 350);
+    };
     win.MediaTVOnHomePressed = () => {
       allAppsOpen = false;
       settingsOpen = false;
@@ -2744,10 +2925,26 @@
       leftScrollEl?.scrollTo({ top: 0 });
       queueMicrotask(() => getActiveTopNavEl()?.focus({ preventScroll: true }));
     };
+    const onVisRefresh = () => {
+      if (!document.hidden && paired) {
+        void refreshLiveProgressList();
+      }
+    };
+    const onWinFocus = () => {
+      if (paired) {
+        void refreshLiveProgressList();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisRefresh);
+    window.addEventListener('focus', onWinFocus);
     void bootstrapTV();
     return () => {
       delete win.MediaTVHandleBack;
       delete win.MediaTVOnHomePressed;
+      delete win.MediaTVOnPlayerClosed;
+      document.removeEventListener('visibilitychange', onVisRefresh);
+      window.removeEventListener('focus', onWinFocus);
+      clearTileNeighbors();
       if (previewDebounceTimer !== null) {
         window.clearTimeout(previewDebounceTimer);
         previewDebounceTimer = null;
@@ -2762,9 +2959,16 @@
   <title>Cinema TV</title>
 </svelte:head>
 
-<svelte:window onkeydown={handleTVKeydown} />
+<svelte:window
+  onkeydown={handleTVKeydown}
+  onclick={(e) => triggerButtonPulse(e.target as HTMLElement | null)}
+/>
 
-<div class="tv-shell" style={themeStyle}>
+<div
+  class="tv-shell"
+  style={themeStyle}
+  onfocusin={(e) => updateTileNeighborClasses(e.target as HTMLElement | null)}
+>
   {#if checkingAuth}
     <div class="tv-center-panel">
       <p style="font-size:1.35rem;color:#94a3b8;">Connecting…</p>
@@ -4797,6 +5001,7 @@
     startFromZero={playStartFromZero}
     coverUrl={expandedItem?.backdrop_url || expandedItem?.poster_url || focusedItem?.backdrop_url || focusedItem?.poster_url || ''}
     titleHint={expandedItem?.title || focusedItem?.title || ''}
+    onProgressSaved={(wp) => applyWatchProgressToState(wp)}
     onClose={() => {
       playStartFromZero = false;
       closeModalAndRestoreFocus();
@@ -4953,7 +5158,7 @@
   .tv-sub-btn {
     border: 0;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     color: #ffffff;
     padding: 0.28rem 0.72rem;
     font: inherit;
@@ -4962,24 +5167,25 @@
     white-space: nowrap;
     cursor: pointer;
     flex-shrink: 0;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-sub-btn:hover {
-    background: rgba(255, 255, 255, 0.16);
+    background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .tv-sub-btn.active {
-    background: rgba(255, 255, 255, 0.22);
+    background: #20273a;
     color: #ffffff;
   }
 
   .tv-sub-dropdown {
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
   }
 
   .tv-sub-dropdown.active {
-    background: rgba(255, 255, 255, 0.22);
+    background: #20273a;
   }
 
   .tv-sub-right {
@@ -4988,8 +5194,7 @@
 
   .tv-sub-btn:focus,
   .tv-sub-btn:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
@@ -4999,8 +5204,28 @@
   .tv-chip:active,
   .tv-theme-btn:active,
   .tv-alpha-btn:active,
-  .tv-inline-opt:active {
-    opacity: 0.78;
+  .tv-inline-opt:active,
+  .tv-nav-tab:active,
+  .tv-section-link:active,
+  .tv-all-apps-launch:active,
+  .tv-all-apps-pin:active,
+  :global(.tv-btn-pulsing) {
+    animation: btnPulse 220ms ease-out;
+  }
+
+  @keyframes btnPulse {
+    0% {
+      transform: scale(1);
+      filter: brightness(1);
+    }
+    45% {
+      transform: scale(0.93);
+      filter: brightness(1.28);
+    }
+    100% {
+      transform: scale(1.03);
+      filter: brightness(1);
+    }
   }
 
   .tv-dropdown-grid {
@@ -5021,7 +5246,7 @@
   .tv-search-input {
     flex: 1;
     min-width: 0;
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     color: #f8fafc;
     border: 0;
     border-radius: 10px;
@@ -5031,8 +5256,8 @@
   }
 
   .tv-search-input:focus {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
+    outline: none;
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 24%, #121622);
   }
 
   .tv-theme-grid {
@@ -5047,7 +5272,7 @@
     gap: 0.55rem;
     padding: 0.52rem 0.72rem;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     border: 0;
     color: #ffffff;
     font: inherit;
@@ -5055,16 +5280,17 @@
     font-weight: 600;
     cursor: pointer;
     text-align: left;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-theme-btn.active {
-    background: rgba(255, 255, 255, 0.2);
+    background: #20273a;
   }
 
+  .tv-theme-btn:hover,
   .tv-theme-btn:focus,
   .tv-theme-btn:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
@@ -5078,7 +5304,7 @@
   }
 
   .tv-btn {
-    background: rgba(255, 255, 255, 0.09);
+    background: #121622;
     color: #ffffff;
     border: 0;
     border-radius: 10px;
@@ -5087,10 +5313,11 @@
     font-size: 0.92rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-chip {
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     color: #ffffff;
     border: 0;
     border-radius: 999px;
@@ -5099,28 +5326,39 @@
     font-size: 0.85rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-chip.active,
   .tv-btn-primary {
-    background: rgba(255, 255, 255, 0.22);
+    background: #20273a;
     color: #ffffff;
   }
 
+  .tv-btn:hover,
   .tv-btn:focus,
   .tv-btn:focus-visible,
+  .tv-chip:hover,
   .tv-chip:focus,
   .tv-chip:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .tv-card:focus,
   .tv-card:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
+    transform: scale(1.07);
+    z-index: 4;
+    box-shadow: 0 14px 28px -10px rgba(0, 0, 0, 0.85);
+  }
+
+  .tv-card:global(.tv-neighbor),
+  .tv-card:focus + .tv-card,
+  .tv-card:has(+ .tv-card:focus) {
+    transform: scale(0.91);
+    opacity: 0.8;
   }
 
   .tv-main {
@@ -5154,12 +5392,17 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 0.15rem 0.35rem 1.5rem 0.15rem;
+    padding: 0.35rem 0.5rem 1.5rem 0.35rem;
     display: flex;
     flex-direction: column;
     gap: 0.9rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+  }
+
+  .tv-left-scroll :global(.cinema-grid) {
+    gap: 0.72rem;
+    padding: 0.25rem 0.2rem;
   }
 
   .tv-left-behind {
@@ -5262,8 +5505,7 @@
   .tv-section-link:hover,
   .tv-section-link:focus,
   .tv-section-link:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
@@ -5286,28 +5528,30 @@
     padding: 0.22rem 0.48rem;
     border-radius: 6px;
     border: 0;
-    background: rgba(255, 255, 255, 0.08);
+    background: #121622;
     color: #ffffff;
     font: inherit;
     font-size: 0.78rem;
     font-weight: 700;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-alpha-btn.active {
-    background: rgba(255, 255, 255, 0.22);
+    background: #20273a;
     color: #ffffff;
   }
 
+  .tv-alpha-btn:hover,
   .tv-alpha-btn:focus,
   .tv-alpha-btn:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
 
   .tv-card {
+    position: relative;
     background: transparent;
     border: 0;
     border-radius: 8px;
@@ -5316,12 +5560,13 @@
     text-align: left;
     color: inherit;
     cursor: pointer;
-    contain: layout style paint;
+    transform-origin: center center;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease, box-shadow 160ms ease;
+    will-change: transform;
   }
 
   .tv-card.selected {
-    outline: 2px solid var(--tv-accent, #a78bfa);
-    outline-offset: 1px;
+    outline: none;
   }
 
   /* True 2:3 theatrical poster aspect ratio — zero top/bottom title cropping on artwork-only tiles */
@@ -5394,24 +5639,25 @@
     text-align: left;
     border: 0;
     border-radius: 8px;
-    background: rgba(255, 255, 255, 0.06);
+    background: #121622;
     color: #ffffff;
     padding: 0.4rem 0.68rem;
     font: inherit;
     font-size: 0.86rem;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-inline-opt.active {
-    background: rgba(255, 255, 255, 0.18);
+    background: #20273a;
     color: #ffffff;
   }
 
+  .tv-inline-opt:hover,
   .tv-inline-opt:focus,
   .tv-inline-opt:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }
@@ -5507,10 +5753,10 @@
   .tv-home-strip {
     display: flex;
     flex-wrap: nowrap;
-    gap: 0.65rem;
+    gap: 0.72rem;
     overflow-x: auto;
     overflow-y: hidden;
-    padding: 0.15rem 0.25rem 0.35rem 0.05rem;
+    padding: 0.45rem 0.45rem 0.55rem 0.4rem;
     scrollbar-width: none;
   }
 
@@ -5524,11 +5770,12 @@
   }
 
   .tv-apps-strip {
-    gap: 0.6rem;
-    padding-bottom: 0.25rem;
+    gap: 0.72rem;
+    padding-bottom: 0.45rem;
   }
 
   .tv-app-tile {
+    position: relative;
     flex: 0 0 132px;
     width: 132px;
     display: flex;
@@ -5537,21 +5784,31 @@
     gap: 0.35rem;
     padding: 0.45rem 0.4rem 0.42rem;
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.06);
+    background: #121622;
     border: 0;
-    color: #f1f5f9;
+    color: #ffffff;
     font: inherit;
     cursor: pointer;
-    contain: layout style paint;
+    transform-origin: center center;
+    transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, opacity 160ms ease;
+    will-change: transform;
   }
 
   .tv-app-tile:hover,
   .tv-app-tile:focus,
   .tv-app-tile:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
+    transform: scale(1.07);
+    z-index: 4;
+  }
+
+  .tv-app-tile:global(.tv-neighbor),
+  .tv-app-tile:focus + .tv-app-tile,
+  .tv-app-tile:has(+ .tv-app-tile:focus) {
+    transform: scale(0.91);
+    opacity: 0.8;
   }
 
   .tv-app-icon-wrap {
@@ -5654,14 +5911,15 @@
     gap: 0.65rem;
     padding: 0.45rem 0.68rem;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.06);
+    background: #121622;
     border: 0;
-    color: #f1f5f9;
+    color: #ffffff;
     font: inherit;
     font-size: 0.9rem;
     font-weight: 600;
     text-align: left;
     cursor: pointer;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-all-apps-icon {
@@ -5701,25 +5959,29 @@
     flex-shrink: 0;
     width: 44px;
     border-radius: 10px;
-    background: rgba(255, 255, 255, 0.06);
+    background: #121622;
     border: 0;
-    color: #94a3b8;
+    color: #ffffff;
     font: inherit;
     font-size: 1.1rem;
     cursor: pointer;
     display: grid;
     place-items: center;
+    transition: background-color 140ms ease, transform 140ms ease;
   }
 
   .tv-all-apps-pin.pinned {
-    background: var(--tv-accent-soft, #2e1065);
+    background: #20273a;
     color: #facc15;
   }
 
+  .tv-all-apps-launch:hover,
+  .tv-all-apps-launch:focus,
   .tv-all-apps-launch:focus-visible,
+  .tv-all-apps-pin:hover,
+  .tv-all-apps-pin:focus,
   .tv-all-apps-pin:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 1px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
   }

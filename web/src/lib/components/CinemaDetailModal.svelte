@@ -757,14 +757,19 @@
     return candidate.watch_progress?.library_item_id || candidate.library_item_id || details?.library_item_id || '';
   });
 
-  const effectiveProgress = $derived(
-    isTV && drillLevel === 'episode' && selectedEpisode
+  let liveProgress = $state<WatchProgress | null>(null);
+
+  const effectiveProgress = $derived.by(() => {
+    if (liveProgress && localPlayableId && liveProgress.library_item_id === localPlayableId) {
+      return liveProgress;
+    }
+    return isTV && drillLevel === 'episode' && selectedEpisode
       ? selectedEpisode.watch_progress || null
       : details?.watch_progress ||
           candidate.watch_progress ||
           candidate.library_item?.watch_progress ||
-          null
-  );
+          null;
+  });
   const effectiveDurationSec = $derived(
     isTV && drillLevel === 'episode' && selectedEpisode
       ? selectedEpisode.duration_sec || 0
@@ -780,6 +785,47 @@
   // 2) else if NZBs available -> Download & Play
   // 3) else -> Monitor
   const showPrimaryPlayOrAction = $derived(!isTV || drillLevel === 'episode');
+
+  $effect(() => {
+    const id = localPlayableId;
+    if (!id) {
+      liveProgress = null;
+      return;
+    }
+    const fetchProgress = async () => {
+      try {
+        const res = await reqJSON<{ progress?: WatchProgress[] }>('/api/watch-progress');
+        const hit = (res.progress || []).find((p) => p.library_item_id === id) || null;
+        if (id === localPlayableId && hit) liveProgress = hit;
+      } catch {
+        // non-fatal
+      }
+    };
+    void fetchProgress();
+    if (typeof window === 'undefined') return;
+    const onVis = () => {
+      if (!document.hidden && id === localPlayableId) void fetchProgress();
+    };
+    const onFocus = () => {
+      if (id === localPlayableId) void fetchProgress();
+    };
+    const onProgressEvent = (ev: Event) => {
+      const wp = (ev as CustomEvent<WatchProgress | undefined>).detail;
+      if (wp && wp.library_item_id === id) liveProgress = wp;
+    };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('mediatv:progress', onProgressEvent);
+    const timer = window.setInterval(() => {
+      if (!document.hidden && id === localPlayableId) void fetchProgress();
+    }, 60_000);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('mediatv:progress', onProgressEvent);
+      window.clearInterval(timer);
+    };
+  });
 
   function handleModalKeydown(e: KeyboardEvent) {
     if (theaterTarget) return;
@@ -804,6 +850,7 @@
     selectedSeasonNum = null;
     selectedEpisodeNum = null;
     eyePopupOpen = false;
+    liveProgress = null;
     movieMonitored = false;
     theaterTarget = null;
     tvSeasons = [];
@@ -950,9 +997,20 @@
                 data-tv-focusable
                 onclick={() => onPlayItem(localPlayableId, playbackState.startFromZero)}
               >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <polygon points="6 4 20 12 6 20 6 4" />
-                </svg>
+                {#if playbackState.mode === 'resume'}
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4" />
+                  </svg>
+                  <span>Resume</span>
+                  <span class="icon-pipe" aria-hidden="true">|</span>
+                  <span style="font-variant-numeric:tabular-nums;">{playbackState.resumeTimestamp}</span>
+                {:else if playbackState.mode === 'watch_again'}
+                  <span>↺ Watch Again</span>
+                {:else}
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                    <polygon points="6 4 20 12 6 20 6 4" />
+                  </svg>
+                {/if}
               </button>
             {:else if integratedStreamProvider}
               <button

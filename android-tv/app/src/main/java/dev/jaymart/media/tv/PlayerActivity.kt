@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultAllocator
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.ui.PlayerView
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -49,6 +50,11 @@ class PlayerActivity : AppCompatActivity() {
     private var itemId: String = ""
     private var tvToken: String = ""
     private var firstFrameRendered: Boolean = false
+    private var lastKnownPosMs: Long = 0L
+    private var lastKnownDurMs: Long = 0L
+    private var lastCompleted: Boolean = false
+    private var transientRetryCount: Int = 0
+    private var pendingRetryRunnable: Runnable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val ioExecutor = Executors.newSingleThreadExecutor()
@@ -57,10 +63,11 @@ class PlayerActivity : AppCompatActivity() {
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
+    // Save watch progress to Postgres every 1 minute (60s) during playback (plus on pause/stop/error/exit)
     private val progressSyncRunnable = object : Runnable {
         override fun run() {
             syncWatchProgress()
-            mainHandler.postDelayed(this, 15_000L)
+            mainHandler.postDelayed(this, PROGRESS_SYNC_INTERVAL_MS)
         }
     }
 
@@ -163,6 +170,7 @@ class PlayerActivity : AppCompatActivity() {
             .build()
 
         val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(6))
         val exo = ExoPlayer.Builder(this)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
@@ -176,25 +184,62 @@ class PlayerActivity : AppCompatActivity() {
 
         exo.setMediaItem(mediaItemBuilder.build())
         if (resumeSec > 5.0) {
-            exo.seekTo((resumeSec * 1000.0).toLong())
+            lastKnownPosMs = (resumeSec * 1000.0).toLong()
+            exo.seekTo(lastKnownPosMs)
         }
         exo.playWhenReady = true
         exo.addListener(object : Player.Listener {
             override fun onRenderedFirstFrame() {
+                transientRetryCount = 0
+                errorText.visibility = View.GONE
                 hideSplash()
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY && !firstFrameRendered) {
-                    // Fallback hide if audio-only or surface already ready
-                    mainHandler.postDelayed({ hideSplash() }, 250L)
+                if (playbackState == Player.STATE_READY) {
+                    transientRetryCount = 0
+                    errorText.visibility = View.GONE
+                    if (exo.duration > 0) lastKnownDurMs = exo.duration
+                    if (!firstFrameRendered) {
+                        // Fallback hide if audio-only or surface already ready
+                        mainHandler.postDelayed({ hideSplash() }, 250L)
+                    }
                 } else if (playbackState == Player.STATE_ENDED) {
+                    lastCompleted = true
                     syncWatchProgress(forceCompleted = true)
-                    finish()
+                    finishWithProgressResult()
                 }
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (exo.currentPosition > 0) lastKnownPosMs = exo.currentPosition
+                if (exo.duration > 0) lastKnownDurMs = exo.duration
+                // Always persist current watch progress immediately on any playback error
+                syncWatchProgress()
+
+                val isTransient = isTransientSourceError(error)
+                if (isTransient && transientRetryCount < MAX_TRANSIENT_RETRIES && !isFinishing && !isDestroyed) {
+                    transientRetryCount++
+                    val backoffMs = 1500L * transientRetryCount
+                    loadingSpinner.visibility = View.VISIBLE
+                    errorText.visibility = View.GONE
+                    splashContainer.visibility = View.VISIBLE
+                    firstFrameRendered = false
+                    pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val retryTask = Runnable {
+                        val activeExo = player ?: return@Runnable
+                        if (isFinishing || isDestroyed) return@Runnable
+                        if (lastKnownPosMs > 0) {
+                            activeExo.seekTo(lastKnownPosMs)
+                        }
+                        activeExo.prepare()
+                        activeExo.playWhenReady = true
+                    }
+                    pendingRetryRunnable = retryTask
+                    mainHandler.postDelayed(retryTask, backoffMs)
+                    return
+                }
+
                 loadingSpinner.visibility = View.GONE
                 splashContainer.visibility = View.VISIBLE
                 errorText.text = error.localizedMessage ?: "Playback error (${error.errorCodeName})"
@@ -211,7 +256,22 @@ class PlayerActivity : AppCompatActivity() {
                 titleBanner.visibility = if (firstFrameRendered) visibility else View.GONE
             }
         )
-        mainHandler.postDelayed(progressSyncRunnable, 15_000L)
+        mainHandler.postDelayed(progressSyncRunnable, PROGRESS_SYNC_INTERVAL_MS)
+    }
+
+    private fun isTransientSourceError(error: PlaybackException): Boolean {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
+            PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+            PlaybackException.ERROR_CODE_TIMEOUT -> true
+            else -> false
+        }
     }
 
     private fun parseHeaders(raw: String): Map<String, String> {
@@ -258,10 +318,15 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun syncWatchProgress(forceCompleted: Boolean = false) {
-        val exo = player ?: return
+        val exo = player
+        if (exo != null) {
+            if (exo.currentPosition > 0) lastKnownPosMs = exo.currentPosition
+            if (exo.duration > 0) lastKnownDurMs = exo.duration
+        }
         if (serverUrl.isBlank() || itemId.isBlank()) return
-        val posSec = (exo.currentPosition / 1000.0).coerceAtLeast(0.0)
-        val durSec = if (exo.duration > 0) exo.duration / 1000.0 else 0.0
+        val posSec = (lastKnownPosMs / 1000.0).coerceAtLeast(0.0)
+        val durSec = (lastKnownDurMs / 1000.0).coerceAtLeast(0.0)
+        if (forceCompleted) lastCompleted = true
         val payload = JSONObject().apply {
             put("position_sec", posSec)
             put("duration_sec", durSec)
@@ -284,6 +349,18 @@ class PlayerActivity : AppCompatActivity() {
                 // non-fatal background sync error
             }
         }
+    }
+
+    private fun finishWithProgressResult() {
+        val posSec = (lastKnownPosMs / 1000.0).coerceAtLeast(0.0)
+        val durSec = (lastKnownDurMs / 1000.0).coerceAtLeast(0.0)
+        lastClosedProgress = ClosedProgress(
+            itemId = itemId,
+            positionSec = posSec,
+            durationSec = durSec,
+            completed = lastCompleted
+        )
+        finish()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -317,7 +394,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_BACK -> {
                 syncWatchProgress()
-                finish()
+                finishWithProgressResult()
                 true
             }
             else -> super.onKeyDown(keyCode, event)
@@ -330,16 +407,42 @@ class PlayerActivity : AppCompatActivity() {
         player?.pause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        syncWatchProgress()
+    }
+
     override fun onDestroy() {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         mainHandler.removeCallbacks(progressSyncRunnable)
         syncWatchProgress()
+        if (lastClosedProgress == null && itemId.isNotBlank()) {
+            lastClosedProgress = ClosedProgress(
+                itemId = itemId,
+                positionSec = (lastKnownPosMs / 1000.0).coerceAtLeast(0.0),
+                durationSec = (lastKnownDurMs / 1000.0).coerceAtLeast(0.0),
+                completed = lastCompleted
+            )
+        }
         player?.release()
         player = null
         ioExecutor.shutdown()
         super.onDestroy()
     }
 
+    data class ClosedProgress(
+        val itemId: String,
+        val positionSec: Double,
+        val durationSec: Double,
+        val completed: Boolean
+    )
+
     companion object {
+        @Volatile
+        var lastClosedProgress: ClosedProgress? = null
+
+        private const val PROGRESS_SYNC_INTERVAL_MS = 60_000L
+        private const val MAX_TRANSIENT_RETRIES = 4
         const val EXTRA_STREAM_URL = "stream_url"
         const val EXTRA_TITLE = "title"
         const val EXTRA_COVER_URL = "cover_url"
