@@ -2341,13 +2341,17 @@
       focusTopNav();
       return 'handled';
     }
-    // When running as the Android TV system Home Launcher, Back stays on Home (never finishes the activity!)
+    // Always navigate all the way back to Home before ever asking to exit
+    if (activeTab !== 'home') {
+      exitPromptVisible = false;
+      switchTabOnNavFocus('home');
+      leftScrollEl?.scrollTo({ top: 0 });
+      queueMicrotask(() => getActiveTopNavEl()?.focus({ preventScroll: true }));
+      return 'handled';
+    }
+    // When running as the Android TV system Home Launcher, Back NEVER exits!
     if (getTVBridge()?.isDefaultLauncher?.()) {
       exitPromptVisible = false;
-      if (activeTab !== 'home') {
-        switchTabOnNavFocus('home');
-        queueMicrotask(() => getActiveTopNavEl()?.focus({ preventScroll: true }));
-      }
       return 'handled';
     }
     const now = Date.now();
@@ -5878,8 +5882,7 @@
 
   .tv-apps-strip {
     gap: 0.72rem;
-    padding-top: 0.75rem;
-    padding-bottom: 0.85rem;
+    padding: 0.95rem 0.65rem 0.95rem 0.35rem;
   }
 
   .tv-app-tile {
