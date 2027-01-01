@@ -198,19 +198,17 @@ func TestHomeOverviewCuratedRows(t *testing.T) {
 		t.Errorf("popular_unwatched[1] = %+v, want Severance S01E02 with watch_progress attached", got.PopularUnwatched[1])
 	}
 
-	// Verify popular_discover: interleaved movie/tv (1001, 2001, 1002, 2002), 1001 cross-referenced as in_library, and 0 live TMDB calls!
-	if len(got.PopularDiscover) != 4 {
-		t.Fatalf("popular_discover len = %d, want 4: %+v", len(got.PopularDiscover), got.PopularDiscover)
+	// Verify popular_discover: excludes owned library title 1001, leaving 3 unowned discover items (2001, 1002, 2002), and 0 live TMDB calls!
+	if len(got.PopularDiscover) != 3 {
+		t.Fatalf("popular_discover len = %d, want 3: %+v", len(got.PopularDiscover), got.PopularDiscover)
 	}
-	if got.PopularDiscover[0].MediaType != "movie" || got.PopularDiscover[1].MediaType != "tv" ||
-		got.PopularDiscover[2].MediaType != "movie" || got.PopularDiscover[3].MediaType != "tv" {
-		t.Errorf("popular_discover not interleaved movie/tv: %+v", got.PopularDiscover)
-	}
-	if got.PopularDiscover[0].LocalStatus != LocalStatusInLibrary {
-		t.Errorf("popular_discover[0].LocalStatus = %q, want %q", got.PopularDiscover[0].LocalStatus, LocalStatusInLibrary)
-	}
-	if got.PopularDiscover[1].LocalStatus != LocalStatusNotInLibrary {
-		t.Errorf("popular_discover[1].LocalStatus = %q, want %q", got.PopularDiscover[1].LocalStatus, LocalStatusNotInLibrary)
+	for i, it := range got.PopularDiscover {
+		if it.TMDBID == 1001 {
+			t.Errorf("popular_discover[%d] unexpectedly included owned title 1001", i)
+		}
+		if it.LocalStatus != LocalStatusNotInLibrary {
+			t.Errorf("popular_discover[%d].LocalStatus = %q, want %q", i, it.LocalStatus, LocalStatusNotInLibrary)
+		}
 	}
 	if calls := cat.discoverCalls.Load(); calls != 0 {
 		t.Errorf("expected 0 live TMDB Discover calls during /api/tv/home, got %d", calls)

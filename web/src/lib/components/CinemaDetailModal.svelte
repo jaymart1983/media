@@ -518,7 +518,6 @@
 
   async function applyWatchlistAction(action: 'save' | 'monitor' | 'both') {
     const tmdbID = details?.tmdb_id || candidate.tmdb_id;
-    const mediaType = details?.media_type || candidate.media_type;
     if (!tmdbID || actionBusy) return;
     actionBusy = true;
     eyePopupOpen = false;

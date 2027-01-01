@@ -1520,7 +1520,7 @@
               <span class="status-pill info">
                 {selectedSeason.total_count}
                 {#if isWatchlistedOrTracked}
-                  {' | '}
+                  <span> | </span>
                   <span class:count-red={selectedSeason.missing_count > 0 && Boolean(nzbCount && nzbCount > 0)}>
                     {selectedSeason.owned_count}
                   </span>
@@ -1553,7 +1553,7 @@
                 <span class="status-pill info">
                   {tvSeasons.length}S · {tvSummary.total}
                   {#if isWatchlistedOrTracked}
-                    {' | '}
+                    <span> | </span>
                     <span class:count-red={tvSummary.missing > 0 && Boolean(nzbCount && nzbCount > 0)}>
                       {tvSummary.owned}
                     </span>
@@ -2043,7 +2043,7 @@
                       <span class="exp-season-badge">
                         {sea.total_count}
                         {#if isWatchlistedOrTracked}
-                          {' | '}
+                          <span> | </span>
                           <span class:count-red={missingHasNzb}>{sea.owned_count}</span>
                         {/if}
                       </span>

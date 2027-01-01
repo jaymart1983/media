@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Live-Stream Guard for Living Room Chromecast (192.168.1.111)
-# Returns exit code 0 ONLY when the Chromecast is idle (safe to update/reload),
+# Live-Stream Guard for a LAN Android TV / Chromecast device.
+# Usage: ./chromecast-guard.sh <chromecast-lan-ip>  (or set CHROMECAST_IP env var)
+# Returns exit code 0 ONLY when the device is idle (safe to update/reload),
 # or exit code 2 when any media app or playback session is active.
 set -euo pipefail
 
-CHROMECAST_IP="${1:-192.168.1.111}"
+CHROMECAST_IP="${1:-${CHROMECAST_IP:?Pass Chromecast LAN IP as arg 1 or CHROMECAST_IP env var}}"
 UNRAID_HOST="${UNRAID_HOST:-unraid}"
 
 OUT="$(ssh -o BatchMode=yes "${UNRAID_HOST}" "docker exec media-app-1 sh -c '

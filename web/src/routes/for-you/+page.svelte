@@ -176,7 +176,9 @@
           onclick={() => {
             try {
               localStorage.setItem('media.last_viewer_id', v.id);
-            } catch {}
+            } catch {
+              // ignore
+            }
             void loadForYou(v.id, false);
           }}
         >

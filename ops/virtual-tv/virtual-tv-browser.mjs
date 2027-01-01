@@ -2,18 +2,18 @@
 /**
  * Virtual TV Browser Sandbox (Chromecast HD 960x540 exact viewport + D-pad + MediaTVBridge mock)
  *
- * Launches headless Chromium against staging (default http://192.168.10.211:8099/tv),
+ * Launches headless Chromium against staging (default http://127.0.0.1:8099/tv),
  * injects a realistic Android TV MediaTVBridge mock, exercises D-pad navigation across
  * Home, TV, Movies, Discover, and Expanded Details, asserts zero uncaught page errors,
  * and saves PNG screenshots to OUT_DIR for visual review.
  *
  * Usage:
- *   TV_URL=http://192.168.10.211:8099/tv TV_TOKEN=<device_token> node ops/virtual-tv/virtual-tv-browser.mjs
+ *   TV_URL=http://<staging-host>:8099/tv TV_TOKEN=<device_token> node ops/virtual-tv/virtual-tv-browser.mjs
  */
 import fs from 'node:fs';
 import path from 'node:path';
 
-const TV_URL = process.env.TV_URL || 'http://192.168.10.211:8099/tv';
+const TV_URL = process.env.TV_URL || 'http://127.0.0.1:8099/tv';
 const TV_TOKEN = process.env.TV_TOKEN || '';
 const OUT_DIR = process.env.OUT_DIR || '/tmp/virtual-tv-shots';
 

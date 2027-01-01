@@ -122,9 +122,6 @@
   let checkingAuth = $state(true);
 
   // Pairing / 4-digit Link Code state
-  let pairCode = $state('');
-  let pollSecret = $state('');
-  let pairStatus = $state<'idle' | 'pending' | 'expired' | 'error'>('idle');
   let pairOrigin = $state('');
   let pairError = $state('');
   let claimDigits = $state('');
@@ -1416,31 +1413,6 @@
     }
   }
 
-  function formattedPairCode(): string {
-    if (pairCode.length === 6) return `${pairCode.slice(0, 3)}-${pairCode.slice(3)}`;
-    return pairCode;
-  }
-
-  async function startPairing() {
-    pairStatus = 'pending';
-    pairError = '';
-    try {
-      const res = await fetch('/api/tv/pair/start', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device_name: 'Living Room TV' })
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as { code: string; poll_secret: string };
-      pairCode = data.code;
-      pollSecret = data.poll_secret;
-      beginPolling();
-    } catch (e) {
-      pairStatus = 'error';
-      pairError = e instanceof Error ? e.message : 'Unable to start pairing';
-    }
-  }
-
   function stopPolling() {
     if (pollTimer !== null) {
       window.clearInterval(pollTimer);
@@ -1452,34 +1424,6 @@
     if (!tok || typeof window === 'undefined') return;
     const bridge = (window as unknown as { MediaTVBridge?: { onPaired?: (t: string) => void } }).MediaTVBridge;
     bridge?.onPaired?.(tok);
-  }
-
-  function beginPolling() {
-    stopPolling();
-    pollTimer = window.setInterval(async () => {
-      if (!pairCode || !pollSecret) return;
-      try {
-        const res = await fetch(
-          `/api/tv/pair/poll?code=${encodeURIComponent(pairCode)}&secret=${encodeURIComponent(pollSecret)}`
-        );
-        if (!res.ok) return;
-        const data = (await res.json()) as { status: string; device_token?: string };
-        if (data.status === 'approved' && data.device_token) {
-          stopPolling();
-          tvToken = data.device_token;
-          localStorage.setItem(TV_TOKEN_STORAGE_KEY, tvToken);
-          notifyNativeBridgePaired(tvToken);
-          paired = true;
-          connectTVStream();
-          await loadAllTabs();
-        } else if (data.status === 'expired') {
-          stopPolling();
-          pairStatus = 'expired';
-        }
-      } catch {
-        // retry next tick
-      }
-    }, 3000);
   }
 
   function connectTVStream() {
