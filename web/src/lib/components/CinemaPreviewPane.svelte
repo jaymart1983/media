@@ -3010,7 +3010,7 @@
   .exp-similar-card {
     position: relative;
     transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
-    transform-origin: center top;
+    transform-origin: center center;
   }
 
   .exp-season-tile:focus,
@@ -3019,8 +3019,7 @@
   .exp-cast-card:focus-visible,
   .exp-similar-card:focus,
   .exp-similar-card:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: transparent;
     transform: scale(1.18);
     z-index: 25;
@@ -3076,7 +3075,7 @@
     display: flex;
     gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.3rem 0.65rem 2.15rem 0.35rem;
+    padding: 1.1rem 0.65rem 1.1rem 0.35rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }
@@ -3261,7 +3260,7 @@
     display: flex;
     gap: 0.72rem;
     overflow-x: auto;
-    padding: 0.3rem 0.65rem 2.15rem 0.35rem;
+    padding: 1.1rem 0.65rem 1.1rem 0.35rem;
     scrollbar-width: thin;
     scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
   }

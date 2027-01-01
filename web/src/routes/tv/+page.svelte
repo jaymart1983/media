@@ -660,11 +660,10 @@
     if (!isTile) return;
 
     let ox: 'left' | 'center' | 'right' = 'center';
-    let oy: 'top' | 'center' | 'bottom' = 'center';
+    const oy = 'center';
 
     const strip = target.closest<HTMLElement>('.tv-home-strip, .exp-season-strip, .exp-horiz-strip');
     if (strip) {
-      oy = 'top';
       if (!target.previousElementSibling) ox = 'left';
       else if (!target.nextElementSibling) ox = 'right';
     } else {
@@ -682,15 +681,9 @@
               : getGridColumnCount(grid, children)
           );
           const col = idx % cols;
-          const row = Math.floor(idx / cols);
-          const lastRow = Math.floor((children.length - 1) / cols);
 
           if (col === 0) ox = 'left';
           else if (col === cols - 1) ox = 'right';
-
-          if (row === 0) oy = 'top';
-          else if (row === lastRow && lastRow > 0) oy = 'bottom';
-          else oy = 'center';
         }
       }
     }
@@ -5457,9 +5450,8 @@
 
   .tv-card:focus,
   .tv-card:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
-    transform: scale(1.24);
+    outline: none;
+    transform: scale(1.22);
     z-index: 25;
     box-shadow: 0 18px 34px -8px rgba(0, 0, 0, 0.92);
   }
@@ -5509,7 +5501,7 @@
 
   .tv-left-scroll :global(.cinema-grid) {
     gap: 0.68rem;
-    padding: 0.3rem 0.25rem 1.85rem;
+    padding: 1.15rem 0.25rem;
     overflow: visible;
   }
 
@@ -5578,7 +5570,7 @@
   .tv-section h2 {
     position: relative;
     z-index: 1;
-    margin: 0 0 0.35rem;
+    margin: 0;
     font-size: 1.05rem;
     letter-spacing: -0.01em;
   }
@@ -5589,7 +5581,7 @@
     display: flex;
     align-items: center;
     gap: 0.65rem;
-    margin-bottom: 0.35rem;
+    margin-bottom: 0;
   }
 
   .tv-section-link {
@@ -5871,7 +5863,7 @@
     gap: 0.72rem;
     overflow-x: auto;
     overflow-y: visible;
-    padding: 0.3rem 0.65rem 2.3rem 0.35rem;
+    padding: 1.15rem 0.65rem 1.15rem 0.35rem;
     scrollbar-width: none;
   }
 
@@ -5886,7 +5878,8 @@
 
   .tv-apps-strip {
     gap: 0.72rem;
-    padding-bottom: 1.5rem;
+    padding-top: 0.75rem;
+    padding-bottom: 0.85rem;
   }
 
   .tv-app-tile {
@@ -5904,7 +5897,7 @@
     color: #ffffff;
     font: inherit;
     cursor: pointer;
-    transform-origin: center top;
+    transform-origin: center center;
     transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease;
     will-change: transform;
   }
@@ -5912,8 +5905,7 @@
   .tv-app-tile:hover,
   .tv-app-tile:focus,
   .tv-app-tile:focus-visible {
-    outline: 3px solid var(--tv-accent, #7c3aed);
-    outline-offset: 2px;
+    outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
     transform: scale(1.16);
