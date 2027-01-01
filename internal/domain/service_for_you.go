@@ -1,19 +1,18 @@
 package domain
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 )
 
 func (s *Service) handleListHouseholdViewers(w http.ResponseWriter, r *http.Request) {
@@ -441,10 +440,11 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 		wg            sync.WaitGroup
 	)
 
+	reqUserID := userIDFromReq(r)
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		aiPicks = s.generateGeminiForYouPicks(ctx, viewer, contextLabel, holiday.Label, recentTitles, topGenreNames, familySafe, watchedKeys, ownedByKey)
+		aiPicks = s.generateGeminiForYouPicks(ctx, reqUserID, viewer, contextLabel, holiday.Label, recentTitles, topGenreNames, familySafe, watchedKeys, ownedByKey)
 	}()
 	go func() {
 		defer wg.Done()
@@ -574,6 +574,7 @@ func (s *Service) handleForYou(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) generateGeminiForYouPicks(
 	ctx context.Context,
+	userID string,
 	viewer *HouseholdViewer,
 	contextLabel string,
 	holidayLabel string,
@@ -584,7 +585,7 @@ func (s *Service) generateGeminiForYouPicks(
 	ownedByKey map[string]CinemaLibraryItem,
 ) []DiscoverItem {
 	cfg := s.resolver.Resolve(ctx)
-	if strings.TrimSpace(cfg.GeminiAPIKey) == "" || s.discoverCache == nil {
+	if !ai.IsConfigured(cfg.GeminiAPIKey) || s.discoverCache == nil {
 		return nil
 	}
 	model := strings.TrimSpace(cfg.GeminiModel)
@@ -628,42 +629,24 @@ Return ONLY valid JSON array with no markdown fences: [{"title":"Exact Title","y
 	}
 	rawReq, _ := json.Marshal(reqBody)
 
-	aiCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	aiCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:generateContent?key=%s", url.PathEscape(model), url.QueryEscape(strings.TrimSpace(cfg.GeminiAPIKey)))
-	httpReq, err := http.NewRequestWithContext(aiCtx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+	raw, err := ai.DoGeminiGenerateContent(aiCtx, ai.GeminiCallOptions{
+		AppSlug:      "media",
+		UserID:       strings.TrimSpace(userID),
+		ThreadID:     "",
+		GeminiAPIKey: strings.TrimSpace(cfg.GeminiAPIKey),
+		HTTPClient:   &http.Client{Timeout: 15 * time.Second},
+	}, model, rawReq)
+	if err != nil || raw == nil || raw.StatusCode < 200 || raw.StatusCode >= 300 {
+		return nil
+	}
+
+	text, err := ai.ExtractGeminiText(raw.Body)
 	if err != nil {
 		return nil
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(httpReq)
-	if err != nil || resp == nil {
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil
-	}
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-	if err != nil {
-		return nil
-	}
-
-	var gResp struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.Unmarshal(bodyBytes, &gResp); err != nil || len(gResp.Candidates) == 0 || len(gResp.Candidates[0].Content.Parts) == 0 {
-		return nil
-	}
-
-	text := strings.TrimSpace(gResp.Candidates[0].Content.Parts[0].Text)
+	text = strings.TrimSpace(text)
 	text = strings.TrimPrefix(text, "```json")
 	text = strings.TrimPrefix(text, "```")
 	text = strings.TrimSuffix(text, "```")

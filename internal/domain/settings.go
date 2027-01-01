@@ -2,12 +2,15 @@ package domain
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 )
 
 type settingSpec struct {
@@ -303,25 +306,45 @@ func (r *SettingsResolver) TestIntegrations(ctx context.Context, httpClient *htt
 		}
 	}
 
-	// 2. Gemini AI
-	if cfg.GeminiAPIKey == "" {
+	// 2. AI Provider (agy bridge primary + Gemini fallback)
+	if !ai.IsConfigured(cfg.GeminiAPIKey) {
 		results = append(results, IntegrationTestResult{Service: "gemini", Configured: false, OK: false, Message: "Optional — deterministic audit active"})
 	} else {
 		model := cfg.GeminiModel
 		if model == "" {
 			model = "gemini-2.5-flash"
 		}
-		endpoint := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s?key=%s", model, cfg.GeminiAPIKey)
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		resp, err := httpClient.Do(req)
+		pingPayload, _ := json.Marshal(map[string]any{
+			"contents": []map[string]any{
+				{"parts": []map[string]string{{"text": "Reply with OK."}}},
+			},
+			"generationConfig": map[string]any{
+				"maxOutputTokens": 8,
+				"temperature":     0,
+			},
+		})
+		raw, err := ai.DoGeminiGenerateContent(ctx, ai.GeminiCallOptions{
+			AppSlug:      "media",
+			UserID:       "",
+			ThreadID:     "",
+			GeminiAPIKey: strings.TrimSpace(cfg.GeminiAPIKey),
+			HTTPClient:   httpClient,
+		}, model, pingPayload)
 		if err != nil {
 			results = append(results, IntegrationTestResult{Service: "gemini", Configured: true, OK: false, Message: err.Error()})
 		} else {
-			_ = resp.Body.Close()
-			ok := resp.StatusCode >= 200 && resp.StatusCode < 300
-			msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
+			ok := raw != nil && raw.StatusCode >= 200 && raw.StatusCode < 300
+			provider := "gemini"
+			code := 0
+			if raw != nil {
+				code = raw.StatusCode
+				if raw.Provider != "" {
+					provider = raw.Provider
+				}
+			}
+			msg := fmt.Sprintf("HTTP %d", code)
 			if ok {
-				msg = fmt.Sprintf("Connected to Gemini (%s)", model)
+				msg = fmt.Sprintf("Connected to AI via %s (%s)", provider, model)
 			}
 			results = append(results, IntegrationTestResult{Service: "gemini", Configured: true, OK: ok, Message: msg})
 		}

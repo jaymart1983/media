@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jaymart1983/homelab-ops/platform/pkg/ai"
 	"github.com/jaymart1983/homelab-ops/platform/pkg/sse"
 	"github.com/jaymart1983/media/internal/usenet"
 )
@@ -353,13 +353,17 @@ func (e *MediaAuditEngine) RunAudit(ctx context.Context, trigger string, userID 
 		"usenet_paused":            usenetPaused,
 	}
 
-	// 5. Gemini AI Triage with graceful deterministic fallback
+	// 5. AI Triage (agy bridge primary with Gemini fallback, graceful deterministic fallback)
 	aiProvider := "deterministic"
 	summary, recs := buildDeterministicSummary(stats, moviesCount, showsCount, tvEpCount, usenetServersCount, usenetFailedJobs, usenetPaused, subtitleMismatchCount, corruptCount, findings, criticalCount, warningCount)
 	cfg := e.resolver.Resolve(ctx)
-	if cfg.GeminiAPIKey != "" {
-		if aiSummary, aiRecs, err := e.generateGeminiTriage(ctx, cfg, metrics, findings); err == nil && strings.TrimSpace(aiSummary) != "" {
-			aiProvider = "gemini"
+	if ai.IsConfigured(cfg.GeminiAPIKey) {
+		if aiSummary, aiRecs, usedProvider, err := e.generateGeminiTriage(ctx, cfg, userID, metrics, findings); err == nil && strings.TrimSpace(aiSummary) != "" {
+			if usedProvider != "" {
+				aiProvider = usedProvider
+			} else {
+				aiProvider = "gemini"
+			}
 			summary = aiSummary
 			if len(aiRecs) > 0 {
 				recs = aiRecs
@@ -448,7 +452,7 @@ func buildDeterministicSummary(
 	return strings.Join(parts, " "), recs
 }
 
-func (e *MediaAuditEngine) generateGeminiTriage(ctx context.Context, cfg IntegrationConfig, metrics map[string]any, findings []AuditFinding) (string, []string, error) {
+func (e *MediaAuditEngine) generateGeminiTriage(ctx context.Context, cfg IntegrationConfig, userID string, metrics map[string]any, findings []AuditFinding) (string, []string, string, error) {
 	model := cfg.GeminiModel
 	if model == "" {
 		model = "gemini-2.5-flash"
@@ -473,44 +477,47 @@ func (e *MediaAuditEngine) generateGeminiTriage(ctx context.Context, cfg Integra
 		},
 	})
 
-	endpoint := fmt.Sprintf("%s/models/%s:generateContent?key=%s", e.geminiBase, model, cfg.GeminiAPIKey)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody))
+	opts := ai.GeminiCallOptions{
+		Config: ai.Config{
+			GeminiBaseURL: e.geminiBase,
+		},
+		AppSlug:      "media",
+		UserID:       strings.TrimSpace(userID),
+		ThreadID:     "",
+		GeminiAPIKey: strings.TrimSpace(cfg.GeminiAPIKey),
+		HTTPClient:   e.httpClient,
+	}
+	raw, err := ai.DoGeminiGenerateContent(ctx, opts, model, reqBody)
 	if err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := e.httpClient.Do(req)
+	if raw == nil || raw.StatusCode < 200 || raw.StatusCode >= 300 {
+		code := 0
+		if raw != nil {
+			code = raw.StatusCode
+		}
+		return "", nil, "", fmt.Errorf("ai triage HTTP %d", code)
+	}
+	rawText, err := ai.ExtractGeminiText(raw.Body)
 	if err != nil {
-		return "", nil, err
+		return "", nil, raw.Provider, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", nil, fmt.Errorf("gemini HTTP %d", resp.StatusCode)
+	rawText = strings.TrimSpace(rawText)
+	rawText = strings.TrimPrefix(rawText, "```json")
+	rawText = strings.TrimPrefix(rawText, "```")
+	rawText = strings.TrimSuffix(rawText, "```")
+	rawText = strings.TrimSpace(rawText)
+	if rawText == "" {
+		return "", nil, raw.Provider, fmt.Errorf("empty ai response")
 	}
-	var parsed struct {
-		Candidates []struct {
-			Content struct {
-				Parts []struct {
-					Text string `json:"text"`
-				} `json:"parts"`
-			} `json:"content"`
-		} `json:"candidates"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
-		return "", nil, err
-	}
-	if len(parsed.Candidates) == 0 || len(parsed.Candidates[0].Content.Parts) == 0 {
-		return "", nil, fmt.Errorf("empty gemini response")
-	}
-	rawText := strings.TrimSpace(parsed.Candidates[0].Content.Parts[0].Text)
 	var out struct {
 		ExecutiveSummary string   `json:"executive_summary"`
 		Recommendations  []string `json:"recommendations"`
 	}
 	if err := json.Unmarshal([]byte(rawText), &out); err != nil {
-		return rawText, nil, nil
+		return rawText, nil, raw.Provider, nil
 	}
-	return out.ExecutiveSummary, out.Recommendations, nil
+	return out.ExecutiveSummary, out.Recommendations, raw.Provider, nil
 }
 
 func (e *MediaAuditEngine) ApplyFix(ctx context.Context, finding *AuditFinding, userID string) (*FixResult, error) {
