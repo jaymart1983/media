@@ -1564,18 +1564,55 @@
     });
   }
 
-  function triggerNativeUpdateCheck() {
+  async function reloadTVApp() {
+    settingsOpen = false;
+    try {
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.update().catch(() => {})));
+      }
+    } catch {
+      // ignore cache clear errors
+    }
+    window.location.replace(`/tv?r=${Date.now()}`);
+  }
+
+  async function triggerNativeUpdateCheck() {
     const bridge = (
       window as unknown as {
         MediaTVBridge?: { checkForUpdate?: () => void };
       }
     ).MediaTVBridge;
-    if (bridge?.checkForUpdate) {
-      bridge.checkForUpdate();
-      updateCheckMsg = 'Checking server for a newer Google TV APK…';
-    } else {
-      updateCheckMsg = 'Running in web browser (APK self-updater is active inside the Google TV app).';
+    const uaMatch = navigator.userAgent.match(/MediaTVHybrid\/([0-9.]+)/);
+    const installedVer = uaMatch ? uaMatch[1] : '';
+    if (!bridge?.checkForUpdate) {
+      updateCheckMsg = 'Web browser mode — use Reload App for latest UI.';
+      return;
     }
+    updateCheckMsg = 'Checking for update…';
+    bridge.checkForUpdate();
+    try {
+      const res = await fetch('/api/tv/app/version.json', { headers: tvHeaders() });
+      if (res.ok) {
+        const meta = (await res.json()) as { version_name?: string; version_code?: number };
+        const latest = (meta.version_name || '').trim();
+        if (latest && installedVer && latest === installedVer) {
+          updateCheckMsg = `Up to date (v${installedVer})`;
+          return;
+        }
+        if (latest) {
+          updateCheckMsg = `v${latest} available — downloading…`;
+          return;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    updateCheckMsg = installedVer ? `Checked (installed v${installedVer})` : 'Checked for APK update';
   }
 
   function stopPolling() {
@@ -5385,7 +5422,10 @@
           <p style="margin:0;color:#38bdf8;font-size:0.86rem;">{updateCheckMsg}</p>
         {/if}
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
-          <button type="button" class="tv-btn" data-tv-focusable onclick={triggerNativeUpdateCheck}>
+          <button type="button" class="tv-btn tv-btn-primary" data-tv-focusable onclick={() => void reloadTVApp()}>
+            Reload App
+          </button>
+          <button type="button" class="tv-btn" data-tv-focusable onclick={() => void triggerNativeUpdateCheck()}>
             Check for APK Update
           </button>
           {#if tvToken}
