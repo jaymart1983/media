@@ -1,6 +1,7 @@
 package dev.jaymart.media.tv
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
@@ -17,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.util.Base64
 import android.view.KeyEvent
 import android.view.View
@@ -34,6 +36,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,6 +66,57 @@ class MainActivity : AppCompatActivity() {
     private var backLongPressFired = false
     private var pendingRouteAction: String? = null
     private var retryReloadCount = 0
+    @Volatile private var searchVoiceReady = false
+
+    private val voiceSearchLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val matches = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val transcript = matches?.firstOrNull()?.trim().orEmpty()
+            if (transcript.isNotEmpty() && ::webView.isInitialized) {
+                val quoted = JSONObject.quote(transcript)
+                webView.evaluateJavascript(
+                    "(function(){ if (typeof window.MediaTVOnVoiceResult === 'function') window.MediaTVOnVoiceResult($quoted); })();",
+                    null
+                )
+            }
+        }
+    }
+
+    private fun dispatchRawRemoteKeyToWeb(keyCode: Int, scanCode: Int, keyName: String) {
+        runOnUiThread {
+            if (!::webView.isInitialized) return@runOnUiThread
+            val payload = JSONObject().apply {
+                put("keyCode", keyCode)
+                put("scanCode", scanCode)
+                put("keyName", keyName)
+            }.toString()
+            webView.evaluateJavascript(
+                "(function(){ if (typeof window.MediaTVOnRemoteKey === 'function') window.MediaTVOnRemoteKey($payload); })();",
+                null
+            )
+        }
+    }
+
+    private fun launchVoiceRecognition(): Boolean {
+        return try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search Media")
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+            runOnUiThread {
+                try {
+                    voiceSearchLauncher.launch(intent)
+                } catch (_: Throwable) {
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private val backLongPressRunnable = Runnable {
         backLongPressFired = true
@@ -397,10 +451,6 @@ class MainActivity : AppCompatActivity() {
         )
         webView.loadUrl("$serverUrl/tv", noCacheHeaders)
         webView.requestFocus()
-        val savedToken = prefs.getString(KEY_TV_TOKEN, "").orEmpty()
-        if (savedToken.isNotBlank()) {
-            SelfUpdater.checkForUpdate(this, serverUrl, savedToken, BuildConfig.VERSION_CODE)
-        }
     }
 
     private fun normalizeServerUrl(raw: String): String? {
@@ -451,21 +501,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildInstalledAppsJson(): String {
         val pm = packageManager
-        val intent = Intent(Intent.ACTION_MAIN).apply {
-            addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER)
-        }
-        val resolvedList = try {
-            pm.queryIntentActivities(intent, 0)
-        } catch (_: Throwable) {
-            emptyList<ResolveInfo>()
-        }
-
         val unique = LinkedHashMap<String, ResolveInfo>()
-        for (ri in resolvedList) {
-            val pkg = ri.activityInfo?.packageName ?: continue
-            if (pkg == packageName) continue
-            if (!unique.containsKey(pkg)) {
-                unique[pkg] = ri
+        val categories = listOf(Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER)
+        for (cat in categories) {
+            val intent = Intent(Intent.ACTION_MAIN).apply { addCategory(cat) }
+            val resolvedList = try {
+                pm.queryIntentActivities(intent, 0)
+            } catch (_: Throwable) {
+                emptyList<ResolveInfo>()
+            }
+            for (ri in resolvedList) {
+                val pkg = ri.activityInfo?.packageName ?: continue
+                if (pkg == packageName) continue
+                if (!unique.containsKey(pkg)) {
+                    unique[pkg] = ri
+                }
             }
         }
 
@@ -578,6 +628,60 @@ class MainActivity : AppCompatActivity() {
                 handleTVBackPress()
             }
         })
+    }
+
+    override fun onPause() {
+        super.onPause()
+        RemoteButtonService.remoteCaptureMode = false
+        RemoteButtonService.rawKeyListener = null
+    }
+
+    override fun onDestroy() {
+        RemoteButtonService.remoteCaptureMode = false
+        RemoteButtonService.rawKeyListener = null
+        super.onDestroy()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        // 1. Remote Buttons capture mode: suspend ALL mapped/system actions & forward raw key to WebView
+        if (RemoteButtonService.remoteCaptureMode && !RemoteButtonService.isProtectedNavOrSystemKey(keyCode)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                dispatchRawRemoteKeyToWeb(keyCode, event.scanCode, RemoteButtonService.friendlyKeyName(keyCode))
+            }
+            return true
+        }
+
+        // 2. Voice mic button interception when Search tab/box is active (zero system IME popup)
+        if (
+            !RemoteButtonService.remoteCaptureMode &&
+            searchVoiceReady &&
+            (keyCode == KeyEvent.KEYCODE_VOICE_ASSIST ||
+                keyCode == KeyEvent.KEYCODE_SEARCH ||
+                keyCode == KeyEvent.KEYCODE_ASSIST)
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                launchVoiceRecognition()
+            }
+            return true
+        }
+
+        // 3. Instant 0ms mapped key execution inside Media TV
+        if (!RemoteButtonService.remoteCaptureMode && !RemoteButtonService.isProtectedNavOrSystemKey(keyCode)) {
+            val mappedAction = RemoteButtonService.lookupAction(this, keyCode)
+            if (!mappedAction.isNullOrBlank()) {
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    if (mappedAction.startsWith("app:") || mappedAction == "device_settings") {
+                        RemoteButtonService.executeMappedAction(this, mappedAction)
+                    } else {
+                        dispatchRouteActionToWeb(mappedAction)
+                    }
+                }
+                return true
+            }
+        }
+
+        return super.dispatchKeyEvent(event)
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -804,8 +908,70 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getInstalledApps(): String {
+            return listInstalledApps()
+        }
+
+        @JavascriptInterface
         fun isRemoteRemapperEnabled(): Boolean {
             return RemoteButtonService.isEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun isRemoteServiceEnabled(): Boolean {
+            return RemoteButtonService.isEnabled(this@MainActivity)
+        }
+
+        @JavascriptInterface
+        fun setRemoteCaptureMode(enabled: Boolean): Boolean {
+            RemoteButtonService.remoteCaptureMode = enabled
+            RemoteButtonService.rawKeyListener = if (enabled) {
+                { kc, sc, name -> dispatchRawRemoteKeyToWeb(kc, sc, name) }
+            } else {
+                null
+            }
+            return true
+        }
+
+        @JavascriptInterface
+        fun setButtonMappings(json: String): Boolean {
+            return RemoteButtonService.setAllMappingsJson(this@MainActivity, json)
+        }
+
+        @JavascriptInterface
+        fun getAppVersionCode(): Int {
+            return BuildConfig.VERSION_CODE
+        }
+
+        @JavascriptInterface
+        fun getAppVersionName(): String {
+            return BuildConfig.VERSION_NAME
+        }
+
+        @JavascriptInterface
+        fun downloadAndInstallUpdate(apkUrl: String): Boolean {
+            val serverUrl = prefs.getString(KEY_SERVER_URL, "")?.trimEnd('/').orEmpty()
+            val token = prefs.getString(KEY_TV_TOKEN, "").orEmpty().trim()
+            val raw = apkUrl.trim()
+            val resolved = when {
+                raw.startsWith("http://") || raw.startsWith("https://") -> raw
+                raw.startsWith("/") && serverUrl.isNotEmpty() -> "$serverUrl$raw"
+                serverUrl.isNotEmpty() -> "$serverUrl/api/tv/app/latest.apk"
+                else -> return false
+            }
+            SelfUpdater.downloadAndInstall(this@MainActivity, resolved, token)
+            return true
+        }
+
+        @JavascriptInterface
+        fun setSearchVoiceReady(ready: Boolean): Boolean {
+            searchVoiceReady = ready
+            return true
+        }
+
+        @JavascriptInterface
+        fun startVoiceSearch(): Boolean {
+            return launchVoiceRecognition()
         }
 
         @JavascriptInterface
@@ -871,8 +1037,6 @@ class MainActivity : AppCompatActivity() {
             val clean = tvToken.trim()
             if (clean.isEmpty()) return
             prefs.edit().putString(KEY_TV_TOKEN, clean).apply()
-            val serverUrl = prefs.getString(KEY_SERVER_URL, null) ?: return
-            SelfUpdater.checkForUpdate(this@MainActivity, serverUrl, clean, BuildConfig.VERSION_CODE)
         }
 
         @JavascriptInterface

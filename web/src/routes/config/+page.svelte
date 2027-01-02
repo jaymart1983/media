@@ -1,6 +1,7 @@
 <script lang="ts">
   import { apiFetch, AppearanceSettingsPanel, ConnectedAiPanel } from '@mwap/ui';
   import MediaFlowStudio from '$lib/components/MediaFlowStudio.svelte';
+  import RemoteButtonsModal from '$lib/components/RemoteButtonsModal.svelte';
   import {
     mediaStore,
     type HouseholdViewer,
@@ -767,6 +768,8 @@
           {/if}
         {/if}
       </div>
+
+      <RemoteButtonsModal inline={true} />
 
       <div class="mwap-card" style="padding:1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:0.75rem;">
         <div>

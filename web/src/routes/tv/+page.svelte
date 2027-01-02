@@ -3,7 +3,9 @@
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
+  import RemoteButtonsModal, { type RemoteButtonEntry } from '$lib/components/RemoteButtonsModal.svelte';
   import SmartPlayMenu from '$lib/components/SmartPlayMenu.svelte';
+  import TVCompactKeyboard from '$lib/components/TVCompactKeyboard.svelte';
   import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
   import {
@@ -55,9 +57,13 @@
     getProvisionedToken?: () => string;
     onPaired?: (t: string) => void;
     checkForUpdate?: () => void;
+    downloadAndInstallUpdate?: (apkUrl: string) => boolean;
+    getAppVersionCode?: () => number;
+    getAppVersionName?: () => string;
     openServerSettings?: () => void;
     quitApp?: () => void;
     listInstalledApps?: () => string;
+    getInstalledApps?: () => string;
     launchApp?: (packageName: string) => boolean;
     launchDeepLink?: (packageName: string, deepLinkUrl: string, webUrl: string, title: string) => boolean;
     openDeviceSettings?: (section?: string) => boolean | void;
@@ -66,12 +72,17 @@
     isWatchTrackerEnabled?: () => boolean;
     openNotificationListenerSettings?: () => boolean;
     isRemoteRemapperEnabled?: () => boolean;
+    isRemoteServiceEnabled?: () => boolean;
     openAccessibilitySettings?: () => boolean;
     getRemoteButtonMappings?: () => string;
     setRemoteButtonMapping?: (keyCode: number, action: string, label: string) => string;
+    setButtonMappings?: (json: string) => boolean;
+    setRemoteCaptureMode?: (enabled: boolean) => boolean;
     removeRemoteButtonMapping?: (keyCode: number) => string;
     startRemoteKeyCapture?: () => boolean;
     cancelRemoteKeyCapture?: () => void;
+    setSearchVoiceReady?: (ready: boolean) => boolean;
+    startVoiceSearch?: () => boolean;
   }
 
   interface RemoteButtonMapping {
@@ -79,24 +90,6 @@
     action: string;
     label: string;
   }
-
-  const REMOTE_ACTION_OPTIONS: { action: string; label: string }[] = [
-    { action: 'tab:home', label: 'Home' },
-    { action: 'tab:for_you', label: 'For You' },
-    { action: 'tab:discover', label: 'Discover (All)' },
-    { action: 'discover:8', label: 'Discover: Netflix' },
-    { action: 'discover:337', label: 'Discover: Disney+' },
-    { action: 'discover:9', label: 'Discover: Prime Video' },
-    { action: 'discover:15', label: 'Discover: Hulu' },
-    { action: 'discover:1899', label: 'Discover: Max' },
-    { action: 'discover:520', label: 'Discover: Discovery+' },
-    { action: 'discover:350', label: 'Discover: Apple TV+' },
-    { action: 'discover:386', label: 'Discover: Peacock' },
-    { action: 'discover:531', label: 'Discover: Paramount+' },
-    { action: 'tab:movies', label: 'Movies' },
-    { action: 'tab:tv', label: 'TV Shows' },
-    { action: 'tab:search', label: 'Search' }
-  ];
 
   function getTVBridge(): MediaTVBridgeAPI | undefined {
     if (typeof window === 'undefined') return undefined;
@@ -189,8 +182,21 @@
   let watchTrackerEnabled = $state(false);
   let remoteRemapperEnabled = $state(false);
   let remoteMappings = $state<RemoteButtonMapping[]>([]);
-  let capturingRemoteKey = $state(false);
-  let capturedRemoteKey = $state<{ keyCode: number; label: string } | null>(null);
+  let remoteButtonsOpen = $state(false);
+  let remoteButtonsRef = $state<{ handleBack: () => boolean } | null>(null);
+
+  // Silent Periodic App Update Check + Settings Gear Badge (#1002)
+  let isNativeAPK = $state(false);
+  let installedAppCode = $state(0);
+  let installedAppVersion = $state('');
+  let updateAvailable = $state(false);
+  let latestAppVersion = $state('');
+  let latestApkUrl = $state('/api/tv/app/latest.apk');
+  let checkingUpdate = $state(false);
+
+  // Compact Upper-Right 1/3 TV Keyboard + Voice Search (#1014)
+  let searchKeyboardOpen = $state(false);
+  let voiceListening = $state(false);
   let myListItems = $state<WatchlistItem[]>([]);
   let popularUnwatched = $state<CinemaLibraryItem[]>([]);
   let popularDiscover = $state<DiscoverItem[]>([]);
@@ -1744,38 +1750,148 @@
     window.location.replace(`/tv?r=${Date.now()}`);
   }
 
-  async function triggerNativeUpdateCheck() {
-    const bridge = (
-      window as unknown as {
-        MediaTVBridge?: { checkForUpdate?: () => void };
-      }
-    ).MediaTVBridge;
-    const uaMatch = navigator.userAgent.match(/MediaTVHybrid\/([0-9.]+)/);
-    const installedVer = uaMatch ? uaMatch[1] : '';
-    if (!bridge?.checkForUpdate) {
-      updateCheckMsg = 'Web browser mode — use Reload App for latest UI.';
-      return;
+  function detectInstalledAPKVersion() {
+    const bridge = getTVBridge();
+    const uaMatch = typeof navigator !== 'undefined' ? navigator.userAgent.match(/MediaTVHybrid\/([0-9.]+)/) : null;
+    isNativeAPK = Boolean(bridge?.checkForUpdate || bridge?.downloadAndInstallUpdate || uaMatch);
+    const nativeCode = typeof bridge?.getAppVersionCode === 'function' ? Number(bridge.getAppVersionCode() || 0) : 0;
+    const nativeName = typeof bridge?.getAppVersionName === 'function' ? String(bridge.getAppVersionName() || '').trim() : '';
+    installedAppVersion = nativeName || (uaMatch ? uaMatch[1] : '');
+    if (nativeCode > 0) {
+      installedAppCode = nativeCode;
+    } else if (installedAppVersion) {
+      const parts = installedAppVersion.split('.');
+      const last = Number(parts[parts.length - 1] || 0);
+      if (Number.isFinite(last) && last > 0) installedAppCode = last;
     }
-    updateCheckMsg = 'Checking for update…';
-    bridge.checkForUpdate();
+  }
+
+  async function runSilentUpdateCheck(force = false) {
+    detectInstalledAPKVersion();
+    if (!isNativeAPK || !paired) return;
     try {
-      const res = await fetch('/api/tv/app/version.json', { headers: tvHeaders() });
-      if (res.ok) {
-        const meta = (await res.json()) as { version_name?: string; version_code?: number };
-        const latest = (meta.version_name || '').trim();
-        if (latest && installedVer && latest === installedVer) {
-          updateCheckMsg = `Up to date (v${installedVer})`;
-          return;
-        }
-        if (latest) {
-          updateCheckMsg = `v${latest} available — downloading…`;
-          return;
-        }
+      const url = force ? '/api/tv-app/latest?force=1' : '/api/tv-app/latest';
+      const res = await fetch(url, { headers: tvHeaders() });
+      if (!res.ok) return;
+      const meta = (await res.json()) as {
+        version_code?: number;
+        version_name?: string;
+        apk_url?: string;
+      };
+      const remoteCode = Number(meta.version_code || 0);
+      const remoteName = String(meta.version_name || '').trim().replace(/^v/i, '');
+      const apkUrl = String(meta.apk_url || '/api/tv/app/latest.apk').trim();
+      const isNewer =
+        (remoteCode > 0 && installedAppCode > 0 && remoteCode > installedAppCode) ||
+        (remoteName !== '' && installedAppVersion !== '' && remoteName !== installedAppVersion && remoteCode >= installedAppCode);
+      if (isNewer && remoteName) {
+        updateAvailable = true;
+        latestAppVersion = remoteName;
+        latestApkUrl = apkUrl;
+      } else if (force) {
+        updateAvailable = false;
       }
     } catch {
-      // ignore
+      // silent background check
     }
-    updateCheckMsg = installedVer ? `Checked (installed v${installedVer})` : 'Checked for APK update';
+  }
+
+  async function handleTopSettingsUpdateClick() {
+    const bridge = getTVBridge();
+    if (updateAvailable && latestAppVersion) {
+      updateCheckMsg = `Downloading v${latestAppVersion}…`;
+      if (typeof bridge?.downloadAndInstallUpdate === 'function') {
+        bridge.downloadAndInstallUpdate(latestApkUrl || '/api/tv/app/latest.apk');
+      } else if (typeof bridge?.checkForUpdate === 'function') {
+        bridge.checkForUpdate();
+      }
+      return;
+    }
+    checkingUpdate = true;
+    updateCheckMsg = '';
+    try {
+      await runSilentUpdateCheck(true);
+      if (!updateAvailable) {
+        updateCheckMsg = installedAppVersion ? `Up to date (v${installedAppVersion})` : 'Up to date';
+      }
+    } finally {
+      checkingUpdate = false;
+    }
+  }
+
+  function openRemoteButtonsPage() {
+    settingsOpen = false;
+    remoteButtonsOpen = true;
+    queueMicrotask(() => {
+      document.querySelector<HTMLElement>('.rb-fullscreen-panel [data-tv-focusable]')?.focus({ preventScroll: true });
+    });
+  }
+
+  function closeRemoteButtonsPage() {
+    remoteButtonsOpen = false;
+    refreshNativeServiceStatus();
+    openSettingsDrawer();
+  }
+
+  function applyVoiceSearchTranscript(rawText: string) {
+    const cleaned = (rawText || '').trim();
+    voiceListening = false;
+    if (!cleaned) return;
+    searchKeyboardOpen = false;
+    searchQuery = cleaned;
+    onSearchInput();
+    queueMicrotask(() => {
+      const inp = document.querySelector<HTMLInputElement>('[data-tv-search-input]');
+      inp?.focus({ preventScroll: true });
+    });
+  }
+
+  function triggerVoiceSearch() {
+    const bridge = getTVBridge();
+    if (typeof bridge?.startVoiceSearch === 'function') {
+      voiceListening = true;
+      const ok = bridge.startVoiceSearch();
+      if (!ok) voiceListening = false;
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+      webkitSpeechRecognition?: new () => {
+        lang: string;
+        interimResults: boolean;
+        maxAlternatives: number;
+        onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+        onerror: (() => void) | null;
+        onend: (() => void) | null;
+        start: () => void;
+      };
+    };
+    const SR = w.SpeechRecognition || w.webkitSpeechRecognition;
+    if (!SR) return;
+    try {
+      const rec = new SR();
+      rec.lang = 'en-US';
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      voiceListening = true;
+      rec.onresult = (ev) => {
+        const text = ev.results?.[0]?.[0]?.transcript || '';
+        applyVoiceSearchTranscript(text);
+      };
+      rec.onerror = () => (voiceListening = false);
+      rec.onend = () => (voiceListening = false);
+      rec.start();
+    } catch {
+      voiceListening = false;
+    }
   }
 
   function stopPolling() {
@@ -2611,6 +2727,16 @@
       closePlatformDropdown();
       return 'handled';
     }
+    if (remoteButtonsOpen) {
+      if (remoteButtonsRef?.handleBack()) return 'handled';
+      closeRemoteButtonsPage();
+      return 'handled';
+    }
+    if (searchKeyboardOpen) {
+      searchKeyboardOpen = false;
+      queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-search-input]')?.focus({ preventScroll: true }));
+      return 'handled';
+    }
     if (settingsOpen) {
       closeSettingsDrawer();
       return 'handled';
@@ -2675,13 +2801,20 @@
 
   // 100% Deterministic Zone-Aware 10-foot D-pad Navigation
   function handleTVKeydown(e: KeyboardEvent) {
-    if (playingItemId || whoPrompt || smartPlayReq) return;
+    if (playingItemId || whoPrompt || smartPlayReq || searchKeyboardOpen) return;
 
     const activeEl = document.activeElement as HTMLElement | null;
-    if (activeEl && activeEl.tagName === 'INPUT') {
-      if (e.key === 'Escape' || e.key === 'ArrowUp') {
+    if (activeEl && activeEl.hasAttribute('data-tv-search-input')) {
+      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowUp') {
         e.preventDefault();
         focusTopNav();
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const clearBtn = document.querySelector<HTMLElement>('[data-tv-search-clear]:not([disabled])') ||
+          document.querySelector<HTMLElement>('[data-tv-search-voice]');
+        clearBtn?.focus({ preventScroll: true });
         return;
       }
       if (e.key === 'ArrowDown') {
@@ -2692,6 +2825,20 @@
           focusTVElement(first);
         }
         return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        searchKeyboardOpen = true;
+        return;
+      }
+      return;
+    }
+
+    if (activeEl && activeEl.tagName === 'INPUT') {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (remoteButtonsOpen) remoteButtonsRef?.handleBack();
+        else focusTopNav();
       }
       return;
     }
@@ -2762,6 +2909,8 @@
 
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
+      document.querySelector('.rb-submodal') ||
+      document.querySelector('.rb-fullscreen-panel') ||
       document.querySelector('.ldd-card') ||
       document.querySelector('.ep-context-menu') ||
       document.querySelector('.tv-context-menu') ||
@@ -3285,15 +3434,32 @@
   }
 
   function refreshNativeServiceStatus() {
+    detectInstalledAPKVersion();
     const bridge = getTVBridge();
     watchTrackerEnabled = Boolean(bridge?.isWatchTrackerEnabled?.());
-    remoteRemapperEnabled = Boolean(bridge?.isRemoteRemapperEnabled?.());
+    remoteRemapperEnabled = Boolean(bridge?.isRemoteServiceEnabled?.() ?? bridge?.isRemoteRemapperEnabled?.());
     try {
       const raw = bridge?.getRemoteButtonMappings?.() || '[]';
       const parsed = JSON.parse(raw) as RemoteButtonMapping[];
       remoteMappings = Array.isArray(parsed) ? parsed : [];
     } catch {
       remoteMappings = [];
+    }
+  }
+
+  async function syncRemoteMappingsFromServer() {
+    if (!paired) return;
+    try {
+      const res = await fetch('/api/tv/remote-buttons', { headers: tvHeaders() });
+      if (!res.ok) return;
+      const data = (await res.json()) as { mappings?: RemoteButtonEntry[] };
+      if (Array.isArray(data?.mappings) && data.mappings.length > 0) {
+        remoteMappings = data.mappings;
+        const activeOnly = data.mappings.filter((m) => m.action && m.action.trim() !== '');
+        getTVBridge()?.setButtonMappings?.(JSON.stringify(activeOnly));
+      }
+    } catch {
+      // non-fatal background sync
     }
   }
 
@@ -3355,9 +3521,28 @@
     }
   }
 
-  function remoteActionLabel(action: string): string {
-    return REMOTE_ACTION_OPTIONS.find((o) => o.action === action)?.label || action;
-  }
+  $effect(() => {
+    const ready = Boolean(
+      activeTab === 'search' &&
+        !settingsOpen &&
+        !remoteButtonsOpen &&
+        !expandedItem &&
+        !playingItemId &&
+        !whoPrompt &&
+        !smartPlayReq
+    );
+    getTVBridge()?.setSearchVoiceReady?.(ready);
+    if (activeTab !== 'search' && searchKeyboardOpen) {
+      searchKeyboardOpen = false;
+    }
+  });
+
+  $effect(() => {
+    if (paired) {
+      void runSilentUpdateCheck(false);
+      void syncRemoteMappingsFromServer();
+    }
+  });
 
   $effect(() => {
     const win = window as unknown as {
@@ -3365,19 +3550,23 @@
       MediaTVOnHomePressed?: () => void;
       MediaTVOnPlayerClosed?: (payload?: Partial<WatchProgress>) => void;
       MediaTVHandleRemoteAction?: (action: string) => void;
-      MediaTVOnRemoteKeyCaptured?: (keyCode: number, label: string) => void;
+      MediaTVOnVoiceResult?: (transcript: string) => void;
     };
     win.MediaTVHandleBack = handleSmartTVBack;
     win.MediaTVHandleRemoteAction = handleRemoteAction;
-    win.MediaTVOnRemoteKeyCaptured = (keyCode: number, label: string) => {
-      capturingRemoteKey = false;
-      capturedRemoteKey = { keyCode, label };
+    win.MediaTVOnVoiceResult = (transcript: string) => {
+      applyVoiceSearchTranscript(transcript);
     };
     const onPreloadError = () => {
       window.location.reload();
     };
     window.addEventListener('vite:preloadError', onPreloadError);
     refreshNativeServiceStatus();
+    const updatePollInterval = window.setInterval(() => {
+      if (paired && !document.hidden) {
+        void runSilentUpdateCheck(false);
+      }
+    }, 30 * 60 * 1000);
     win.MediaTVOnPlayerClosed = (payload?: Partial<WatchProgress>) => {
       if (payload?.library_item_id) {
         const wp: WatchProgress = {
@@ -3417,6 +3606,8 @@
     const onVisRefresh = () => {
       if (!document.hidden && paired) {
         refreshNativeServiceStatus();
+        void runSilentUpdateCheck(false);
+        void syncRemoteMappingsFromServer();
         void refreshLiveProgressList();
         void loadHomeAndLibrary();
       }
@@ -3472,11 +3663,12 @@
     window.addEventListener('media:library-changed', onLibraryChanged);
     void bootstrapTV();
     return () => {
+      window.clearInterval(updatePollInterval);
       delete win.MediaTVHandleBack;
       delete win.MediaTVOnHomePressed;
       delete win.MediaTVOnPlayerClosed;
       delete win.MediaTVHandleRemoteAction;
-      delete win.MediaTVOnRemoteKeyCaptured;
+      delete win.MediaTVOnVoiceResult;
       window.removeEventListener('vite:preloadError', onPreloadError);
       document.removeEventListener('visibilitychange', onVisRefresh);
       window.removeEventListener('focus', onWinFocus);
@@ -3644,7 +3836,7 @@
           onfocus={() => switchTabOnNavFocus('search')}
           onclick={() => activateTabAndFocusFirst('search')}
         >
-          🔍 Search
+          Search
         </button>
         <button
           type="button"
@@ -3707,15 +3899,19 @@
         <button
           type="button"
           class="tv-nav-tab tv-gear-btn"
-          aria-label="TV Settings"
-          title="TV Settings"
+          class:has-update={updateAvailable}
+          aria-label={updateAvailable ? `TV Settings (Update to ${latestAppVersion} available)` : 'TV Settings'}
+          title={updateAvailable ? `Update to ${latestAppVersion} available` : 'TV Settings'}
           data-tv-focusable
           data-tv-topbar
           data-tv-gear
           onfocus={clearTileSelectionForNav}
           onclick={openSettingsDrawer}
         >
-          ⚙
+          <span>⚙</span>
+          {#if updateAvailable}
+            <span class="tv-gear-update-badge" aria-hidden="true">↓</span>
+          {/if}
         </button>
       </div>
     </header>
@@ -4270,29 +4466,45 @@
             <section class="tv-section">
               <div class="tv-search-box">
                 <input
-                  type="search"
+                  type="text"
                   class="tv-search-input"
-                  placeholder="Type or use voice mic to search movies, TV, actors, genres…"
+                  inputmode="none"
+                  readonly={isNativeAPK}
+                  placeholder={voiceListening ? 'Listening… speak now' : 'Press OK to type, or press remote mic to speak…'}
                   bind:value={searchQuery}
                   oninput={onSearchInput}
                   onfocus={() => (navBarFocused = false)}
+                  onclick={() => {
+                    searchKeyboardOpen = true;
+                  }}
                   data-tv-focusable
                   data-tv-search-input
                 />
-                {#if searchQuery}
-                  <button
-                    type="button"
-                    class="tv-btn"
-                    data-tv-focusable
-                    onclick={() => {
-                      searchQuery = '';
-                      searchRemoteItems = [];
-                      document.querySelector<HTMLInputElement>('[data-tv-search-input]')?.focus();
-                    }}
-                  >
-                    Clear
-                  </button>
-                {/if}
+                <button
+                  type="button"
+                  class="tv-btn"
+                  data-tv-focusable
+                  data-tv-search-clear
+                  disabled={!searchQuery}
+                  onclick={() => {
+                    searchQuery = '';
+                    searchRemoteItems = [];
+                    searchKeyboardOpen = false;
+                    document.querySelector<HTMLInputElement>('[data-tv-search-input]')?.focus({ preventScroll: true });
+                  }}
+                >
+                  Clear
+                </button>
+                <button
+                  type="button"
+                  class="tv-btn"
+                  class:tv-btn-primary={voiceListening}
+                  data-tv-focusable
+                  data-tv-search-voice
+                  onclick={triggerVoiceSearch}
+                >
+                  {voiceListening ? 'Listening…' : 'Voice'}
+                </button>
               </div>
 
               {#if !searchQuery.trim()}
@@ -5513,6 +5725,32 @@
     <aside class="tv-settings-drawer" data-tv-modal-scroll>
       <h2 style="margin:0;font-size:1.3rem;">TV Settings</h2>
 
+      {#if isNativeAPK}
+        <section class="tv-settings-group tv-settings-update-top">
+          <div style="display:flex;align-items:center;gap:0.65rem;flex-wrap:wrap;">
+            <button
+              type="button"
+              class="tv-btn"
+              class:tv-btn-primary={updateAvailable}
+              disabled={checkingUpdate}
+              data-tv-focusable
+              onclick={() => void handleTopSettingsUpdateClick()}
+            >
+              {#if checkingUpdate}
+                Checking…
+              {:else if updateAvailable && latestAppVersion}
+                Update to {latestAppVersion}
+              {:else}
+                Check for Update
+              {/if}
+            </button>
+            {#if updateCheckMsg}
+              <span style="font-size:0.84rem;color:#94a3b8;">{updateCheckMsg}</span>
+            {/if}
+          </div>
+        </section>
+      {/if}
+
       <section class="tv-settings-group">
         <h3>Auto-Play Trailers on Focus</h3>
         <div style="display:flex;gap:0.6rem;flex-wrap:wrap;align-items:flex-start;">
@@ -5707,99 +5945,20 @@
         </section>
 
         <section class="tv-settings-group">
-          <h3>Remote Button Remapper</h3>
+          <h3>Remote Buttons</h3>
           <div style="display:flex;gap:0.55rem;flex-wrap:wrap;align-items:center;">
             <span class="status-pill {remoteRemapperEnabled ? 'ok' : 'warn'}">
-              {remoteRemapperEnabled ? 'Helper Active' : 'Accessibility Off'}
+              {remoteRemapperEnabled ? 'Hardware Partner-Key Intercept: Enabled' : 'Hardware Partner-Key Intercept: Off'}
             </span>
-            <button
-              type="button"
-              class="tv-btn"
-              data-tv-focusable
-              onclick={() => getTVBridge()?.openAccessibilitySettings?.()}
-            >
-              {remoteRemapperEnabled ? 'Accessibility' : 'Enable Helper'}
-            </button>
             <button
               type="button"
               class="tv-btn tv-btn-primary"
               data-tv-focusable
-              onclick={() => {
-                if (capturingRemoteKey) {
-                  capturingRemoteKey = false;
-                  getTVBridge()?.cancelRemoteKeyCapture?.();
-                } else {
-                  capturedRemoteKey = null;
-                  capturingRemoteKey = true;
-                  getTVBridge()?.startRemoteKeyCapture?.();
-                }
-              }}
+              onclick={openRemoteButtonsPage}
             >
-              {capturingRemoteKey ? 'Press Remote Button Now…' : '+ Capture Remote Button'}
+              Remote Buttons ({remoteMappings.filter((m) => m.action).length} mapped)
             </button>
           </div>
-
-          {#if capturedRemoteKey}
-            <div style="display:flex;flex-direction:column;gap:0.45rem;padding-top:0.35rem;">
-              <strong style="font-size:0.86rem;color:#38bdf8;">
-                Captured: {capturedRemoteKey.label} — Pick action:
-              </strong>
-              <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
-                {#each REMOTE_ACTION_OPTIONS as opt (opt.action)}
-                  <button
-                    type="button"
-                    class="tv-chip"
-                    data-tv-focusable
-                    onclick={() => {
-                      if (!capturedRemoteKey) return;
-                      const updated = getTVBridge()?.setRemoteButtonMapping?.(
-                        capturedRemoteKey.keyCode,
-                        opt.action,
-                        capturedRemoteKey.label
-                      );
-                      if (updated) {
-                        try {
-                          remoteMappings = JSON.parse(updated) as RemoteButtonMapping[];
-                        } catch {
-                          // ignore
-                        }
-                      }
-                      capturedRemoteKey = null;
-                    }}
-                  >
-                    {opt.label}
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/if}
-
-          {#if remoteMappings.length > 0}
-            <div style="display:flex;flex-direction:column;gap:0.4rem;padding-top:0.25rem;">
-              {#each remoteMappings as rm (rm.key_code)}
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;padding:0.4rem 0.65rem;border-radius:10px;background:#121622;font-size:0.82rem;">
-                  <span><strong>{rm.label}</strong> → {remoteActionLabel(rm.action)}</span>
-                  <button
-                    type="button"
-                    class="tv-chip"
-                    data-tv-focusable
-                    onclick={() => {
-                      const updated = getTVBridge()?.removeRemoteButtonMapping?.(rm.key_code);
-                      if (updated) {
-                        try {
-                          remoteMappings = JSON.parse(updated) as RemoteButtonMapping[];
-                        } catch {
-                          // ignore
-                        }
-                      }
-                    }}
-                  >
-                    ✕
-                  </button>
-                </div>
-              {/each}
-            </div>
-          {/if}
         </section>
 
         <section class="tv-settings-group">
@@ -5829,15 +5988,9 @@
         <p style="margin:0;color:#94a3b8;font-size:0.88rem;word-break:break-all;">
           Connected server: <strong style="color:#e2e8f0;">{pairOrigin}</strong>
         </p>
-        {#if updateCheckMsg}
-          <p style="margin:0;color:#38bdf8;font-size:0.86rem;">{updateCheckMsg}</p>
-        {/if}
         <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
           <button type="button" class="tv-btn tv-btn-primary" data-tv-focusable onclick={() => void reloadTVApp()}>
             Reload App
-          </button>
-          <button type="button" class="tv-btn" data-tv-focusable onclick={() => void triggerNativeUpdateCheck()}>
-            Check for APK Update
           </button>
           {#if tvToken}
             <button
@@ -5854,6 +6007,38 @@
       </section>
     </aside>
   </div>
+{/if}
+
+{#if remoteButtonsOpen}
+  <RemoteButtonsModal
+    bind:this={remoteButtonsRef}
+    {tvToken}
+    {installedApps}
+    onClose={closeRemoteButtonsPage}
+    onMappingsSaved={(list) => {
+      remoteMappings = list;
+    }}
+  />
+{/if}
+
+{#if searchKeyboardOpen && activeTab === 'search'}
+  <TVCompactKeyboard
+    value={searchQuery}
+    onInput={(next) => {
+      searchQuery = next;
+      onSearchInput();
+    }}
+    onClear={() => {
+      searchQuery = '';
+      searchRemoteItems = [];
+    }}
+    onClose={() => {
+      searchKeyboardOpen = false;
+      queueMicrotask(() => {
+        document.querySelector<HTMLInputElement>('[data-tv-search-input]')?.focus({ preventScroll: true });
+      });
+    }}
+  />
 {/if}
 
 <!-- Android TV All Apps & Pin Manager Overlay -->
@@ -6332,29 +6517,53 @@
 
   @keyframes btnPulse {
     0% {
-      transform: scale(1);
       filter: brightness(1);
+      box-shadow: 0 0 0 0 transparent;
     }
     45% {
-      transform: scale(0.93);
-      filter: brightness(1.28);
+      filter: brightness(1.38);
+      box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.45), 0 0 20px var(--tv-accent, #7c3aed);
     }
     100% {
-      transform: scale(1.03);
       filter: brightness(1);
+      box-shadow: 0 0 0 0 transparent;
     }
   }
 
-  /* Eye-catching GPU-composited focus pulse when arrowing onto any button */
+  /* Color-only focus pulse (zero transform scale bounce) */
   @keyframes tvFocusPulse {
     0%, 100% {
-      transform: scale(1);
       filter: brightness(1);
     }
     50% {
-      transform: scale(1.055);
-      filter: brightness(1.22);
+      filter: brightness(1.24);
     }
+  }
+
+  .tv-gear-btn {
+    position: relative;
+  }
+
+  .tv-gear-update-badge {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 16px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    font-size: 0.64rem;
+    font-weight: 900;
+    line-height: 1;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 10px var(--tv-accent, #7c3aed);
+    pointer-events: none;
+  }
+
+  .tv-settings-update-top {
+    padding-bottom: 0.4rem;
   }
 
   @keyframes tvTabFocusPulse {

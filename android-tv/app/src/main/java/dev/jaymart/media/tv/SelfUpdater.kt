@@ -1,7 +1,6 @@
 package dev.jaymart.media.tv
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.widget.Toast
 import androidx.core.content.FileProvider
@@ -22,6 +21,10 @@ object SelfUpdater {
         .followRedirects(true)
         .build()
 
+    /**
+     * Checks server for newer release and, if found, downloads & launches the Android package installer.
+     * Periodic silent badge checks happen cleanly inside /tv WebView via /api/tv-app/latest.
+     */
     fun checkForUpdate(
         activity: Activity,
         serverUrl: String,
@@ -35,7 +38,7 @@ object SelfUpdater {
         executor.execute {
             try {
                 val req = Request.Builder()
-                    .url("$base/api/tv/app/version.json")
+                    .url("$base/api/tv-app/latest?force=1")
                     .header("Authorization", "Bearer $token")
                     .get()
                     .build()
@@ -44,9 +47,7 @@ object SelfUpdater {
                     val body = resp.body?.string() ?: return@execute
                     val json = JSONObject(body)
                     val remoteCode = json.optInt("version_code", 0)
-                    val remoteName = json.optString("version_name", "latest")
                     val apkPath = json.optString("apk_url", "/api/tv/app/latest.apk")
-                    val notes = json.optString("notes", "New Media TV update available.")
                     if (remoteCode <= currentVersionCode) return@execute
 
                     val downloadUrl = if (apkPath.startsWith("http://") || apkPath.startsWith("https://")) {
@@ -54,38 +55,31 @@ object SelfUpdater {
                     } else {
                         "$base$apkPath"
                     }
-
-                    activity.runOnUiThread {
-                        if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
-                        AlertDialog.Builder(activity)
-                            .setTitle("Media TV Update Available (v$remoteName)")
-                            .setMessage(notes)
-                            .setPositiveButton("Install Update") { _, _ ->
-                                downloadAndInstall(activity, downloadUrl, token)
-                            }
-                            .setNegativeButton("Later", null)
-                            .show()
-                    }
+                    downloadAndInstall(activity, downloadUrl, token)
                 }
             } catch (_: Exception) {
-                // Silent check failure; do not interrupt TV startup
+                // Silent check failure; do not interrupt TV UI
             }
         }
     }
 
-    private fun downloadAndInstall(activity: Activity, apkUrl: String, tvDeviceToken: String) {
+    fun downloadAndInstall(activity: Activity, apkUrl: String, tvDeviceToken: String) {
         activity.runOnUiThread {
             Toast.makeText(activity, "Downloading Media TV update…", Toast.LENGTH_SHORT).show()
         }
         executor.execute {
             try {
-                val req = Request.Builder()
-                    .url(apkUrl)
-                    .header("Authorization", "Bearer $tvDeviceToken")
-                    .get()
-                    .build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) return@execute
+                val reqBuilder = Request.Builder().url(apkUrl).get()
+                if (tvDeviceToken.isNotBlank()) {
+                    reqBuilder.header("Authorization", "Bearer $tvDeviceToken")
+                }
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        activity.runOnUiThread {
+                            Toast.makeText(activity, "Update download failed (HTTP ${resp.code}).", Toast.LENGTH_LONG).show()
+                        }
+                        return@execute
+                    }
                     val input = resp.body?.byteStream() ?: return@execute
                     val dir = File(activity.cacheDir, "updates").apply { mkdirs() }
                     val apkFile = File(dir, "media-tv-update.apk")

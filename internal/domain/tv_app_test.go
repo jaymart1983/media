@@ -134,12 +134,36 @@ func TestAppDownload4DigitCodeRedeemAndBruteForceProtection(t *testing.T) {
 		t.Fatalf("expected active code invalidated (401), got %d", otherIPRec.Code)
 	}
 
-	// 7. Authenticated TV self-updater endpoints (/api/tv/app/version.json & /api/tv/app/latest.apk)
+	// 7. Authenticated TV self-updater endpoints (/api/tv/app/version.json, /api/tv-app/latest & /api/tv/app/latest.apk)
 	verReq := httptest.NewRequest(http.MethodGet, "/api/tv/app/version.json", nil)
 	verRec := httptest.NewRecorder()
 	mux.ServeHTTP(verRec, verReq)
 	if verRec.Code != http.StatusOK || !strings.Contains(verRec.Body.String(), `"/api/tv/app/latest.apk"`) {
 		t.Fatalf("unexpected /api/tv/app/version.json: %d %s", verRec.Code, verRec.Body.String())
+	}
+	latestReq := httptest.NewRequest(http.MethodGet, "/api/tv-app/latest?force=1", nil)
+	latestRec := httptest.NewRecorder()
+	mux.ServeHTTP(latestRec, latestReq)
+	if latestRec.Code != http.StatusOK || !strings.Contains(latestRec.Body.String(), `"version_code"`) {
+		t.Fatalf("unexpected /api/tv-app/latest: %d %s", latestRec.Code, latestRec.Body.String())
+	}
+
+	// 8. Persistent Remote Button Mappings (/api/tv/remote-buttons)
+	putBtnReq := httptest.NewRequest(
+		http.MethodPut,
+		"/api/tv/remote-buttons",
+		strings.NewReader(`{"mappings":[{"key_code":172,"scan_code":362,"key_name":"KEYCODE_GUIDE","label":"Live TV / Guide","action":"tab:discover"},{"key_code":191,"label":"YouTube","action":"app:com.google.android.youtube.tv","app_package":"com.google.android.youtube.tv","app_label":"YouTube"}]}`),
+	)
+	putBtnRec := httptest.NewRecorder()
+	mux.ServeHTTP(putBtnRec, putBtnReq)
+	if putBtnRec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/tv/remote-buttons failed: %d %s", putBtnRec.Code, putBtnRec.Body.String())
+	}
+	getBtnReq := httptest.NewRequest(http.MethodGet, "/api/tv/remote-buttons", nil)
+	getBtnRec := httptest.NewRecorder()
+	mux.ServeHTTP(getBtnRec, getBtnReq)
+	if getBtnRec.Code != http.StatusOK || !strings.Contains(getBtnRec.Body.String(), `"app:com.google.android.youtube.tv"`) {
+		t.Fatalf("GET /api/tv/remote-buttons mismatch: %d %s", getBtnRec.Code, getBtnRec.Body.String())
 	}
 	badTVReq := httptest.NewRequest(http.MethodGet, "/api/tv/app/latest.apk", nil)
 	badTVReq.Header.Set("Authorization", "Bearer media_tv_invalidtoken")

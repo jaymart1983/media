@@ -10,9 +10,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Intercepts Onn / Google TV remote shortcut buttons (Free TV, Paramount+, Netflix,
- * Disney+, YouTube, etc.) and routes them directly into Media TV (e.g., Discover
- * auto-filtered to a streaming service, Home, For You, Search, Movies, or TV).
+ * Lightweight AccessibilityService (canRequestFilterKeyEvents="true") that intercepts
+ * hardware partner keys (Netflix, YouTube, Disney+, Prime Video, Live TV, Star, etc.):
+ * - When remoteCaptureMode == true (Remote Buttons screen open): consumes ALL non-navigation
+ *   hardware keys so NO partner app or mapped action launches, forwarding raw key metadata
+ *   straight to MainActivity -> window.MediaTVOnRemoteKey(...).
+ * - When remoteCaptureMode == false: executes any custom saved mapping instantaneously (0ms),
+ *   or returns false to pass unassigned keys through to the system.
  */
 class RemoteButtonService : AccessibilityService() {
 
@@ -26,10 +30,18 @@ class RemoteButtonService : AccessibilityService() {
         if (event == null) return false
         val keyCode = event.keyCode
 
-        // Never intercept essential navigation, volume, or power keys
-        if (PROTECTED_KEYS.contains(keyCode)) return false
+        // Never intercept navigation, volume, or power keys
+        if (isProtectedNavOrSystemKey(keyCode)) return false
 
-        // 1. Live key capture mode (user pressed "Capture Remote Button" in TV Settings)
+        // 1. Remote Buttons capture mode: suspend ALL actions & forward raw key to WebView
+        if (remoteCaptureMode) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                rawKeyListener?.invoke(keyCode, event.scanCode, friendlyKeyName(keyCode))
+            }
+            return true
+        }
+
+        // Legacy single-shot capture hook
         val listener = captureListener
         if (listener != null) {
             if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
@@ -42,24 +54,9 @@ class RemoteButtonService : AccessibilityService() {
         // 2. Check persisted user button mappings
         val action = lookupAction(this, keyCode) ?: return false
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            dispatchActionToMediaTV(action)
+            executeMappedAction(this, action)
         }
         return true
-    }
-
-    private fun dispatchActionToMediaTV(action: String) {
-        try {
-            val intent = Intent(this, MainActivity::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                )
-                putExtra(EXTRA_ROUTE_ACTION, action)
-            }
-            startActivity(intent)
-        } catch (_: Throwable) {
-        }
     }
 
     companion object {
@@ -68,32 +65,74 @@ class RemoteButtonService : AccessibilityService() {
         private const val KEY_REMOTE_MAPPINGS = "remote_button_mappings_v1"
 
         @Volatile
+        var remoteCaptureMode: Boolean = false
+
+        @Volatile
+        var rawKeyListener: ((Int, Int, String) -> Unit)? = null
+
+        @Volatile
         var captureListener: ((Int, String) -> Unit)? = null
 
-        private val PROTECTED_KEYS = setOf(
+        // Navigation, OK/Back, Volume, and Power keys are never captured or blocked
+        private val PROTECTED_NAV_AND_SYSTEM_KEYS = setOf(
             KeyEvent.KEYCODE_DPAD_UP,
             KeyEvent.KEYCODE_DPAD_DOWN,
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
             KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_HOME,
             KeyEvent.KEYCODE_VOLUME_UP,
             KeyEvent.KEYCODE_VOLUME_DOWN,
             KeyEvent.KEYCODE_VOLUME_MUTE,
             KeyEvent.KEYCODE_POWER,
             KeyEvent.KEYCODE_SLEEP,
-            KeyEvent.KEYCODE_WAKEUP,
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_REWIND,
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
-            KeyEvent.KEYCODE_SEARCH,
-            KeyEvent.KEYCODE_ASSIST,
-            KeyEvent.KEYCODE_VOICE_ASSIST
+            KeyEvent.KEYCODE_WAKEUP
         )
+
+        fun isProtectedNavOrSystemKey(keyCode: Int): Boolean {
+            return PROTECTED_NAV_AND_SYSTEM_KEYS.contains(keyCode)
+        }
+
+        fun executeMappedAction(context: Context, action: String) {
+            val clean = action.trim()
+            if (clean.isEmpty()) return
+            try {
+                if (clean.startsWith("app:")) {
+                    val pkg = clean.removePrefix("app:").trim()
+                    if (pkg.isNotEmpty()) {
+                        val pm = context.packageManager
+                        val launchIntent =
+                            pm.getLeanbackLaunchIntentForPackage(pkg)
+                                ?: pm.getLaunchIntentForPackage(pkg)
+                        if (launchIntent != null) {
+                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            context.startActivity(launchIntent)
+                            return
+                        }
+                    }
+                    return
+                }
+                if (clean == "device_settings") {
+                    val settingsIntent = Intent(Settings.ACTION_SETTINGS).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(settingsIntent)
+                    return
+                }
+                val intent = Intent(context, MainActivity::class.java).apply {
+                    addFlags(
+                        Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                    )
+                    putExtra(EXTRA_ROUTE_ACTION, clean)
+                }
+                context.startActivity(intent)
+            } catch (_: Throwable) {
+            }
+        }
 
         fun isEnabled(context: Context): Boolean {
             return try {
@@ -110,7 +149,11 @@ class RemoteButtonService : AccessibilityService() {
 
         fun friendlyKeyName(keyCode: Int): String {
             return when (keyCode) {
-                KeyEvent.KEYCODE_TV_DATA_SERVICE, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_TV -> "Free TV / Guide"
+                KeyEvent.KEYCODE_TV_DATA_SERVICE, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_TV -> "Live TV / Guide"
+                KeyEvent.KEYCODE_BOOKMARK -> "Bookmark / Star"
+                KeyEvent.KEYCODE_INFO -> "Info"
+                KeyEvent.KEYCODE_SEARCH -> "Search"
+                KeyEvent.KEYCODE_VOICE_ASSIST, KeyEvent.KEYCODE_ASSIST -> "Voice / Assistant"
                 KeyEvent.KEYCODE_PROG_RED -> "Red Button"
                 KeyEvent.KEYCODE_PROG_GREEN -> "Green Button"
                 KeyEvent.KEYCODE_PROG_YELLOW -> "Yellow Button"
@@ -119,13 +162,45 @@ class RemoteButtonService : AccessibilityService() {
                     .removePrefix("KEYCODE_")
                     .replace('_', ' ')
                     .lowercase()
-                    .replaceFirstChar { it.uppercase() } + " (#$keyCode)"
+                    .replaceFirstChar { it.uppercase() }
             }
         }
 
         fun getMappingsJson(context: Context): String {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             return prefs.getString(KEY_REMOTE_MAPPINGS, "[]") ?: "[]"
+        }
+
+        fun setAllMappingsJson(context: Context, json: String): Boolean {
+            return try {
+                val arr = JSONArray(json)
+                val clean = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val kc = obj.optInt("key_code", obj.optInt("keyCode", -1))
+                    if (kc <= 0) continue
+                    val act = obj.optString("action", "").trim()
+                    if (act.isEmpty()) continue
+                    clean.put(
+                        JSONObject().apply {
+                            put("key_code", kc)
+                            put("scan_code", obj.optInt("scan_code", obj.optInt("scanCode", 0)))
+                            put("key_name", obj.optString("key_name", obj.optString("keyName", "")))
+                            put("label", obj.optString("label", friendlyKeyName(kc)))
+                            put("action", act)
+                            put("app_package", obj.optString("app_package", ""))
+                            put("app_label", obj.optString("app_label", ""))
+                        }
+                    )
+                }
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString(KEY_REMOTE_MAPPINGS, clean.toString())
+                    .apply()
+                true
+            } catch (_: Throwable) {
+                false
+            }
         }
 
         fun lookupAction(context: Context, keyCode: Int): String? {

@@ -373,7 +373,12 @@ func (s *Service) registerTVAppRoutes(
 
 	// Authenticated TV App Self-Updater (requires paired Bearer TV device token or user session)
 	mux.Handle("GET /api/tv/app/version.json", s.requireMediaOrTVAuth(s.handleTVAppVersion))
+	mux.Handle("GET /api/tv-app/latest", s.requireMediaOrTVAuth(s.handleTVAppVersion))
 	mux.Handle("GET /api/tv/app/latest.apk", s.requireMediaOrTVAuth(s.handleTVAppLatestAPK))
+
+	// Persistent TV Remote Button Mappings (synced between Postgres & Android TV SharedPreferences)
+	mux.Handle("GET /api/tv/remote-buttons", s.requireMediaOrTVAuth(s.handleGetTVRemoteButtons))
+	mux.Handle("PUT /api/tv/remote-buttons", s.requireMediaOrTVAuth(s.handlePutTVRemoteButtons))
 
 	// Admin 1-Click LAN ADB Push to Chromecasts (strictly RFC1918 LAN IPs only)
 	mux.Handle("GET /api/admin/adb/status", reqAdmin(s.handleADBStatus))
@@ -770,7 +775,26 @@ func (s *Service) handleSignedAPKDownload(w http.ResponseWriter, r *http.Request
 	s.serveAPKFile(w, r)
 }
 
+const tvRemoteButtonsSettingKey = "tv_remote_button_mappings"
+
+// RemoteButtonMapping represents a persistent Android TV remote button -> action/app binding.
+type RemoteButtonMapping struct {
+	KeyCode    int    `json:"key_code"`
+	ScanCode   int    `json:"scan_code,omitempty"`
+	KeyName    string `json:"key_name,omitempty"`
+	Label      string `json:"label"`
+	Action     string `json:"action"`
+	AppPackage string `json:"app_package,omitempty"`
+	AppLabel   string `json:"app_label,omitempty"`
+}
+
 func (s *Service) handleTVAppVersion(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("force") == "1" || r.URL.Query().Get("refresh") == "1" {
+		globalTVAppCache.mu.Lock()
+		globalTVAppCache.cached = nil
+		globalTVAppCache.fetchedAt = time.Time{}
+		globalTVAppCache.mu.Unlock()
+	}
 	ver, _ := s.resolveTVAppVersion(r.Context())
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, ver)
@@ -778,4 +802,74 @@ func (s *Service) handleTVAppVersion(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleTVAppLatestAPK(w http.ResponseWriter, r *http.Request) {
 	s.serveAPKFile(w, r)
+}
+
+func (s *Service) handleGetTVRemoteButtons(w http.ResponseWriter, r *http.Request) {
+	recs, err := s.store.ListSettings(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	mappings := make([]RemoteButtonMapping, 0)
+	for _, rec := range recs {
+		if rec.Key == tvRemoteButtonsSettingKey && strings.TrimSpace(rec.ValueEnc) != "" {
+			_ = json.Unmarshal([]byte(rec.ValueEnc), &mappings)
+			break
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]any{"mappings": mappings})
+}
+
+func (s *Service) handlePutTVRemoteButtons(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Mappings []RemoteButtonMapping `json:"mappings"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid remote buttons payload")
+		return
+	}
+	clean := make([]RemoteButtonMapping, 0, len(in.Mappings))
+	seen := make(map[int]bool, len(in.Mappings))
+	for _, m := range in.Mappings {
+		if m.KeyCode <= 0 || seen[m.KeyCode] {
+			continue
+		}
+		act := strings.TrimSpace(m.Action)
+		lbl := strings.TrimSpace(m.Label)
+		if lbl == "" {
+			lbl = fmt.Sprintf("Button #%d", m.KeyCode)
+		}
+		if len(lbl) > 80 {
+			lbl = lbl[:80]
+		}
+		if len(act) > 160 {
+			act = act[:160]
+		}
+		seen[m.KeyCode] = true
+		clean = append(clean, RemoteButtonMapping{
+			KeyCode:    m.KeyCode,
+			ScanCode:   m.ScanCode,
+			KeyName:    strings.TrimSpace(m.KeyName),
+			Label:      lbl,
+			Action:     act,
+			AppPackage: strings.TrimSpace(m.AppPackage),
+			AppLabel:   strings.TrimSpace(m.AppLabel),
+		})
+	}
+	raw, err := json.Marshal(clean)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := s.store.UpsertSetting(r.Context(), SettingRecord{
+		Key:       tvRemoteButtonsSettingKey,
+		ValueEnc:  string(raw),
+		IsSecret:  false,
+		UpdatedBy: userIDFromReq(r),
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"mappings": clean})
 }
