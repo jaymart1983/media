@@ -688,8 +688,8 @@
     }
   }
 
-  // Edge-aware transform-origin so focused tiles expand BIG over neighboring tiles
-  // without EVER overlapping or sliding behind section headers above/below or screen edges.
+  // Symmetrical center-center transform-origin so every tile (including far-left and far-right)
+  // expands equally up/down and left/right into our generous edge padding without clipping.
   function updateTileExpandOrigin(target: HTMLElement | null) {
     if (lastOriginTile && lastOriginTile !== target) {
       lastOriginTile.style.removeProperty('transform-origin');
@@ -704,36 +704,7 @@
       target.classList.contains('exp-similar-card');
     if (!isTile) return;
 
-    let ox: 'left' | 'center' | 'right' = 'center';
-    const oy = 'center';
-
-    const strip = target.closest<HTMLElement>('.tv-home-strip, .exp-season-strip, .exp-horiz-strip');
-    if (strip) {
-      if (!target.previousElementSibling) ox = 'left';
-      else if (!target.nextElementSibling) ox = 'right';
-    } else {
-      const grid = target.closest<HTMLElement>('.cinema-grid');
-      if (grid) {
-        const children = Array.from(grid.children).filter(
-          (c): c is HTMLElement => c instanceof HTMLElement && c.classList.contains('tv-card')
-        );
-        const idx = children.indexOf(target);
-        if (idx >= 0) {
-          const cols = Math.max(
-            1,
-            grid.hasAttribute('data-tv-virtual-movies')
-              ? movieCols
-              : getGridColumnCount(grid, children)
-          );
-          const col = idx % cols;
-
-          if (col === 0) ox = 'left';
-          else if (col === cols - 1) ox = 'right';
-        }
-      }
-    }
-
-    target.style.transformOrigin = `${ox} ${oy}`;
+    target.style.transformOrigin = 'center center';
     lastOriginTile = target;
   }
 
@@ -3258,6 +3229,59 @@
   style={themeStyle}
   onfocusin={(e) => updateTileExpandOrigin(e.target as HTMLElement | null)}
 >
+  {#snippet chevronDown(open = false)}
+    <svg
+      class="tv-caret-svg"
+      class:open
+      width="17"
+      height="17"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="m6 9 6 6 6-6" />
+    </svg>
+  {/snippet}
+
+  {#snippet arrowRight()}
+    <svg
+      class="tv-arrow-svg"
+      width="19"
+      height="19"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M5 12h14" />
+      <path d="m13 6 6 6-6 6" />
+    </svg>
+  {/snippet}
+
+  {#snippet arrowLeft()}
+    <svg
+      class="tv-arrow-svg"
+      width="19"
+      height="19"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="2.8"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M19 12H5" />
+      <path d="m11 18-6-6 6-6" />
+    </svg>
+  {/snippet}
   {#if checkingAuth || reconnectingAuth}
     <div class="tv-center-panel">
       <p style="font-size:1.4rem;color:#cbd5e1;margin:0;">
@@ -3444,7 +3468,8 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-genre-modal [data-tv-focusable]')?.focus());
           }}
         >
-          {movieGenreFilter ? `Genre: ${movieGenreFilter} ▾` : 'All Genres ▾'}
+          <span>{movieGenreFilter ? `Genre: ${movieGenreFilter}` : 'All Genres'}</span>
+          {@render chevronDown(libGenreModalOpen)}
         </button>
 
         <button
@@ -3459,7 +3484,8 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
           }}
         >
-          Sort: {movieSortBy === 'recent' ? 'Recent' : movieSortBy === 'title' ? 'A–Z' : movieSortBy === 'rating' ? 'Top Rated' : 'Release Date'} ▾
+          <span>Sort: {movieSortBy === 'recent' ? 'Recent' : movieSortBy === 'title' ? 'A–Z' : movieSortBy === 'rating' ? 'Top Rated' : 'Release Date'}</span>
+          {@render chevronDown(libSortModalOpen)}
         </button>
 
         <button
@@ -3513,7 +3539,8 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-genre-modal [data-tv-focusable]')?.focus());
           }}
         >
-          {tvGenreFilter ? `Genre: ${tvGenreFilter} ▾` : 'All Genres ▾'}
+          <span>{tvGenreFilter ? `Genre: ${tvGenreFilter}` : 'All Genres'}</span>
+          {@render chevronDown(libGenreModalOpen)}
         </button>
 
         <button
@@ -3528,7 +3555,8 @@
             queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-sort-modal [data-tv-focusable]')?.focus());
           }}
         >
-          Sort: {tvSortBy === 'recent' ? 'Recent' : tvSortBy === 'title' ? 'A–Z' : tvSortBy === 'rating' ? 'Top Rated' : 'Release Date'} ▾
+          <span>Sort: {tvSortBy === 'recent' ? 'Recent' : tvSortBy === 'title' ? 'A–Z' : tvSortBy === 'rating' ? 'Top Rated' : 'Release Date'}</span>
+          {@render chevronDown(libSortModalOpen)}
         </button>
 
         <button
@@ -3632,7 +3660,8 @@
           data-tv-more-genres
           onclick={openMoreGenresModal}
         >
-          {selectedGenreObj ? `Genre: ${selectedGenreObj.name} ▾` : 'All Genres ▾'}
+          <span>{selectedGenreObj ? `Genre: ${selectedGenreObj.name}` : 'All Genres'}</span>
+          {@render chevronDown(moreGenresOpen)}
         </button>
 
         {#if discoverProviders.length > 0}
@@ -3645,7 +3674,8 @@
             data-tv-platform-dropdown
             onclick={openPlatformDropdown}
           >
-            {selectedPlatformObj ? `${selectedPlatformObj.name} ▾` : 'Streaming Platforms ▾'}
+            <span>{selectedPlatformObj ? selectedPlatformObj.name : 'Streaming Platforms'}</span>
+            {@render chevronDown(platformDropdownOpen)}
           </button>
         {/if}
 
@@ -4314,7 +4344,8 @@
                     data-tv-section-back
                     onclick={closeMovieSection}
                   >
-                    ← Back
+                    {@render arrowLeft()}
+                    <span>Back</span>
                   </button>
                   <h2 style="margin:0;font-size:1.15rem;">
                     {activeMovieSection.title}
@@ -4428,7 +4459,7 @@
                       onclick={() => openMovieSection(sec)}
                     >
                       <span>{sec.title} ({sec.totalCount})</span>
-                      <span class="tv-section-arrow">See All →</span>
+                      <span class="tv-section-arrow">See All {@render arrowRight()}</span>
                     </button>
                   </div>
                   <div class="cinema-grid">
@@ -4509,7 +4540,8 @@
                     data-tv-section-back
                     onclick={closeDiscoverSection}
                   >
-                    ← Back
+                    {@render arrowLeft()}
+                    <span>Back</span>
                   </button>
                   <h2 style="margin:0;font-size:1.15rem;">
                     {activeDiscoverSection.title}
@@ -4632,7 +4664,7 @@
                         onclick={() => void openDiscoverSection(sec)}
                       >
                         <span>{sec.title}</span>
-                        <span class="tv-section-arrow">See All →</span>
+                        <span class="tv-section-arrow">See All {@render arrowRight()}</span>
                       </button>
                     </div>
                     {#if sec.loading && sec.items.length === 0}
@@ -5063,7 +5095,8 @@
                 data-tv-delay-dropdown
                 onclick={openDelayDropdown}
               >
-                Delay: {Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5))}s {delayDropdownOpen ? '▴' : '▾'}
+                <span>Delay: {Math.min(10, Math.max(1, mediaStore.uiPrefs.trailer_delay_sec || 5))}s</span>
+                {@render chevronDown(delayDropdownOpen)}
               </button>
               {#if delayDropdownOpen}
                 <div class="tv-inline-dropdown" role="listbox" aria-label="Trailer countdown delay">
@@ -5100,7 +5133,8 @@
               data-tv-region-dropdown
               onclick={toggleRegionDropdown}
             >
-              Region: {discoverRegion} {regionDropdownOpen ? '▴' : '▾'}
+              <span>Region: {discoverRegion}</span>
+              {@render chevronDown(regionDropdownOpen)}
             </button>
             {#if regionDropdownOpen}
               <div class="tv-inline-dropdown" role="listbox" aria-label="Discover region">
@@ -5132,7 +5166,8 @@
               data-tv-lang-dropdown
               onclick={toggleLangDropdown}
             >
-              Language: {DISCOVER_LANG_OPTS.find((l) => l.code === discoverOrigLang)?.label || discoverOrigLang} {langDropdownOpen ? '▴' : '▾'}
+              <span>Language: {DISCOVER_LANG_OPTS.find((l) => l.code === discoverOrigLang)?.label || discoverOrigLang}</span>
+              {@render chevronDown(langDropdownOpen)}
             </button>
             {#if langDropdownOpen}
               <div class="tv-inline-dropdown" role="listbox" aria-label="Discover language">
@@ -5865,6 +5900,10 @@
   }
 
   .tv-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.38rem;
     background: #121622;
     color: #ffffff;
     border: 0;
@@ -5946,7 +5985,7 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 0.35rem 0.55rem 2.2rem 0.4rem;
+    padding: 0.35rem 1.25rem 2.2rem 1.25rem;
     display: flex;
     flex-direction: column;
     gap: 0.65rem;
@@ -6058,11 +6097,25 @@
     cursor: pointer;
   }
 
+  .tv-caret-svg,
+  .tv-arrow-svg {
+    flex-shrink: 0;
+    display: inline-block;
+    transition: transform 140ms ease;
+  }
+
+  .tv-caret-svg.open {
+    transform: rotate(180deg);
+  }
+
   .tv-section-arrow {
-    font-size: 0.78rem;
-    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    font-size: 0.92rem;
+    font-weight: 700;
     color: var(--tv-focus, #38bdf8);
-    opacity: 0.85;
+    opacity: 0.92;
   }
 
   .tv-section-link:hover,
@@ -6336,7 +6389,7 @@
     gap: 0.72rem;
     overflow-x: auto;
     overflow-y: visible;
-    padding: 1.15rem 0.65rem 1.15rem 0.35rem;
+    padding: 1.15rem 1.3rem;
     scrollbar-width: none;
   }
 
