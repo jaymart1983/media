@@ -1,7 +1,7 @@
 <script lang="ts">
   import Hls from 'hls.js';
   import { apiFetch } from '@mwap/ui';
-  import { formatBytes, formatDuration, tmdbImageUrl, type StreamInfo, type WatchProgress } from '$lib/media.svelte';
+  import { formatBytes, tmdbImageUrl, type StreamInfo, type WatchProgress } from '$lib/media.svelte';
 
   interface MediaTVBridge {
     play?: (
@@ -158,6 +158,22 @@
     if (path.startsWith('http://') || path.startsWith('https://')) return path;
     return `${window.location.origin}${path}`;
   }
+
+  function formatClockTime(sec: number): string {
+    if (!Number.isFinite(sec) || sec <= 0) return '0:00';
+    const total = Math.floor(sec);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  const remainingTime = $derived(
+    Math.max(0, (Number.isFinite(duration) && duration > 0 ? duration : 0) - currentTime)
+  );
 
   function displayTitle(): string {
     if (!info) return 'Cinema Player';
@@ -1103,7 +1119,13 @@
   {#if !loading && !nativeHandedOff && info && !stepMode}
     <footer class="cinema-player-controls">
       <div style="display:flex;align-items:center;gap:0.65rem;">
-        <span style="font-size:0.78rem;color:#cbd5e1;min-width:52px;">{formatDuration(currentTime)}</span>
+        <span
+          style="font-size:0.78rem;color:#e2e8f0;font-weight:600;min-width:68px;font-variant-numeric:tabular-nums;"
+          title="Time remaining"
+          aria-label="Time remaining"
+        >
+          -{formatClockTime(remainingTime)}
+        </span>
         <input
           type="range"
           min={0}
@@ -1118,8 +1140,12 @@
             if (videoEl) videoEl.currentTime = val;
           }}
         />
-        <span style="font-size:0.78rem;color:#cbd5e1;min-width:52px;text-align:right;">
-          {formatDuration(duration)}
+        <span
+          style="font-size:0.78rem;color:#94a3b8;min-width:68px;text-align:right;font-variant-numeric:tabular-nums;"
+          title="Total time"
+          aria-label="Total time"
+        >
+          {formatClockTime(duration)}
         </span>
       </div>
 

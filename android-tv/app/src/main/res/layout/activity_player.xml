@@ -99,9 +99,10 @@
 
             <TextView
                 android:id="@+id/playerPosText"
-                android:layout_width="76dp"
+                android:layout_width="84dp"
                 android:layout_height="wrap_content"
-                android:text="0:00"
+                android:maxLines="1"
+                android:text="-0:00"
                 android:textColor="#E2E8F0"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -121,9 +122,10 @@
 
             <TextView
                 android:id="@+id/playerDurText"
-                android:layout_width="76dp"
+                android:layout_width="84dp"
                 android:layout_height="wrap_content"
                 android:gravity="end"
+                android:maxLines="1"
                 android:text="0:00"
                 android:textColor="#94A3B8"
                 android:textSize="14sp" />

@@ -274,6 +274,9 @@ class PlayerActivity : AppCompatActivity() {
                     transientRetryCount = 0
                     errorText.visibility = View.GONE
                     if (exo.duration > 0) lastKnownDurMs = exo.duration
+                    if (controlsVisible && !stepMode) {
+                        refreshControlsUI()
+                    }
                     if (!firstFrameRendered) {
                         // Fallback hide if audio-only or surface already ready
                         mainHandler.postDelayed({ hideSplash() }, 250L)
@@ -349,7 +352,8 @@ class PlayerActivity : AppCompatActivity() {
         val exo = player ?: return
         val pos = exo.currentPosition.coerceAtLeast(0L)
         val dur = exo.duration.takeIf { it > 0L } ?: lastKnownDurMs.coerceAtLeast(0L)
-        posText.text = formatClock(pos)
+        val remainingMs = (dur - pos).coerceAtLeast(0L)
+        posText.text = if (dur > 0L) "-${formatClock(remainingMs)}" else "-0:00"
         durText.text = formatClock(dur)
         progressBar.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
         btnPlayPause.text = if (exo.isPlaying) "⏸ Pause" else "▶ Play"
