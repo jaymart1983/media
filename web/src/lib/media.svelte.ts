@@ -265,7 +265,7 @@ export const CINEMA_THEMES: CinemaTheme[] = [
     card: '#18181b',
     cardBorder: '#27272a',
     cardFocusBg: '#27272a',
-    accent: '#d97706',
+    accent: '#b45309',
     accentSoft: '#451a03',
     focus: '#fbbf24'
   },

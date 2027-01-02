@@ -11,7 +11,7 @@
         android:layout_height="match_parent"
         app:resize_mode="fit"
         app:show_buffering="when_playing"
-        app:use_controller="true" />
+        app:use_controller="false" />
 
     <!-- Full-screen cover art + loading spinner shown immediately until the first video frame renders -->
     <FrameLayout
@@ -76,4 +76,128 @@
         android:textSize="20sp"
         android:textStyle="bold"
         android:visibility="gone" />
+
+    <!-- Clean floating TV Media Control Bar (hidden completely during Step-Through Mode) -->
+    <LinearLayout
+        android:id="@+id/playerControlsOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:background="#CC05070D"
+        android:orientation="vertical"
+        android:paddingLeft="28dp"
+        android:paddingTop="14dp"
+        android:paddingRight="28dp"
+        android:paddingBottom="22dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/playerPosText"
+                android:layout_width="76dp"
+                android:layout_height="wrap_content"
+                android:text="0:00"
+                android:textColor="#E2E8F0"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <ProgressBar
+                android:id="@+id/playerProgressBar"
+                style="?android:attr/progressBarStyleHorizontal"
+                android:layout_width="0dp"
+                android:layout_height="8dp"
+                android:layout_marginLeft="12dp"
+                android:layout_marginRight="12dp"
+                android:layout_weight="1"
+                android:max="1000"
+                android:progress="0"
+                android:progressBackgroundTint="#475569"
+                android:progressTint="#F59E0B" />
+
+            <TextView
+                android:id="@+id/playerDurText"
+                android:layout_width="76dp"
+                android:layout_height="wrap_content"
+                android:gravity="end"
+                android:text="0:00"
+                android:textColor="#94A3B8"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:orientation="horizontal">
+
+            <Button
+                android:id="@+id/playerBtnRewind"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/tv_player_btn_bg"
+                android:focusable="true"
+                android:minWidth="92dp"
+                android:paddingLeft="18dp"
+                android:paddingRight="18dp"
+                android:text="⏪ -10s"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/playerBtnPlayPause"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/tv_player_btn_bg"
+                android:focusable="true"
+                android:minWidth="112dp"
+                android:paddingLeft="20dp"
+                android:paddingRight="20dp"
+                android:text="⏸ Pause"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/playerBtnForward"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:layout_marginEnd="12dp"
+                android:background="@drawable/tv_player_btn_bg"
+                android:focusable="true"
+                android:minWidth="92dp"
+                android:paddingLeft="18dp"
+                android:paddingRight="18dp"
+                android:text="⏩ +30s"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <Button
+                android:id="@+id/playerBtnStep"
+                android:layout_width="wrap_content"
+                android:layout_height="44dp"
+                android:background="@drawable/tv_player_btn_bg"
+                android:focusable="true"
+                android:minWidth="104dp"
+                android:paddingLeft="18dp"
+                android:paddingRight="18dp"
+                android:text="⏭ Step"
+                android:textAllCaps="false"
+                android:textColor="#FFFFFF"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
 </FrameLayout>

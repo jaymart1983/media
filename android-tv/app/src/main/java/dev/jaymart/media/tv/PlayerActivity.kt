@@ -8,8 +8,10 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.annotation.OptIn
@@ -23,6 +25,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
@@ -45,12 +48,23 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var coverArtView: ImageView
     private lateinit var loadingSpinner: ProgressBar
     private lateinit var errorText: TextView
+    private lateinit var controlsOverlay: LinearLayout
+    private lateinit var posText: TextView
+    private lateinit var durText: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var btnRewind: Button
+    private lateinit var btnPlayPause: Button
+    private lateinit var btnForward: Button
+    private lateinit var btnStep: Button
+    private var controlButtons: List<Button> = emptyList()
     private var player: ExoPlayer? = null
 
     private var serverUrl: String = ""
     private var itemId: String = ""
     private var tvToken: String = ""
     private var firstFrameRendered: Boolean = false
+    private var controlsVisible: Boolean = false
+    private var stepMode: Boolean = false
     private var lastKnownPosMs: Long = 0L
     private var lastKnownDurMs: Long = 0L
     private var lastCompleted: Boolean = false
@@ -72,6 +86,21 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
+    private val hideControlsRunnable = Runnable {
+        if (controlsVisible && player?.isPlaying == true) {
+            hideControls()
+        }
+    }
+
+    private val uiProgressRunnable = object : Runnable {
+        override fun run() {
+            if (controlsVisible && !stepMode) {
+                refreshControlsUI()
+                mainHandler.postDelayed(this, 400L)
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_player)
@@ -82,6 +111,30 @@ class PlayerActivity : AppCompatActivity() {
         coverArtView = findViewById(R.id.playerCoverArt)
         loadingSpinner = findViewById(R.id.playerLoadingSpinner)
         errorText = findViewById(R.id.playerErrorText)
+        controlsOverlay = findViewById(R.id.playerControlsOverlay)
+        posText = findViewById(R.id.playerPosText)
+        durText = findViewById(R.id.playerDurText)
+        progressBar = findViewById(R.id.playerProgressBar)
+        btnRewind = findViewById(R.id.playerBtnRewind)
+        btnPlayPause = findViewById(R.id.playerBtnPlayPause)
+        btnForward = findViewById(R.id.playerBtnForward)
+        btnStep = findViewById(R.id.playerBtnStep)
+        controlButtons = listOf(btnRewind, btnPlayPause, btnForward, btnStep)
+
+        btnRewind.setOnClickListener {
+            seekRelative(-10_000L)
+            scheduleControlsAutoHide()
+        }
+        btnPlayPause.setOnClickListener {
+            togglePlayPause()
+        }
+        btnForward.setOnClickListener {
+            seekRelative(30_000L)
+            scheduleControlsAutoHide()
+        }
+        btnStep.setOnClickListener {
+            enterStepMode()
+        }
 
         val streamUrl = intent.getStringExtra(EXTRA_STREAM_URL).orEmpty()
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
@@ -200,6 +253,14 @@ class PlayerActivity : AppCompatActivity() {
         exo.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 setKeepScreenOn(isPlaying)
+                if (!stepMode) {
+                    refreshControlsUI()
+                    if (isPlaying && controlsVisible) {
+                        scheduleControlsAutoHide()
+                    } else if (!isPlaying) {
+                        mainHandler.removeCallbacks(hideControlsRunnable)
+                    }
+                }
             }
 
             override fun onRenderedFirstFrame() {
@@ -267,13 +328,110 @@ class PlayerActivity : AppCompatActivity() {
 
         player = exo
         playerView.player = exo
-        playerView.hideController()
-        playerView.setControllerVisibilityListener(
-            PlayerView.ControllerVisibilityListener { visibility ->
-                titleBanner.visibility = if (firstFrameRendered) visibility else View.GONE
-            }
-        )
+        playerView.useController = false
+        hideControls()
         mainHandler.postDelayed(progressSyncRunnable, PROGRESS_SYNC_INTERVAL_MS)
+    }
+
+    private fun formatClock(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val h = totalSec / 3600L
+        val m = (totalSec % 3600L) / 60L
+        val s = totalSec % 60L
+        return if (h > 0L) {
+            String.format("%d:%02d:%02d", h, m, s)
+        } else {
+            String.format("%d:%02d", m, s)
+        }
+    }
+
+    private fun refreshControlsUI() {
+        val exo = player ?: return
+        val pos = exo.currentPosition.coerceAtLeast(0L)
+        val dur = exo.duration.takeIf { it > 0L } ?: lastKnownDurMs.coerceAtLeast(0L)
+        posText.text = formatClock(pos)
+        durText.text = formatClock(dur)
+        progressBar.progress = if (dur > 0L) ((pos * 1000L) / dur).toInt().coerceIn(0, 1000) else 0
+        btnPlayPause.text = if (exo.isPlaying) "⏸ Pause" else "▶ Play"
+    }
+
+    private fun showControls(focusBtn: Button? = null) {
+        if (stepMode || !firstFrameRendered) return
+        controlsVisible = true
+        controlsOverlay.visibility = View.VISIBLE
+        titleBanner.visibility = View.VISIBLE
+        refreshControlsUI()
+        (focusBtn ?: btnPlayPause).requestFocus()
+        mainHandler.removeCallbacks(uiProgressRunnable)
+        mainHandler.postDelayed(uiProgressRunnable, 400L)
+        scheduleControlsAutoHide()
+    }
+
+    private fun hideControls() {
+        controlsVisible = false
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        mainHandler.removeCallbacks(uiProgressRunnable)
+        controlsOverlay.visibility = View.GONE
+        titleBanner.visibility = View.GONE
+    }
+
+    private fun scheduleControlsAutoHide() {
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        if (player?.isPlaying == true) {
+            mainHandler.postDelayed(hideControlsRunnable, CONTROLS_AUTO_HIDE_MS)
+        }
+    }
+
+    private fun togglePlayPause() {
+        val exo = player ?: return
+        if (exo.isPlaying) {
+            exo.pause()
+            syncWatchProgress()
+            showControls(btnPlayPause)
+        } else {
+            exo.play()
+            showControls(btnPlayPause)
+        }
+    }
+
+    private fun seekRelative(deltaMs: Long) {
+        val exo = player ?: return
+        val target = exo.currentPosition + deltaMs
+        val maxPos = if (exo.duration > 0L) exo.duration else target.coerceAtLeast(0L)
+        exo.seekTo(target.coerceIn(0L, maxPos))
+        refreshControlsUI()
+    }
+
+    private fun enterStepMode() {
+        val exo = player ?: return
+        stepMode = true
+        exo.pause()
+        exo.setSeekParameters(SeekParameters.EXACT)
+        syncWatchProgress()
+        // Zero UI: completely clear view of the movie frame
+        hideControls()
+    }
+
+    private fun exitStepMode(resumePlay: Boolean) {
+        val exo = player ?: return
+        stepMode = false
+        exo.setSeekParameters(SeekParameters.DEFAULT)
+        if (resumePlay) {
+            exo.play()
+            hideControls()
+        } else {
+            showControls(btnPlayPause)
+        }
+    }
+
+    private fun stepByMs(deltaMs: Long) {
+        val exo = player ?: return
+        exo.pause()
+        val target = exo.currentPosition + deltaMs
+        val maxPos = if (exo.duration > 0L) exo.duration else target.coerceAtLeast(0L)
+        exo.seekTo(target.coerceIn(0L, maxPos))
+        // Keep 100% unobstructed view (never show controls/title/progress while stepping)
+        hideControls()
     }
 
     private fun isTransientSourceError(error: PlaybackException): Boolean {
@@ -382,31 +540,111 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val exo = player ?: return super.onKeyDown(keyCode, event)
+
+        // Step-Through Mode: Right = +1.0s, Left = -0.5s with ZERO UI overlays!
+        if (stepMode) {
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_RIGHT,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    stepByMs(STEP_FORWARD_MS)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT,
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    stepByMs(-STEP_REWIND_MS)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    exitStepMode(resumePlay = true)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    exitStepMode(resumePlay = false)
+                    true
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    exitStepMode(resumePlay = true)
+                    true
+                }
+                else -> true
+            }
+        }
+
+        // When media control bar is open, let Left/Right navigate [-10s | Play/Pause | +30s | Step]
+        if (controlsVisible) {
+            val focusedIdx = controlButtons.indexOfFirst { it.isFocused }
+            return when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    val next = if (focusedIdx > 0) focusedIdx - 1 else 0
+                    controlButtons[next].requestFocus()
+                    scheduleControlsAutoHide()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    val next = if (focusedIdx in 0 until controlButtons.lastIndex) focusedIdx + 1 else controlButtons.lastIndex
+                    controlButtons[next].requestFocus()
+                    scheduleControlsAutoHide()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER,
+                KeyEvent.KEYCODE_ENTER -> {
+                    val target = if (focusedIdx >= 0) controlButtons[focusedIdx] else btnPlayPause
+                    target.performClick()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    togglePlayPause()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    seekRelative(-10_000L)
+                    scheduleControlsAutoHide()
+                    true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    seekRelative(30_000L)
+                    scheduleControlsAutoHide()
+                    true
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    hideControls()
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP,
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    scheduleControlsAutoHide()
+                    true
+                }
+                else -> super.onKeyDown(keyCode, event)
+            }
+        }
+
+        // Controls hidden (normal playback)
         return when (keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_DPAD_CENTER,
             KeyEvent.KEYCODE_ENTER -> {
-                if (exo.isPlaying) {
-                    exo.pause()
-                    syncWatchProgress()
-                } else {
-                    exo.play()
-                }
-                playerView.showController()
+                togglePlayPause()
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN -> {
+                showControls(btnPlayPause)
                 true
             }
             KeyEvent.KEYCODE_DPAD_LEFT,
             KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                exo.seekTo((exo.currentPosition - 10_000L).coerceAtLeast(0L))
-                playerView.showController()
+                seekRelative(-10_000L)
+                showControls(btnRewind)
                 true
             }
             KeyEvent.KEYCODE_DPAD_RIGHT,
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                val target = exo.currentPosition + 30_000L
-                val maxPos = if (exo.duration > 0) exo.duration else target
-                exo.seekTo(target.coerceAtMost(maxPos))
-                playerView.showController()
+                seekRelative(30_000L)
+                showControls(btnForward)
                 true
             }
             KeyEvent.KEYCODE_BACK -> {
@@ -435,6 +673,8 @@ class PlayerActivity : AppCompatActivity() {
         setKeepScreenOn(false)
         pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
         mainHandler.removeCallbacks(progressSyncRunnable)
+        mainHandler.removeCallbacks(hideControlsRunnable)
+        mainHandler.removeCallbacks(uiProgressRunnable)
         syncWatchProgress()
         if (lastClosedProgress == null && itemId.isNotBlank()) {
             lastClosedProgress = ClosedProgress(
@@ -462,6 +702,9 @@ class PlayerActivity : AppCompatActivity() {
         var lastClosedProgress: ClosedProgress? = null
 
         private const val PROGRESS_SYNC_INTERVAL_MS = 60_000L
+        private const val CONTROLS_AUTO_HIDE_MS = 4_500L
+        private const val STEP_FORWARD_MS = 1_000L
+        private const val STEP_REWIND_MS = 500L
         private const val MAX_TRANSIENT_RETRIES = 4
         const val EXTRA_STREAM_URL = "stream_url"
         const val EXTRA_TITLE = "title"

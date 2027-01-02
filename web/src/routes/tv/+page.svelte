@@ -2,6 +2,7 @@
   import QRCode from 'qrcode';
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
+  import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
   import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
   import {
     cachedImg,
@@ -635,8 +636,20 @@
 
   // Preview, Expand-In-Place Details, Actor Filter, Virtualized Movies Window, Settings & Smart Back state
   let focusedItem = $state<PreviewCandidate | null>(null);
+  let lastFocusedCand: PreviewCandidate | null = null;
+  let lastFocusedExternal: ExternalWatchProgress | null = null;
   let selectedKey = $state('');
   let expandedItem = $state<PreviewCandidate | null>(null);
+
+  // Long-Press Select (Enter held >= 550ms) Quick Actions context menu & Delete dialog
+  let quickMenu = $state<
+    | null
+    | { kind: 'cand'; cand: PreviewCandidate; returnEl: HTMLElement | null }
+    | { kind: 'external'; ext: ExternalWatchProgress; returnEl: HTMLElement | null }
+  >(null);
+  let tvDeleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
+  let selectHoldTimer: number | null = null;
+  let suppressSelectClickUntil = 0;
   let actorFilter = $state<{
     actor: CastMember;
     loading: boolean;
@@ -882,15 +895,107 @@
   function scheduleFocusedItem(cand: PreviewCandidate) {
     navBarFocused = false;
     appRowFocused = false;
+    lastFocusedCand = cand;
+    lastFocusedExternal = null;
     selectedKey = cand.key;
     if (previewDebounceTimer !== null) {
       window.clearTimeout(previewDebounceTimer);
     }
-    // 180ms dwell debounce keeps rapid D-pad scrolling crisp while trailer immediately silences via paused prop
+    const targetTab = activeTab;
+    // 180ms dwell debounce keeps rapid D-pad scrolling crisp while ensuring stale off-screen items never stick
     previewDebounceTimer = window.setTimeout(() => {
       previewDebounceTimer = null;
+      if (navBarFocused || activeTab !== targetTab || selectedKey !== cand.key) return;
+      const act = document.activeElement as HTMLElement | null;
+      if (act && (act.hasAttribute('data-tv-topbar') || act.hasAttribute('data-tv-subbar'))) return;
       focusedItem = cand;
     }, 180);
+  }
+
+  function clearSelectHoldTimer() {
+    if (selectHoldTimer !== null) {
+      window.clearTimeout(selectHoldTimer);
+      selectHoldTimer = null;
+    }
+  }
+
+  function closeQuickMenu() {
+    const ret = quickMenu?.returnEl || null;
+    quickMenu = null;
+    queueMicrotask(() => {
+      if (ret && document.contains(ret)) {
+        ret.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  async function quickHideCandidate(cand: PreviewCandidate) {
+    closeQuickMenu();
+    if (!cand.tmdb_id) return;
+    try {
+      await tvFetch('/api/discover/hidden', {
+        method: 'POST',
+        body: JSON.stringify({
+          media_type: cand.media_type === 'tv' ? 'tv' : 'movie',
+          tmdb_id: cand.tmdb_id,
+          title: cand.title,
+          poster_url: cand.poster_url || ''
+        })
+      });
+      const mt = cand.media_type === 'tv' ? 'tv' : 'movie';
+      const matchesHidden = (x: { media_type?: string; tmdb_id?: number }) =>
+        (x.media_type === 'tv' ? 'tv' : 'movie') === mt && x.tmdb_id === cand.tmdb_id;
+      discoverItems = discoverItems.filter((x) => !matchesHidden(x));
+      popularDiscover = popularDiscover.filter((x) => !matchesHidden(x));
+      discoverSections = discoverSections.map((sec) => ({
+        ...sec,
+        items: sec.items.filter((x) => !matchesHidden(x))
+      }));
+      if (forYouFeed) {
+        forYouFeed = {
+          ...forYouFeed,
+          sections: (forYouFeed.sections || []).map((sec) => ({
+            ...sec,
+            items: sec.items.filter((x) => !matchesHidden(x))
+          }))
+        };
+      }
+      if (focusedItem?.key === cand.key) setFocusedImmediate(null);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function quickSaveForLater(cand: PreviewCandidate) {
+    closeQuickMenu();
+    if (!cand.tmdb_id) return;
+    try {
+      await tvFetch('/api/watchlist', {
+        method: 'POST',
+        body: JSON.stringify({
+          media_type: cand.media_type === 'tv' ? 'tv' : 'movie',
+          tmdb_id: cand.tmdb_id,
+          title: cand.title,
+          poster_url: cand.poster_url || '',
+          year: cand.year || 0
+        })
+      });
+      void loadHomeAndLibrary();
+    } catch {
+      // ignore
+    }
+  }
+
+  async function quickRemoveExternalWatch(ext: ExternalWatchProgress) {
+    closeQuickMenu();
+    try {
+      await tvFetch(`/api/continue-watching/external/${encodeURIComponent(ext.id)}`, {
+        method: 'DELETE'
+      });
+      externalContinueWatching = externalContinueWatching.filter((x) => x.id !== ext.id);
+    } catch {
+      // ignore
+    }
   }
 
   function loadInstalledTVApps() {
@@ -1197,9 +1302,11 @@
     }).catch(() => {});
   }
 
-  async function loadForYouForViewer(viewer: HouseholdViewer, refresh = false) {
+  async function loadForYouForViewer(viewer: HouseholdViewer, refresh = false, focusFirstTile = false) {
     forYouViewer = viewer;
     forYouLoading = true;
+    setFocusedImmediate(null);
+    leftScrollEl?.scrollTo({ top: 0 });
     try {
       const tzOffset = new Date().getTimezoneOffset();
       const qs = new URLSearchParams({
@@ -1209,14 +1316,15 @@
       if (refresh) qs.set('refresh', '1');
       const res = await tvFetch<ForYouResponse>(`/api/for-you?${qs.toString()}`);
       forYouFeed = res;
-      const first = res.sections?.find((s) => s.items.length > 0)?.items[0];
-      if (first && !navBarFocused) {
-        setFocusedImmediate(fromDiscover(first));
+      if (focusFirstTile) {
+        queueMicrotask(() => {
+          const tile = leftScrollEl?.querySelector<HTMLElement>('.cinema-grid .tv-card');
+          if (tile) {
+            navBarFocused = false;
+            focusTVElement(tile);
+          }
+        });
       }
-      queueMicrotask(() => {
-        const tile = leftScrollEl?.querySelector<HTMLElement>('.cinema-grid [data-tv-focusable]');
-        if (tile) focusTVElement(tile);
-      });
     } catch {
       // keep previous feed if transient error
     } finally {
@@ -1246,7 +1354,7 @@
     whoPrompt = null;
     if (!req) return;
     if (req.kind === 'for_you') {
-      void loadForYouForViewer(viewer, false);
+      void loadForYouForViewer(viewer, false, true);
       return;
     }
     if (req.kind === 'play') {
@@ -1318,6 +1426,11 @@
   }
 
   function openTileDetails(cand: PreviewCandidate, ev?: MouseEvent) {
+    if (Date.now() < suppressSelectClickUntil) {
+      ev?.preventDefault();
+      ev?.stopPropagation();
+      return;
+    }
     navBarFocused = false;
     lastFocusedTileEl = (ev?.currentTarget as HTMLElement | null) || (document.activeElement as HTMLElement | null);
     setFocusedImmediate(cand);
@@ -2173,8 +2286,19 @@
     if (!el) return;
     if (el.hasAttribute('data-tv-topbar')) {
       clearTileSelectionForNav();
-    } else if (!el.hasAttribute('data-tv-subbar')) {
+    } else if (el.hasAttribute('data-tv-subbar')) {
+      if (previewDebounceTimer !== null) {
+        window.clearTimeout(previewDebounceTimer);
+        previewDebounceTimer = null;
+      }
+      if (!lastFocusedTileEl || !document.contains(lastFocusedTileEl)) {
+        setFocusedImmediate(null);
+      }
+    } else {
       navBarFocused = false;
+      if (el.classList.contains('tv-card')) {
+        lastFocusedTileEl = el;
+      }
     }
     el.focus({ preventScroll: true });
     if (el.closest('[data-tv-expanded-top-row]')) {
@@ -2381,6 +2505,15 @@
   // 3. If focus is anywhere in the content grid/rows -> move focus UP to the top nav bar ("handled")
   // 4. ONLY when focus is already on the top nav bar -> "Press Back again to exit" -> second press returns "exit"
   function handleSmartTVBack(): 'handled' | 'exit' {
+    clearSelectHoldTimer();
+    if (tvDeleteTarget) {
+      tvDeleteTarget = null;
+      return 'handled';
+    }
+    if (quickMenu) {
+      closeQuickMenu();
+      return 'handled';
+    }
     if (whoPrompt) {
       whoPrompt = null;
       return 'handled';
@@ -2505,9 +2638,45 @@
     }
 
     if (e.key === 'Enter' || e.key === ' ') {
+      if (e.repeat) {
+        if (quickMenu || Date.now() < suppressSelectClickUntil) {
+          e.preventDefault();
+        }
+        return;
+      }
       triggerButtonPulse(activeEl);
+      if (
+        activeEl &&
+        activeEl.classList.contains('tv-card') &&
+        !expandedItem &&
+        !quickMenu &&
+        !tvDeleteTarget &&
+        !settingsOpen
+      ) {
+        const cardEl = activeEl;
+        const isExtCard = cardEl.hasAttribute('data-tv-external-card');
+        clearSelectHoldTimer();
+        selectHoldTimer = window.setTimeout(() => {
+          selectHoldTimer = null;
+          if (isExtCard && lastFocusedExternal) {
+            suppressSelectClickUntil = Date.now() + 450;
+            quickMenu = { kind: 'external', ext: lastFocusedExternal, returnEl: cardEl };
+            queueMicrotask(() => {
+              document.querySelector<HTMLElement>('.tv-context-menu [data-tv-focusable]')?.focus({ preventScroll: true });
+            });
+          } else if (lastFocusedCand) {
+            suppressSelectClickUntil = Date.now() + 450;
+            quickMenu = { kind: 'cand', cand: lastFocusedCand, returnEl: cardEl };
+            queueMicrotask(() => {
+              document.querySelector<HTMLElement>('.tv-context-menu [data-tv-focusable]')?.focus({ preventScroll: true });
+            });
+          }
+        }, 550);
+      }
       return;
     }
+
+    clearSelectHoldTimer();
 
     if (e.key === 'Backspace' || e.key === 'Escape') {
       e.preventDefault();
@@ -2534,6 +2703,9 @@
 
     // 0. Overlay Modals / Drawers stay strictly trapped inside their overlay scope
     const modalScope =
+      document.querySelector('.ldd-card') ||
+      document.querySelector('.ep-context-menu') ||
+      document.querySelector('.tv-context-menu') ||
       document.querySelector('.theater-overlay') ||
       document.querySelector('.tv-inline-dropdown') ||
       document.querySelector('.tv-all-apps-modal') ||
@@ -2966,6 +3138,15 @@
     }
   }
 
+  function handleTVKeyup(e: KeyboardEvent) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      clearSelectHoldTimer();
+      if (Date.now() < suppressSelectClickUntil) {
+        e.preventDefault();
+      }
+    }
+  }
+
   async function bootstrapTV() {
     pairOrigin = window.location.origin;
     loadInstalledTVApps();
@@ -3258,7 +3439,15 @@
 
 <svelte:window
   onkeydown={handleTVKeydown}
-  onclick={(e) => triggerButtonPulse(e.target as HTMLElement | null)}
+  onkeyup={handleTVKeyup}
+  onclick={(e) => {
+    if (Date.now() < suppressSelectClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
+    triggerButtonPulse(e.target as HTMLElement | null);
+  }}
 />
 
 <div
@@ -4159,10 +4348,13 @@
                       type="button"
                       class="tv-card tv-strip-card"
                       data-tv-focusable
+                      data-tv-external-card
                       title={`${ext.title} (${ext.app_name})`}
                       onfocus={() => {
                         appRowFocused = false;
                         navBarFocused = false;
+                        lastFocusedExternal = ext;
+                        lastFocusedCand = null;
                         setFocusedImmediate({
                           key: `ext:${ext.id}`,
                           media_type: ext.media_type === 'tv' ? 'tv' : 'movie',
@@ -4174,7 +4366,14 @@
                           local_status: 'not_in_library'
                         });
                       }}
-                      onclick={() => resumeExternalContinueWatching(ext)}
+                      onclick={(e) => {
+                        if (Date.now() < suppressSelectClickUntil) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          return;
+                        }
+                        resumeExternalContinueWatching(ext);
+                      }}
                     >
                       <div class="tv-poster">
                         {#if ext.artwork_url}
@@ -5525,6 +5724,141 @@
   </div>
 {/if}
 
+{#if quickMenu}
+  <div
+    class="tv-ctx-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Quick actions"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeQuickMenu();
+    }}
+    onkeydown={(e) => {
+      if (e.key === 'Escape' || e.key === 'Backspace') {
+        e.preventDefault();
+        closeQuickMenu();
+      }
+    }}
+  >
+    <div class="tv-context-menu">
+      {#if quickMenu.kind === 'cand'}
+        {@const c = quickMenu.cand}
+        {@const ownedMovieId = c.media_type !== 'tv' ? c.library_item_id || c.watch_progress?.library_item_id || '' : ''}
+        <div class="tv-ctx-head">
+          <strong>{c.title}</strong>
+        </div>
+        <div class="tv-ctx-actions">
+          {#if ownedMovieId}
+            <button
+              type="button"
+              class="tv-btn"
+              data-tv-focusable
+              onclick={() => {
+                closeQuickMenu();
+                requestPlayWithViewerPrompt(ownedMovieId, false, c);
+              }}
+            >
+              ▶ Play
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="tv-btn"
+            data-tv-focusable
+            onclick={() => {
+              closeQuickMenu();
+              openTileDetails(c);
+            }}
+          >
+            {c.media_type === 'tv' ? 'Open Seasons' : 'Details'}
+          </button>
+          {#if !ownedMovieId && c.tmdb_id}
+            <button
+              type="button"
+              class="tv-btn"
+              data-tv-focusable
+              onclick={() => void quickSaveForLater(c)}
+            >
+              Save for Later
+            </button>
+            {#if c.local_status !== 'in_library' && !c.library_item_id}
+              <button
+                type="button"
+                class="tv-btn"
+                data-tv-focusable
+                onclick={() => void quickHideCandidate(c)}
+              >
+                Hide Item
+              </button>
+            {/if}
+          {/if}
+          {#if ownedMovieId}
+            <button
+              type="button"
+              class="tv-btn tv-ctx-danger"
+              data-tv-focusable
+              onclick={() => {
+                quickMenu = null;
+                tvDeleteTarget = { id: ownedMovieId, title: c.title, mediaType: 'movie' };
+              }}
+            >
+              🗑 Delete / Re-download Movie
+            </button>
+          {/if}
+          <button type="button" class="tv-btn" data-tv-focusable onclick={closeQuickMenu}>
+            Cancel
+          </button>
+        </div>
+      {:else}
+        {@const ext = quickMenu.ext}
+        <div class="tv-ctx-head">
+          <strong>{ext.title}</strong>
+        </div>
+        <div class="tv-ctx-actions">
+          <button
+            type="button"
+            class="tv-btn"
+            data-tv-focusable
+            onclick={() => {
+              closeQuickMenu();
+              resumeExternalContinueWatching(ext);
+            }}
+          >
+            ▶ Open in {ext.app_name}
+          </button>
+          <button
+            type="button"
+            class="tv-btn tv-ctx-danger"
+            data-tv-focusable
+            onclick={() => void quickRemoveExternalWatch(ext)}
+          >
+            ✕ Remove from Continue Watching
+          </button>
+          <button type="button" class="tv-btn" data-tv-focusable onclick={closeQuickMenu}>
+            Cancel
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<LibraryDeleteDialog
+  open={Boolean(tvDeleteTarget)}
+  libraryItemId={tvDeleteTarget?.id || ''}
+  title={tvDeleteTarget?.title || ''}
+  mediaType={tvDeleteTarget?.mediaType || 'movie'}
+  {tvToken}
+  dark={true}
+  onClose={() => (tvDeleteTarget = null)}
+  onCompleted={() => {
+    tvDeleteTarget = null;
+    discoverCache.clear();
+    void loadHomeAndLibrary();
+  }}
+/>
+
 {#if exitPromptVisible}
   <div class="tv-exit-toast" role="status">Press Back again to exit</div>
 {/if}
@@ -5712,7 +6046,7 @@
   .tv-sub-btn {
     border: 0;
     border-radius: 999px;
-    background: #121622;
+    background: var(--tv-card, #111827);
     color: #ffffff;
     padding: 0.28rem 0.72rem;
     font: inherit;
@@ -5944,7 +6278,7 @@
     align-items: center;
     justify-content: center;
     gap: 0.38rem;
-    background: #121622;
+    background: var(--tv-card, #111827);
     color: #ffffff;
     border: 0;
     border-radius: 10px;
@@ -5957,7 +6291,7 @@
   }
 
   .tv-chip {
-    background: #121622;
+    background: var(--tv-card, #111827);
     color: #ffffff;
     border: 0;
     border-radius: 999px;
@@ -6184,7 +6518,7 @@
     padding: 0.22rem 0.48rem;
     border-radius: 6px;
     border: 0;
-    background: #121622;
+    background: var(--tv-card, #111827);
     color: #ffffff;
     font: inherit;
     font-size: 0.78rem;
@@ -6650,5 +6984,49 @@
     outline: none;
     background: var(--tv-accent, #7c3aed);
     color: #ffffff;
+  }
+  .tv-ctx-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 245;
+    background: rgba(3, 6, 15, 0.78);
+    display: grid;
+    place-items: center;
+    padding: 1.5rem;
+  }
+
+  .tv-context-menu {
+    width: min(420px, 90vw);
+    background: var(--tv-surface, #0b1120);
+    border-radius: 16px;
+    padding: 1.15rem 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+
+  .tv-ctx-head {
+    font-size: 1.04rem;
+    color: #f8fafc;
+  }
+
+  .tv-ctx-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .tv-ctx-actions .tv-btn {
+    width: 100%;
+    justify-content: flex-start;
+    padding: 0.65rem 0.95rem;
+  }
+
+  .tv-ctx-danger:hover,
+  .tv-ctx-danger:focus,
+  .tv-ctx-danger:focus-visible {
+    background: #dc2626 !important;
+    color: #ffffff !important;
   }
 </style>

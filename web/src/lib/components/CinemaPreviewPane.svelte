@@ -138,7 +138,57 @@
   let eyePopupOpen = $state(false);
   let liveProgress = $state<WatchProgress | null>(null);
   let deleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
+  let epContextMenu = $state<{ ep: TVEpisodeMonitorView; returnEl: HTMLElement | null } | null>(null);
+  let epHoldTimer: number | null = null;
+  let epSuppressClickUntil = 0;
   let hideBusy = $state(false);
+
+  function clearEpHoldTimer() {
+    if (epHoldTimer !== null) {
+      window.clearTimeout(epHoldTimer);
+      epHoldTimer = null;
+    }
+  }
+
+  function closeEpContextMenu() {
+    const ret = epContextMenu?.returnEl || null;
+    epContextMenu = null;
+    queueMicrotask(() => {
+      if (ret && document.contains(ret)) {
+        ret.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  function handleEpisodeKeydown(e: KeyboardEvent, ep: TVEpisodeMonitorView) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.repeat) {
+      if (epContextMenu) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+      return;
+    }
+    const targetEl = e.currentTarget as HTMLElement | null;
+    clearEpHoldTimer();
+    epHoldTimer = window.setTimeout(() => {
+      epHoldTimer = null;
+      epSuppressClickUntil = Date.now() + 450;
+      epContextMenu = { ep, returnEl: targetEl };
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.ep-context-menu [data-tv-focusable]')?.focus({ preventScroll: true });
+      });
+    }, 550);
+  }
+
+  function handleEpisodeKeyup(e: KeyboardEvent) {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    clearEpHoldTimer();
+    if (Date.now() < epSuppressClickUntil) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }
 
   // NZB availability (per-movie or per-show/season/episode)
   let nzbChecking = $state(false);
@@ -589,6 +639,14 @@
   const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
 
   export function handleBack(): boolean {
+    if (deleteTarget) {
+      deleteTarget = null;
+      return true;
+    }
+    if (epContextMenu) {
+      closeEpContextMenu();
+      return true;
+    }
     if (theaterTarget) {
       theaterTarget = null;
       queueMicrotask(() => {
@@ -2396,86 +2454,71 @@
               {:else}
                 {#each selectedSeason.episodes as ep (ep.episode_number)}
                   {@const epArt = ep.still_url || selectedSeason.poster_url || details?.backdrop_url || item.backdrop_url || item.poster_url || ''}
-                  <div class="exp-ep-item">
-                    <button
-                      type="button"
-                      class="exp-ep-row"
-                      data-tv-focusable
-                      onfocus={() => {
-                        focusedEpisodeOverview = ep.overview || '';
-                      }}
-                      onmouseenter={() => {
-                        if (ep.overview) focusedEpisodeOverview = ep.overview;
-                      }}
-                      onclick={() => drillToEpisode(ep.season_number, ep.episode_number)}
-                    >
-                      <div class="exp-ep-thumb">
-                        {#if epArt}
-                          <img
-                            use:cachedImg={tmdbImageUrl(epArt, 'w342', tvToken)}
-                            alt={ep.name || `Episode ${ep.episode_number}`}
-                            decoding="async"
-                          />
+                  <button
+                    type="button"
+                    class="exp-ep-row"
+                    data-tv-focusable
+                    onfocus={() => {
+                      focusedEpisodeOverview = ep.overview || '';
+                    }}
+                    onblur={clearEpHoldTimer}
+                    onkeydown={(e) => handleEpisodeKeydown(e, ep)}
+                    onkeyup={handleEpisodeKeyup}
+                    onmouseenter={() => {
+                      if (ep.overview) focusedEpisodeOverview = ep.overview;
+                    }}
+                    onclick={(e) => {
+                      if (Date.now() < epSuppressClickUntil) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        return;
+                      }
+                      drillToEpisode(ep.season_number, ep.episode_number);
+                    }}
+                  >
+                    <div class="exp-ep-thumb">
+                      {#if epArt}
+                        <img
+                          use:cachedImg={tmdbImageUrl(epArt, 'w342', tvToken)}
+                          alt={ep.name || `Episode ${ep.episode_number}`}
+                          decoding="async"
+                        />
+                      {:else}
+                        <div class="exp-ep-thumb-fb">E{ep.episode_number}</div>
+                      {/if}
+                    </div>
+                    <div class="exp-ep-body">
+                      <div class="exp-ep-title" title={`Episode ${ep.episode_number}${ep.name && ep.name !== `Episode ${ep.episode_number}` ? ` — ${ep.name}` : ''}`}>
+                        <strong>Episode {ep.episode_number}</strong>
+                        {#if ep.name && ep.name !== `Episode ${ep.episode_number}`}
+                          <span>{ep.name}</span>
+                        {/if}
+                      </div>
+                      {#if ep.overview}
+                        <p class="exp-ep-desc" title={ep.overview}>{ep.overview}</p>
+                      {/if}
+                      <div class="exp-ep-pills">
+                        {#if ep.owned}
+                          <span class="status-pill ok">In Library</span>
+                        {:else if ep.aired}
+                          <span class="status-pill muted">Not in Library</span>
                         {:else}
-                          <div class="exp-ep-thumb-fb">E{ep.episode_number}</div>
+                          <span class="status-pill info">Upcoming</span>
+                        {/if}
+                        <span class="status-pill muted">{ep.air_date ? formatAirDate(ep.air_date) : 'TBA'}</span>
+                        {#if ep.height}
+                          <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
+                        {/if}
+                        {#if ep.hdr}<span class="status-pill warn">HDR</span>{/if}
+                        {#if ep.audio_channels && ep.audio_channels >= 6}
+                          <span class="status-pill ok">5.1</span>
+                        {/if}
+                        {#if ep.duration_sec}
+                          <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
                         {/if}
                       </div>
-                      <div class="exp-ep-body">
-                        <div class="exp-ep-title" title={`Episode ${ep.episode_number}${ep.name && ep.name !== `Episode ${ep.episode_number}` ? ` — ${ep.name}` : ''}`}>
-                          <strong>Episode {ep.episode_number}</strong>
-                          {#if ep.name && ep.name !== `Episode ${ep.episode_number}`}
-                            <span>{ep.name}</span>
-                          {/if}
-                        </div>
-                        {#if ep.overview}
-                          <p class="exp-ep-desc" title={ep.overview}>{ep.overview}</p>
-                        {/if}
-                        <div class="exp-ep-pills">
-                          {#if ep.owned}
-                            <span class="status-pill ok">In Library</span>
-                          {:else if ep.aired}
-                            <span class="status-pill muted">Not in Library</span>
-                          {:else}
-                            <span class="status-pill info">Upcoming</span>
-                          {/if}
-                          <span class="status-pill muted">{ep.air_date ? formatAirDate(ep.air_date) : 'TBA'}</span>
-                          {#if ep.height}
-                            <span class="status-pill info">{ep.height >= 2000 ? '4K' : `${ep.height}p`}</span>
-                          {/if}
-                          {#if ep.hdr}<span class="status-pill warn">HDR</span>{/if}
-                          {#if ep.audio_channels && ep.audio_channels >= 6}
-                            <span class="status-pill ok">5.1</span>
-                          {/if}
-                          {#if ep.duration_sec}
-                            <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
-                          {/if}
-                        </div>
-                      </div>
-                    </button>
-                    {#if ep.owned && ep.library_item_id}
-                      <button
-                        type="button"
-                        class="exp-ep-trash-btn"
-                        aria-label={`Remove Episode ${ep.episode_number}`}
-                        title="Delete / Re-download Episode"
-                        data-tv-focusable
-                        onclick={() => {
-                          deleteTarget = {
-                            id: ep.library_item_id || '',
-                            title: `${showTitle} · S${String(ep.season_number).padStart(2, '0')}E${String(ep.episode_number).padStart(2, '0')}${ep.name ? ` — ${ep.name}` : ''}`,
-                            mediaType: 'tv'
-                          };
-                        }}
-                      >
-                        <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                          <polyline points="3 6 5 6 21 6" />
-                          <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-                          <line x1="10" y1="11" x2="10" y2="17" />
-                          <line x1="14" y1="11" x2="14" y2="17" />
-                        </svg>
-                      </button>
-                    {/if}
-                  </div>
+                    </div>
+                  </button>
                 {/each}
               {/if}
             </div>
@@ -2570,6 +2613,78 @@
       theaterTarget = null;
     }}
   />
+{/if}
+
+{#if epContextMenu}
+  {@const ep = epContextMenu.ep}
+  <div
+    class="ep-ctx-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label={`Episode ${ep.episode_number} actions`}
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closeEpContextMenu();
+    }}
+    onkeydown={(e) => {
+      if (e.key === 'Escape' || e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeEpContextMenu();
+      }
+    }}
+  >
+    <div class="ep-context-menu">
+      <div class="ep-ctx-head">
+        <strong>Episode {ep.episode_number}{ep.name && ep.name !== `Episode ${ep.episode_number}` ? ` — ${ep.name}` : ''}</strong>
+      </div>
+      <div class="ep-ctx-actions">
+        {#if ep.owned && ep.library_item_id}
+          <button
+            type="button"
+            class="exp-btn"
+            data-tv-focusable
+            onclick={() => {
+              const id = ep.library_item_id || '';
+              closeEpContextMenu();
+              if (id) onPlayItem?.(id, false);
+            }}
+          >
+            ▶ Play Episode
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="exp-btn"
+          data-tv-focusable
+          onclick={() => {
+            closeEpContextMenu();
+            drillToEpisode(ep.season_number, ep.episode_number);
+          }}
+        >
+          Episode Details
+        </button>
+        {#if ep.owned && ep.library_item_id}
+          <button
+            type="button"
+            class="exp-btn exp-trash-btn"
+            data-tv-focusable
+            onclick={() => {
+              const id = ep.library_item_id || '';
+              const title = `${showTitle} · S${String(ep.season_number).padStart(2, '0')}E${String(ep.episode_number).padStart(2, '0')}${ep.name ? ` — ${ep.name}` : ''}`;
+              epContextMenu = null;
+              deleteTarget = { id, title, mediaType: 'tv' };
+            }}
+          >
+            🗑 Delete / Re-download Episode
+          </button>
+        {/if}
+        <button type="button" class="exp-btn" data-tv-focusable onclick={closeEpContextMenu}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  </div>
 {/if}
 
 <LibraryDeleteDialog
@@ -3189,15 +3304,43 @@
   .exp-ep-row:focus,
   .exp-ep-row:focus-visible {
     outline: none;
-    background: var(--tv-accent, #7c3aed);
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 26%, var(--tv-card, #111827));
+    box-shadow: inset 5px 0 0 var(--tv-focus, #38bdf8);
     color: #ffffff;
   }
 
   .exp-ep-row:focus .exp-ep-title strong,
-  .exp-ep-row:focus-visible .exp-ep-title strong,
+  .exp-ep-row:focus-visible .exp-ep-title strong {
+    color: var(--tv-focus, #38bdf8);
+  }
+
   .exp-ep-row:focus .exp-ep-desc,
   .exp-ep-row:focus-visible .exp-ep-desc {
-    color: #ffffff;
+    color: #f1f5f9;
+  }
+
+  .exp-ep-row:focus .exp-ep-pills .status-pill,
+  .exp-ep-row:focus-visible .exp-ep-pills .status-pill {
+    background: rgba(5, 8, 18, 0.72);
+    color: #f8fafc;
+  }
+
+  .exp-ep-row:focus .exp-ep-pills .status-pill.ok,
+  .exp-ep-row:focus-visible .exp-ep-pills .status-pill.ok {
+    background: rgba(20, 83, 45, 0.9);
+    color: #bbf7d0;
+  }
+
+  .exp-ep-row:focus .exp-ep-pills .status-pill.info,
+  .exp-ep-row:focus-visible .exp-ep-pills .status-pill.info {
+    background: rgba(12, 74, 110, 0.9);
+    color: #bae6fd;
+  }
+
+  .exp-ep-row:focus .exp-ep-pills .status-pill.warn,
+  .exp-ep-row:focus-visible .exp-ep-pills .status-pill.warn {
+    background: rgba(120, 53, 15, 0.92);
+    color: #fde68a;
   }
 
   .exp-season-tile,
@@ -3396,7 +3539,7 @@
   }
 
   .exp-ep-title strong {
-    color: #c4b5fd;
+    color: var(--tv-focus, #38bdf8);
     font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
@@ -3550,37 +3693,41 @@
     color: #ffffff;
   }
 
-  .exp-ep-item {
+  .ep-ctx-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 240;
+    background: rgba(3, 6, 15, 0.78);
+    display: grid;
+    place-items: center;
+    padding: 1.5rem;
+  }
+
+  .ep-context-menu {
+    width: min(440px, 92vw);
+    background: var(--tv-surface, #0b1120);
+    border-radius: 16px;
+    padding: 1.15rem 1.25rem;
     display: flex;
-    align-items: center;
+    flex-direction: column;
+    gap: 0.75rem;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+
+  .ep-ctx-head {
+    font-size: 1rem;
+    color: #f8fafc;
+  }
+
+  .ep-ctx-actions {
+    display: flex;
+    flex-direction: column;
     gap: 0.45rem;
   }
 
-  .exp-ep-item > .exp-ep-row {
-    flex: 1;
-    min-width: 0;
-  }
-
-  .exp-ep-trash-btn {
-    flex-shrink: 0;
-    width: 38px;
-    height: 38px;
-    border-radius: 10px;
-    border: 0;
-    background: #121622;
-    color: #ffffff;
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    transition: background-color 140ms ease, transform 140ms ease;
-  }
-
-  .exp-ep-trash-btn:hover,
-  .exp-ep-trash-btn:focus,
-  .exp-ep-trash-btn:focus-visible {
-    outline: none;
-    background: #dc2626;
-    color: #ffffff;
-    transform: scale(1.06);
+  .ep-ctx-actions .exp-btn {
+    width: 100%;
+    justify-content: flex-start;
+    padding: 0.62rem 0.9rem;
   }
 </style>

@@ -72,6 +72,7 @@
   let playbackRate = $state(1);
 
   let playing = $state(false);
+  let stepMode = $state(false);
   let videoHasFrame = $state(false);
   let currentTime = $state(0);
   let duration = $state(0);
@@ -317,6 +318,21 @@
     }
   }
 
+  function enterStepMode() {
+    stepMode = true;
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+      void saveProgress(true);
+    }
+  }
+
+  function exitStepMode(resumePlay: boolean) {
+    stepMode = false;
+    if (resumePlay && videoEl) {
+      void videoEl.play().catch(() => {});
+    }
+  }
+
   function skipBy(delta: number) {
     if (!videoEl) return;
     const target = Math.max(0, Math.min(videoEl.duration || Infinity, videoEl.currentTime + delta));
@@ -455,7 +471,34 @@
       const active = document.activeElement as HTMLElement | null;
       const idx = active ? btns.indexOf(active) : -1;
 
-      if (e.key === 'Escape' || e.key === 'Backspace') {
+      // Step-Through Mode: Right = +1.0s, Left = -0.5s with ZERO UI overlays!
+    if (stepMode) {
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (videoEl && !videoEl.paused) videoEl.pause();
+        skipBy(1.0);
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (videoEl && !videoEl.paused) videoEl.pause();
+        skipBy(-0.5);
+        return;
+      }
+      if (e.key === ' ' || e.key === 'Enter' || e.key === 'k') {
+        e.preventDefault();
+        exitStepMode(true);
+        return;
+      }
+      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        exitStepMode(false);
+        return;
+      }
+      return;
+    }
+
+    if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
         void finishAndClose();
         return;
@@ -479,6 +522,33 @@
       if ((e.key === 'Enter' || e.key === ' ') && idx < 0 && btns.length > 0) {
         e.preventDefault();
         btns[0].focus({ preventScroll: true });
+        return;
+      }
+      return;
+    }
+
+    // Step-Through Mode: Right = +1.0s, Left = -0.5s with ZERO UI overlays!
+    if (stepMode) {
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        if (videoEl && !videoEl.paused) videoEl.pause();
+        skipBy(1.0);
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        if (videoEl && !videoEl.paused) videoEl.pause();
+        skipBy(-0.5);
+        return;
+      }
+      if (e.key === ' ' || e.key === 'Enter' || e.key === 'k') {
+        e.preventDefault();
+        exitStepMode(true);
+        return;
+      }
+      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        exitStepMode(false);
         return;
       }
       return;
@@ -855,6 +925,7 @@
   aria-modal="true"
   aria-label={displayTitle()}
 >
+  {#if !stepMode}
   <header class="cinema-player-topbar">
     <div style="min-width:0;">
       <strong style="font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
@@ -894,6 +965,7 @@
       </button>
     </div>
   </header>
+  {/if}
 
   <div class="cinema-player-stage">
     {#if loading}
@@ -937,7 +1009,13 @@
         class="cinema-video"
         playsinline
         crossorigin="anonymous"
-        onclick={togglePlay}
+        onclick={() => {
+          if (stepMode) {
+            exitStepMode(true);
+          } else {
+            togglePlay();
+          }
+        }}
         onloadeddata={() => (videoHasFrame = true)}
         onplaying={() => {
           playing = true;
@@ -1022,7 +1100,7 @@
     {/if}
   </div>
 
-  {#if !loading && !nativeHandedOff && info}
+  {#if !loading && !nativeHandedOff && info && !stepMode}
     <footer class="cinema-player-controls">
       <div style="display:flex;align-items:center;gap:0.65rem;">
         <span style="font-size:0.78rem;color:#cbd5e1;min-width:52px;">{formatDuration(currentTime)}</span>
@@ -1052,6 +1130,14 @@
           </button>
           <button type="button" class="player-btn" onclick={() => skipBy(-10)}>-10s</button>
           <button type="button" class="player-btn" onclick={() => skipBy(30)}>+30s</button>
+          <button
+            type="button"
+            class="player-btn"
+            onclick={enterStepMode}
+            title="Step through video (+1s right, -0.5s left, zero UI)"
+          >
+            ⏭ Step
+          </button>
           <button
             type="button"
             class="player-btn"
