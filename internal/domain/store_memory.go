@@ -42,6 +42,8 @@ type MemoryStore struct {
 	viewers         map[string]HouseholdViewer
 	viewerEvents    []ViewerWatchEvent
 	viewerProgress  map[string]ViewerWatchProgress
+	parentalAlerts  map[string]ParentalAlert
+	mediaMarkers    map[string]MediaMarkers
 	mediaFlows      map[string]MediaFlowRecord
 	mediaFlowRuns   []MediaFlowRunRecord
 	nzbBlocklist    map[string]NZBBlocklistEntry
@@ -77,6 +79,8 @@ func NewMemoryStore() *MemoryStore {
 		usenetJobs:      make(map[string]usenet.Job),
 		monitoredSeries: make(map[int]MonitoredSeries),
 		viewerProgress:  make(map[string]ViewerWatchProgress),
+		parentalAlerts:  make(map[string]ParentalAlert),
+		mediaMarkers:    make(map[string]MediaMarkers),
 		mediaFlows:      make(map[string]MediaFlowRecord),
 		nzbBlocklist:    make(map[string]NZBBlocklistEntry),
 		hiddenMedia:     make(map[string]HiddenMediaItem),

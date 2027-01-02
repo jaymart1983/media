@@ -342,6 +342,7 @@
           <CinemaPreviewPane
             item={focusedItem}
             {viewers}
+            activeViewerId={selectedViewerId}
             paused={Boolean(playingItemId || detailItem || smartPlayReq)}
             onListChanged={() => void loadMovies()}
             onWatch={(it, fromZero = false) => {

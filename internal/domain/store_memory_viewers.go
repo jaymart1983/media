@@ -72,6 +72,20 @@ func (m *MemoryStore) CreateHouseholdViewer(_ context.Context, v *HouseholdViewe
 	if strings.TrimSpace(v.AvatarColor) == "" {
 		v.AvatarColor = "#7c3aed"
 	}
+	v.MaxMovieRating = strings.ToUpper(strings.TrimSpace(v.MaxMovieRating))
+	v.MaxTVRating = strings.ToUpper(strings.TrimSpace(v.MaxTVRating))
+	if v.MaxMovieRating == "" && v.MaxRating != "" {
+		v.MaxMovieRating = strings.ToUpper(strings.TrimSpace(v.MaxRating))
+	}
+	if v.AllowedGenres == nil {
+		v.AllowedGenres = []string{}
+	}
+	if v.BlockedGenres == nil {
+		v.BlockedGenres = []string{}
+	}
+	if v.MemberViewerIDs == nil {
+		v.MemberViewerIDs = []string{}
+	}
 	now := time.Now().UTC()
 	v.CreatedAt = now
 	v.UpdatedAt = now
@@ -86,6 +100,17 @@ func (m *MemoryStore) UpdateHouseholdViewer(_ context.Context, v *HouseholdViewe
 	cur, ok := m.viewers[v.ID]
 	if !ok {
 		return ErrNotFound
+	}
+	v.MaxMovieRating = strings.ToUpper(strings.TrimSpace(v.MaxMovieRating))
+	v.MaxTVRating = strings.ToUpper(strings.TrimSpace(v.MaxTVRating))
+	if v.AllowedGenres == nil {
+		v.AllowedGenres = []string{}
+	}
+	if v.BlockedGenres == nil {
+		v.BlockedGenres = []string{}
+	}
+	if v.MemberViewerIDs == nil {
+		v.MemberViewerIDs = []string{}
 	}
 	v.CreatedAt = cur.CreatedAt
 	v.UpdatedAt = time.Now().UTC()
@@ -193,5 +218,112 @@ func (m *MemoryStore) ListAllViewerWatchProgress(_ context.Context) ([]ViewerWat
 		out = append(out, p)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) CreateParentalAlert(_ context.Context, a *ParentalAlert) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.parentalAlerts == nil {
+		m.parentalAlerts = make(map[string]ParentalAlert)
+	}
+	if strings.TrimSpace(a.ID) == "" {
+		a.ID = uuid.NewString()
+	}
+	if a.Genres == nil {
+		a.Genres = []string{}
+	}
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now().UTC()
+	}
+	cp := *a
+	cp.Genres = append([]string(nil), a.Genres...)
+	m.parentalAlerts[a.ID] = cp
+	return nil
+}
+
+func (m *MemoryStore) ListParentalAlerts(_ context.Context, includeDismissed bool, limit int) ([]ParentalAlert, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if limit <= 0 || limit > 250 {
+		limit = 100
+	}
+	out := make([]ParentalAlert, 0, len(m.parentalAlerts))
+	for _, a := range m.parentalAlerts {
+		if !includeDismissed && a.Dismissed {
+			continue
+		}
+		cp := a
+		cp.Genres = append([]string(nil), a.Genres...)
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (m *MemoryStore) DismissParentalAlert(_ context.Context, id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.parentalAlerts[id]
+	if !ok {
+		return ErrNotFound
+	}
+	a.Dismissed = true
+	m.parentalAlerts[id] = a
+	return nil
+}
+
+func (m *MemoryStore) DismissAllParentalAlerts(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, a := range m.parentalAlerts {
+		a.Dismissed = true
+		m.parentalAlerts[id] = a
+	}
+	return nil
+}
+
+func (m *MemoryStore) UpsertMediaMarkers(_ context.Context, mk *MediaMarkers) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mediaMarkers == nil {
+		m.mediaMarkers = make(map[string]MediaMarkers)
+	}
+	if mk.PostCreditScenes == nil {
+		mk.PostCreditScenes = []PostCreditScene{}
+	}
+	if mk.AnalyzedAt.IsZero() {
+		mk.AnalyzedAt = time.Now().UTC()
+	}
+	cp := *mk
+	cp.PostCreditScenes = append([]PostCreditScene(nil), mk.PostCreditScenes...)
+	m.mediaMarkers[mk.LibraryItemID] = cp
+	return nil
+}
+
+func (m *MemoryStore) GetMediaMarkers(_ context.Context, libraryItemID string) (*MediaMarkers, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	mk, ok := m.mediaMarkers[libraryItemID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	cp := mk
+	cp.PostCreditScenes = append([]PostCreditScene(nil), mk.PostCreditScenes...)
+	return &cp, nil
+}
+
+func (m *MemoryStore) ListMediaMarkers(_ context.Context) ([]MediaMarkers, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]MediaMarkers, 0, len(m.mediaMarkers))
+	for _, mk := range m.mediaMarkers {
+		cp := mk
+		cp.PostCreditScenes = append([]PostCreditScene(nil), mk.PostCreditScenes...)
+		out = append(out, cp)
+	}
 	return out, nil
 }

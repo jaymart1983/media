@@ -55,6 +55,7 @@ type Service struct {
 	crossRef       *LibraryCrossRefIndex
 	discoverCache  *DiscoverCacheManager
 	libScanner     *LibraryScanner
+	markerScanner  *MarkerScanner
 	trailerStream  *TrailerStreamResolver
 	imgCache       *TMDBImageCache
 	deepLinks      *DeepLinkResolver
@@ -128,6 +129,7 @@ func NewService(opts Options) *Service {
 	crossRef := NewLibraryCrossRefIndex(store, logger)
 	discoverCache := NewDiscoverCacheManager(store, catalog, resolver, logger)
 	libScanner := NewLibraryScanner(store, resolver, catalog, discoverCache, crossRef, engine, opts.Broker, logger)
+	markerScanner := NewMarkerScanner(store, resolver, opts.Broker, logger)
 	tempDir := initCfg.TranscodeTempDir
 	trailerStream := NewTrailerStreamResolver(tempDir, logger)
 	imgCache := NewTMDBImageCache(tempDir)
@@ -155,6 +157,7 @@ func NewService(opts Options) *Service {
 		crossRef:       crossRef,
 		discoverCache:  discoverCache,
 		libScanner:     libScanner,
+		markerScanner:  markerScanner,
 		trailerStream:  trailerStream,
 		imgCache:       imgCache,
 		deepLinks:      deepLinks,

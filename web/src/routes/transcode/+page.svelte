@@ -38,6 +38,43 @@
 
   let notice = $state('');
   let busyAction = $state(false);
+  let markerRunning = $state(false);
+  let markerProgressText = $state('');
+
+  async function refreshMarkerStatus() {
+    try {
+      const res = await apiFetch<{
+        status?: { running?: boolean; scanned?: number; total?: number };
+        analyzed_count?: number;
+        total_items?: number;
+      }>('/api/markers/status');
+      markerRunning = Boolean(res.status?.running);
+      if (markerRunning && res.status) {
+        markerProgressText = `Markers (${res.status.scanned || 0}/${res.status.total || 0})…`;
+      } else {
+        markerProgressText = '';
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  async function triggerMarkerScan() {
+    busyAction = true;
+    notice = '';
+    try {
+      await apiFetch('/api/markers/scan', {
+        method: 'POST',
+        body: JSON.stringify({ force: false })
+      });
+      notice = 'Intro, Credits & Post-Credit scene detection started in background.';
+      await refreshMarkerStatus();
+    } catch (e) {
+      notice = e instanceof Error ? e.message : 'Marker scan failed to start';
+    } finally {
+      busyAction = false;
+    }
+  }
 
   // ffprobe Inspector modal
   let inspectOpen = $state(false);
@@ -279,7 +316,11 @@
 
   $effect(() => {
     void refreshAll();
+    void refreshMarkerStatus();
     const unsub = mediaStore.subscribe((type, data) => {
+      if (type === 'marker_scan_progress') {
+        void refreshMarkerStatus();
+      }
       if (type === 'transcode.progress' && data && typeof data === 'object') {
         const prog = data as { job_id: string; progress_pct: number; fps: number; eta_seconds: number };
         jobs = jobs.map((j) =>
@@ -318,6 +359,9 @@
     <div class="media-toolbar">
       <button type="button" class="mwap-btn" disabled={busyAction || worker?.scanning} onclick={() => void triggerScan()}>
         {worker?.scanning ? `Scanning (${worker.scan_scanned}/${worker.scan_total})…` : 'Scan Library'}
+      </button>
+      <button type="button" class="mwap-btn" disabled={busyAction || markerRunning} onclick={() => void triggerMarkerScan()}>
+        {markerRunning ? markerProgressText || 'Scanning Markers…' : 'Scan Intros, Credits & Post-Credits'}
       </button>
       <button type="button" class="mwap-btn" disabled={busyAction} onclick={() => void queueAllNonCompliant('dry_run')}>
         Dry-Run Non-Compliant

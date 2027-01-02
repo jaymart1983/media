@@ -138,9 +138,74 @@ export interface HouseholdViewer {
   name: string;
   avatar_color: string;
   max_rating: string;
+  max_movie_rating?: string;
+  max_tv_rating?: string;
+  allowed_genres?: string[];
+  blocked_genres?: string[];
   sort_order: number;
   member_viewer_ids?: string[];
   watch_count?: number;
+}
+
+export interface ParentalAlert {
+  id: string;
+  viewer_id: string;
+  viewer_name: string;
+  library_item_id: string;
+  title: string;
+  media_type: string;
+  certification: string;
+  genres: string[];
+  reason: string;
+  dismissed: boolean;
+  created_at: string;
+}
+
+export interface PostCreditScene {
+  start_sec: number;
+  end_sec: number;
+  label: string;
+}
+
+export interface MediaMarkers {
+  library_item_id: string;
+  intro_start_sec: number;
+  intro_end_sec: number;
+  credits_start_sec: number;
+  has_post_credits: boolean;
+  post_credit_scenes: PostCreditScene[];
+  detection_source: string;
+  analyzed_at?: string;
+}
+
+export interface UpNextRecommendation {
+  library_item_id: string;
+  tmdb_id: number;
+  media_type: 'movie' | 'tv';
+  title: string;
+  subtitle?: string;
+  year?: number;
+  poster_url?: string;
+  backdrop_url?: string;
+  certification?: string;
+  duration_sec?: number;
+  reason: string;
+  viewer_id?: string;
+  viewer_name?: string;
+}
+
+export interface MarkerScanStatus {
+  running: boolean;
+  phase: string;
+  scanned: number;
+  total: number;
+  detected: number;
+  skipped: number;
+  failed: number;
+  current_item?: string;
+  started_at?: string;
+  finished_at?: string;
+  last_error?: string;
 }
 
 export interface ViewerStatusBadge {
@@ -276,6 +341,8 @@ export interface TrailerInfo {
   height?: number;
   watch_providers?: WatchProviderBadge[];
   availability_label?: string;
+  blocked_by_parental?: boolean;
+  parental_reason?: string;
 }
 
 export interface CinemaTheme {
@@ -770,6 +837,8 @@ export interface StreamInfo {
   subtitle_tracks: StreamTrackOption[];
   progress?: WatchProgress | null;
   next_episode?: CinemaLibraryItem | null;
+  markers?: MediaMarkers | null;
+  parental_alert?: ParentalAlert | null;
 }
 
 export interface TVDevice {
@@ -992,6 +1061,9 @@ class MediaStore {
   transcodeBadge = $state(0);
   auditBadge = $state(0);
   downloadsBadge = $state(0);
+  parentalAlerts = $state<ParentalAlert[]>([]);
+  parentalAlertsBadge = $state(0);
+  markerScan = $state<MarkerScanStatus | null>(null);
   activities = $state<DownloadActivity[]>([]);
   activitiesLoaded = $state(false);
   readyToast = $state<ReadyToast | null>(null);
@@ -1065,6 +1137,7 @@ class MediaStore {
       this.ensureStream();
       void this.refreshBadges();
       void this.refreshActivities();
+      void this.refreshParentalAlerts();
       void this.refreshScanStatus();
       void this.refreshUIPrefs();
     } else {
@@ -1193,6 +1266,38 @@ class MediaStore {
     this.readyToast = null;
   }
 
+  async refreshParentalAlerts(): Promise<void> {
+    try {
+      const res = await apiFetch<{ alerts?: ParentalAlert[]; unread_count?: number }>(
+        '/api/parental-alerts'
+      );
+      this.parentalAlerts = res.alerts || [];
+      this.parentalAlertsBadge = res.unread_count ?? this.parentalAlerts.filter((a) => !a.dismissed).length;
+    } catch {
+      // ignore
+    }
+  }
+
+  async dismissParentalAlert(id: string): Promise<void> {
+    this.parentalAlerts = this.parentalAlerts.filter((a) => a.id !== id);
+    this.parentalAlertsBadge = this.parentalAlerts.length;
+    try {
+      await apiFetch(`/api/parental-alerts/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+    } catch {
+      void this.refreshParentalAlerts();
+    }
+  }
+
+  async dismissAllParentalAlerts(): Promise<void> {
+    this.parentalAlerts = [];
+    this.parentalAlertsBadge = 0;
+    try {
+      await apiFetch('/api/parental-alerts/dismiss-all', { method: 'POST' });
+    } catch {
+      void this.refreshParentalAlerts();
+    }
+  }
+
   async refreshBadges(): Promise<void> {
     try {
       const ov = await apiFetch<{ stats: TranscodeStats }>('/api/transcode/overview');
@@ -1230,6 +1335,16 @@ class MediaStore {
       }
       if (msg.type === 'library_scan_progress' && msg.data && typeof msg.data === 'object') {
         this.libraryScan = msg.data as LibraryScanStatus;
+      }
+      if (msg.type === 'marker_scan_progress' && msg.data && typeof msg.data === 'object') {
+        this.markerScan = msg.data as MarkerScanStatus;
+      }
+      if (msg.type === 'parental.alert' && msg.data && typeof msg.data === 'object') {
+        const alert = msg.data as ParentalAlert;
+        if (!this.parentalAlerts.some((a) => a.id === alert.id)) {
+          this.parentalAlerts = [alert, ...this.parentalAlerts];
+          this.parentalAlertsBadge = this.parentalAlerts.length;
+        }
       }
       if (msg.type === 'transcode.job_updated' || msg.type === 'audit.completed') {
         void this.refreshBadges();

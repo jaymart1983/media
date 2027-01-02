@@ -29,6 +29,10 @@ func (s *Service) handleCreateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		Name            string   `json:"name"`
 		AvatarColor     string   `json:"avatar_color"`
 		MaxRating       string   `json:"max_rating"`
+		MaxMovieRating  string   `json:"max_movie_rating"`
+		MaxTVRating     string   `json:"max_tv_rating"`
+		AllowedGenres   []string `json:"allowed_genres"`
+		BlockedGenres   []string `json:"blocked_genres"`
 		SortOrder       int      `json:"sort_order"`
 		MemberViewerIDs []string `json:"member_viewer_ids"`
 	}
@@ -45,10 +49,18 @@ func (s *Service) handleCreateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		existing, _ := s.store.ListHouseholdViewers(r.Context())
 		in.SortOrder = len(existing) + 1
 	}
+	maxMovie := strings.ToUpper(strings.TrimSpace(in.MaxMovieRating))
+	if maxMovie == "" && strings.TrimSpace(in.MaxRating) != "" {
+		maxMovie = strings.ToUpper(strings.TrimSpace(in.MaxRating))
+	}
 	v := &HouseholdViewer{
 		Name:            name,
 		AvatarColor:     strings.TrimSpace(in.AvatarColor),
 		MaxRating:       strings.TrimSpace(in.MaxRating),
+		MaxMovieRating:  maxMovie,
+		MaxTVRating:     strings.ToUpper(strings.TrimSpace(in.MaxTVRating)),
+		AllowedGenres:   in.AllowedGenres,
+		BlockedGenres:   in.BlockedGenres,
 		SortOrder:       in.SortOrder,
 		MemberViewerIDs: in.MemberViewerIDs,
 	}
@@ -69,6 +81,10 @@ func (s *Service) handleUpdateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		Name            string   `json:"name"`
 		AvatarColor     string   `json:"avatar_color"`
 		MaxRating       string   `json:"max_rating"`
+		MaxMovieRating  *string  `json:"max_movie_rating"`
+		MaxTVRating     *string  `json:"max_tv_rating"`
+		AllowedGenres   []string `json:"allowed_genres"`
+		BlockedGenres   []string `json:"blocked_genres"`
 		SortOrder       int      `json:"sort_order"`
 		MemberViewerIDs []string `json:"member_viewer_ids"`
 	}
@@ -81,11 +97,36 @@ func (s *Service) handleUpdateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		writeJSONError(w, http.StatusBadRequest, "name (1-40 chars) is required")
 		return
 	}
+	existing, _ := s.store.GetHouseholdViewer(r.Context(), id)
+	maxMovie := strings.ToUpper(strings.TrimSpace(in.MaxRating))
+	if in.MaxMovieRating != nil {
+		maxMovie = strings.ToUpper(strings.TrimSpace(*in.MaxMovieRating))
+	} else if existing != nil && existing.MaxMovieRating != "" {
+		maxMovie = existing.MaxMovieRating
+	}
+	maxTV := ""
+	if in.MaxTVRating != nil {
+		maxTV = strings.ToUpper(strings.TrimSpace(*in.MaxTVRating))
+	} else if existing != nil {
+		maxTV = existing.MaxTVRating
+	}
+	allowed := in.AllowedGenres
+	if allowed == nil && existing != nil {
+		allowed = existing.AllowedGenres
+	}
+	blocked := in.BlockedGenres
+	if blocked == nil && existing != nil {
+		blocked = existing.BlockedGenres
+	}
 	v := &HouseholdViewer{
 		ID:              id,
 		Name:            name,
 		AvatarColor:     strings.TrimSpace(in.AvatarColor),
 		MaxRating:       strings.TrimSpace(in.MaxRating),
+		MaxMovieRating:  maxMovie,
+		MaxTVRating:     maxTV,
+		AllowedGenres:   allowed,
+		BlockedGenres:   blocked,
 		SortOrder:       in.SortOrder,
 		MemberViewerIDs: in.MemberViewerIDs,
 	}
@@ -166,6 +207,9 @@ func (s *Service) handleRecordViewerWatchEvent(w http.ResponseWriter, r *http.Re
 	}
 	if ev.LibraryItemID != "" && ev.ViewerID != "" {
 		s.setActiveViewerSession(userIDFromReq(r), ev.LibraryItemID, ev.ViewerID)
+		if libItem, err := s.store.GetLibraryItem(r.Context(), ev.LibraryItemID); err == nil && libItem != nil {
+			s.checkAndRecordParentalAlert(r.Context(), r, ev.ViewerID, libItem)
+		}
 	}
 	if err := s.store.RecordViewerWatchEvent(r.Context(), ev); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

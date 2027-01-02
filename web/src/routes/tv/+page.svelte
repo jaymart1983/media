@@ -5181,6 +5181,7 @@
             paused={Boolean(playingItemId || smartPlayReq) || hidePreviewPane || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
             {installedApps}
             viewers={householdViewers}
+            activeViewerId={activeTab === 'for_you' ? (forYouViewer?.id || '') : activeTab === 'movies' ? movieViewerFilter : activeTab === 'tv' ? tvViewerFilter : ''}
             onLaunchStreamingApp={requestStreamWithViewerPrompt}
             onListChanged={() => void loadHomeAndLibrary()}
             onPlayItem={(id, fromZero = false) => {

@@ -585,6 +585,7 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
 	mediaType := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("media_type")))
 	if mediaType != "tv" {
 		mediaType = "movie"
@@ -594,9 +595,52 @@ func (s *Service) handleMediaTrailer(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "valid tmdb_id required")
 		return
 	}
+
+	// Enforce parental trailer gating ONLY when a restricted viewer_id is explicitly active
+	viewerID := strings.TrimSpace(r.URL.Query().Get("viewer_id"))
+	if viewerID != "" {
+		if viewer, verr := s.store.GetHouseholdViewer(ctx, viewerID); verr == nil && ViewerHasParentalRestrictions(viewer) {
+			cert := ""
+			var genres []string
+			if s.discoverCache != nil {
+				if det, derr := s.discoverCache.Details(ctx, mediaType, tmdbID); derr == nil && det != nil {
+					cert = det.Certification
+					for _, g := range det.Genres {
+						if g.Name != "" {
+							genres = append(genres, g.Name)
+						}
+					}
+				}
+			}
+			if cert == "" && len(genres) == 0 {
+				if allItems, lerr := s.store.ListLibraryItems(ctx, mediaType, "", 2000); lerr == nil {
+					for _, it := range allItems {
+						if it.TMDBID == tmdbID {
+							cert = it.Certification
+							genres = it.Genres
+							break
+						}
+					}
+				}
+			}
+			if allowed, reason := CheckParentalPolicy(viewer, mediaType, cert, genres, true); !allowed {
+				w.Header().Set("Cache-Control", "no-store")
+				writeJSON(w, http.StatusOK, map[string]any{
+					"media_type":          mediaType,
+					"tmdb_id":             tmdbID,
+					"trailer_key":         "",
+					"embed_url":           "",
+					"blocked_by_parental": true,
+					"parental_reason":     reason,
+				})
+				return
+			}
+		}
+	}
+
 	w.Header().Set("Cache-Control", "private, max-age=300")
 	if s.discoverCache != nil {
-		info, err := s.discoverCache.Trailer(r.Context(), mediaType, tmdbID)
+		info, err := s.discoverCache.Trailer(ctx, mediaType, tmdbID)
 		if err != nil {
 			writeJSONError(w, http.StatusBadGateway, err.Error())
 			return

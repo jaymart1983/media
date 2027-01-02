@@ -75,6 +75,7 @@
     paused = false,
     installedApps = [],
     viewers = [],
+    activeViewerId = '',
     onWatch,
     onMoreInfo,
     onPlayItem,
@@ -94,6 +95,7 @@
     paused?: boolean;
     installedApps?: InstalledStreamingApp[];
     viewers?: HouseholdViewer[];
+    activeViewerId?: string;
     onWatch?: (it: PreviewCandidate, startFromZero?: boolean) => void;
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
@@ -109,6 +111,7 @@
   } = $props();
 
   let paneScrollEl = $state<HTMLDivElement | null>(null);
+  let trailerBlockedByParental = $state(false);
   let resolvedTrailerKey = $state('');
   let trailerAvailability = $state('');
   let trailerProviders = $state<WatchProviderBadge[]>([]);
@@ -306,7 +309,7 @@
   );
 
   const activeTrailerKey = $derived(
-    details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
+    trailerBlockedByParental ? '' : details?.trailer_key || resolvedTrailerKey || item?.trailer_key || ''
   );
   // Suppress show trailer while inside Season/Episode drill-down or Download & Play theater
   const trailerSuppressed = $derived(
@@ -916,12 +919,17 @@
         ? { media_type: target.media_type, tmdb_id: 0, trailer_key: target.trailer_key }
         : null;
     }
-    const cacheKey = `${target.media_type}:${target.tmdb_id}`;
+    const cacheKey = `${target.media_type}:${target.tmdb_id}:${activeViewerId || 'all'}`;
     const cached = discoverCache.getTrailer(cacheKey);
     if (cached) return cached;
 
     try {
-      const url = `/api/media/trailer?media_type=${encodeURIComponent(target.media_type)}&tmdb_id=${target.tmdb_id}`;
+      const qs = new URLSearchParams({
+        media_type: target.media_type,
+        tmdb_id: String(target.tmdb_id)
+      });
+      if (activeViewerId) qs.set('viewer_id', activeViewerId);
+      const url = `/api/media/trailer?${qs.toString()}`;
       let info: TrailerInfo;
       if (tvToken) {
         const res = await fetch(url, { headers: { Authorization: `Bearer ${tvToken}` } });
@@ -1561,7 +1569,8 @@
     manualTrailerLoading = false;
     videoReady = false;
     countdownSec = 0;
-    resolvedTrailerKey = current?.trailer_key || '';
+    trailerBlockedByParental = false;
+    resolvedTrailerKey = activeViewerId ? '' : current?.trailer_key || '';
     trailerAvailability = '';
     trailerProviders = [];
     nativeStream = null;
@@ -1590,12 +1599,21 @@
 
     if (!current) return;
 
-    if (current.trailer_key) {
+    if (current.trailer_key && !activeViewerId) {
       startCountdownAndPrebuffer(current.trailer_key, key);
     }
 
     void fetchTrailerMeta(current).then((info) => {
       if (lastItemKey !== key || !info) return;
+      if (info.blocked_by_parental) {
+        trailerBlockedByParental = true;
+        resolvedTrailerKey = '';
+        clearCountdown();
+        countdownSec = 0;
+        playingTrailer = false;
+        forceStopVideo(activeVideoEl);
+        return;
+      }
       trailerAvailability = info.availability_label || '';
       trailerProviders = info.watch_providers || [];
       const tKey = info.trailer_key || current.trailer_key || '';

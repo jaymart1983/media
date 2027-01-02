@@ -168,6 +168,9 @@ type TitleDetails struct {
 	IMDBID         string               `json:"imdb_id,omitempty"`
 	TVDBID         int                  `json:"tvdb_id,omitempty"`
 	Genres          []Genre              `json:"genres,omitempty"`
+	Certification   string               `json:"certification,omitempty"`
+	CollectionID    int                  `json:"collection_id,omitempty"`
+	CollectionName  string               `json:"collection_name,omitempty"`
 	Director        string               `json:"director,omitempty"`
 	Cast            []CastMember         `json:"cast,omitempty"`
 	Similar           []DiscoverItem       `json:"similar,omitempty"`
@@ -553,6 +556,9 @@ type CinemaLibraryItem struct {
 	BackdropURL   string    `json:"backdrop_url,omitempty"`
 	VoteAverage   float64        `json:"vote_average"`
 	Genres        []string       `json:"genres,omitempty"`
+	Certification string         `json:"certification,omitempty"`
+	CollectionID  int            `json:"collection_id,omitempty"`
+	CollectionName string        `json:"collection_name,omitempty"`
 	TrailerKey    string         `json:"trailer_key,omitempty"`
 	Director      string         `json:"director,omitempty"`
 	Cast          []CastMember   `json:"cast,omitempty"`
@@ -713,6 +719,8 @@ type StreamInfo struct {
 	SubtitleTracks []StreamTrackOption `json:"subtitle_tracks"`
 	Progress       *WatchProgress      `json:"progress,omitempty"`
 	NextEpisode    *CinemaLibraryItem  `json:"next_episode,omitempty"`
+	Markers        *MediaMarkers       `json:"markers,omitempty"`
+	ParentalAlert  *ParentalAlert      `json:"parental_alert,omitempty"`
 }
 
 // TVAppDownloadCode represents a hashed, single-use, 10-minute 4-digit code gating /app APK downloads.
@@ -784,18 +792,88 @@ type UserUIPrefs struct {
 	UpdatedAt          time.Time `json:"updated_at,omitempty"`
 }
 
-// HouseholdViewer is an admin-managed viewer profile (e.g. Family, Adults, Emily, Jason, Hayden)
-// used by "Who's Watching?" and the "For You" recommendation tab.
+// HouseholdViewer is an admin-managed viewer profile (individual or group)
+// used by "Who's Watching?", Parental Controls, Auto-Play Next, and the "For You" tab.
 type HouseholdViewer struct {
 	ID              string    `json:"id"`
 	Name            string    `json:"name"`
 	AvatarColor     string    `json:"avatar_color"`
 	MaxRating       string    `json:"max_rating"`
+	MaxMovieRating  string    `json:"max_movie_rating"`
+	MaxTVRating     string    `json:"max_tv_rating"`
+	AllowedGenres   []string  `json:"allowed_genres"`
+	BlockedGenres   []string  `json:"blocked_genres"`
 	SortOrder       int       `json:"sort_order"`
 	MemberViewerIDs []string  `json:"member_viewer_ids"`
 	WatchCount      int       `json:"watch_count,omitempty"`
 	CreatedAt       time.Time `json:"created_at,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at,omitempty"`
+}
+
+// ParentalAlert records an out-of-policy playback event for a restricted viewer profile.
+type ParentalAlert struct {
+	ID            string    `json:"id"`
+	ViewerID      string    `json:"viewer_id"`
+	ViewerName    string    `json:"viewer_name"`
+	LibraryItemID string    `json:"library_item_id"`
+	Title         string    `json:"title"`
+	MediaType     string    `json:"media_type"`
+	Certification string    `json:"certification"`
+	Genres        []string  `json:"genres"`
+	Reason        string    `json:"reason"`
+	Dismissed     bool      `json:"dismissed"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// PostCreditScene represents a detected mid-credit or post-credit scene window.
+type PostCreditScene struct {
+	StartSec float64 `json:"start_sec"`
+	EndSec   float64 `json:"end_sec"`
+	Label    string  `json:"label"`
+}
+
+// MediaMarkers stores detected intro, credits, and post-credit scene timestamps for a library item.
+type MediaMarkers struct {
+	LibraryItemID    string            `json:"library_item_id"`
+	IntroStartSec    float64           `json:"intro_start_sec"`
+	IntroEndSec      float64           `json:"intro_end_sec"`
+	CreditsStartSec  float64           `json:"credits_start_sec"`
+	HasPostCredits   bool              `json:"has_post_credits"`
+	PostCreditScenes []PostCreditScene `json:"post_credit_scenes"`
+	DetectionSource  string            `json:"detection_source"`
+	AnalyzedAt       time.Time         `json:"analyzed_at"`
+}
+
+// UpNextRecommendation represents the next episode, sequel, or viewer-safe movie to auto-play.
+type UpNextRecommendation struct {
+	LibraryItemID string  `json:"library_item_id"`
+	TMDBID        int     `json:"tmdb_id"`
+	MediaType     string  `json:"media_type"`
+	Title         string  `json:"title"`
+	Subtitle      string  `json:"subtitle,omitempty"`
+	Year          int     `json:"year,omitempty"`
+	PosterURL     string  `json:"poster_url,omitempty"`
+	BackdropURL   string  `json:"backdrop_url,omitempty"`
+	Certification string  `json:"certification,omitempty"`
+	DurationSec   float64 `json:"duration_sec,omitempty"`
+	Reason        string  `json:"reason"`
+	ViewerID      string  `json:"viewer_id,omitempty"`
+	ViewerName    string  `json:"viewer_name,omitempty"`
+}
+
+// MarkerScanStatus tracks background intro/credits/post-credit analysis progress.
+type MarkerScanStatus struct {
+	Running     bool       `json:"running"`
+	Phase       string     `json:"phase"`
+	Scanned     int        `json:"scanned"`
+	Total       int        `json:"total"`
+	Detected    int        `json:"detected"`
+	Skipped     int        `json:"skipped"`
+	Failed      int        `json:"failed"`
+	CurrentItem string     `json:"current_item,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	LastError   string     `json:"last_error,omitempty"`
 }
 
 // ViewerWatchEvent records who watched what and when (day of week, hour of day, date)

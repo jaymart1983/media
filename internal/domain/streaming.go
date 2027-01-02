@@ -474,6 +474,17 @@ func (s *Service) registerStreamingRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/watch-progress/{id}/branch", reqStreamAuth(s.handleBranchWatchProgress))
 	mux.Handle("PUT /api/watch-progress/{id}/watched", reqStreamAuth(s.handleToggleWatched))
 	mux.Handle("PUT /api/watch-progress/tv/{tmdbId}/watched", reqStreamAuth(s.handleBulkToggleTVWatched))
+
+	// Auto-Play Next, Parental Alerts & Media Markers (0021)
+	mux.Handle("GET /api/playback/{id}/up-next", reqStreamAuth(s.handlePlaybackUpNext))
+	mux.Handle("GET /api/parental-alerts", reqStreamAuth(s.handleListParentalAlerts))
+	mux.Handle("POST /api/parental-alerts/{id}/dismiss", reqStreamAuth(s.handleDismissParentalAlert))
+	mux.Handle("POST /api/parental-alerts/dismiss-all", reqStreamAuth(s.handleDismissAllParentalAlerts))
+	mux.Handle("GET /api/markers/status", reqStreamAuth(s.handleGetMarkerScanStatus))
+	mux.Handle("POST /api/markers/scan", reqStreamAuth(s.handleStartMarkerScan))
+	mux.Handle("POST /api/markers/scan/stop", reqStreamAuth(s.handleStopMarkerScan))
+	mux.Handle("GET /api/markers/{id}", reqStreamAuth(s.handleGetItemMarkers))
+	mux.Handle("POST /api/markers/detect/{id}", reqStreamAuth(s.handleDetectItemMarkers))
 }
 
 func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
@@ -570,8 +581,10 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 	uid := userIDFromReq(r)
 	wp, _ := s.store.GetWatchProgress(ctx, uid, item.ID)
 	viewerID := strings.TrimSpace(r.URL.Query().Get("viewer_id"))
+	var parentalAlert *ParentalAlert
 	if viewerID != "" {
 		s.setActiveViewerSession(uid, item.ID, viewerID)
+		parentalAlert = s.checkAndRecordParentalAlert(ctx, r, viewerID, item)
 		if vp, err := s.store.GetViewerWatchProgress(ctx, viewerID, item.ID); err == nil && vp != nil {
 			wp = &WatchProgress{
 				UserID:        uid,
@@ -586,6 +599,7 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	item.ViewerStatuses = s.buildViewerStatusesForItem(ctx, item.ID)
+	markers, _ := s.store.GetMediaMarkers(ctx, item.ID)
 
 	// Find Next Episode if TV show
 	var nextEp *CinemaLibraryItem
@@ -619,6 +633,8 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 		SubtitleTracks: subTracks,
 		Progress:       wp,
 		NextEpisode:    nextEp,
+		Markers:        markers,
+		ParentalAlert:  parentalAlert,
 	})
 }
 

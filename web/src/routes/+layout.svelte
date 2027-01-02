@@ -28,7 +28,11 @@
         label: 'Downloads',
         badge: mediaStore.downloadsBadge || undefined
       },
-      { href: '/activity', label: 'Activity' },
+      {
+        href: '/activity',
+        label: 'Activity',
+        badge: mediaStore.parentalAlertsBadge || undefined
+      },
       {
         href: '/transcode',
         label: 'Transcode',
@@ -114,7 +118,73 @@
     showInstallPrompt={true}
     onLogout={handleLogout}
   >
+    {#if mediaStore.parentalAlerts.length > 0}
+      {@const topAlert = mediaStore.parentalAlerts[0]}
+      <div class="parental-alert-banner" role="alert">
+        <div class="parental-alert-main">
+          <span class="parental-alert-bell" aria-hidden="true">🔔</span>
+          <div style="min-width:0;">
+            <strong>
+              Parental Alert{mediaStore.parentalAlerts.length > 1 ? ` (${mediaStore.parentalAlerts.length})` : ''}:
+            </strong>
+            <span>
+              <strong>{topAlert.viewer_name}</strong> started <em>{topAlert.title}</em> — {topAlert.reason}
+            </span>
+          </div>
+        </div>
+        <div class="parental-alert-actions">
+          <a href="/activity?tab=alerts" class="mwap-btn" style="padding:0.25rem 0.65rem;font-size:0.78rem;">
+            View Alerts
+          </a>
+          <button
+            type="button"
+            class="mwap-btn"
+            style="padding:0.25rem 0.65rem;font-size:0.78rem;"
+            onclick={() => void mediaStore.dismissParentalAlert(topAlert.id)}
+          >
+            Dismiss
+          </button>
+        </div>
+      </div>
+    {/if}
     {@render children()}
   </AppShell>
   <ActivityDrawer />
 {/if}
+
+<style>
+  .parental-alert-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.6rem 0.9rem;
+    margin: 0.5rem 1rem 0;
+    border-radius: 12px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    color: var(--text, #f8fafc);
+    font-size: 0.85rem;
+  }
+
+  .parental-alert-main {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    min-width: 0;
+    flex: 1 1 260px;
+  }
+
+  .parental-alert-bell {
+    font-size: 1rem;
+    flex-shrink: 0;
+  }
+
+  .parental-alert-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+  }
+</style>

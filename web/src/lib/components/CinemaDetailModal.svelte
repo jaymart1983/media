@@ -111,9 +111,42 @@
   let liveViewerStatuses = $state<ViewerStatusBadge[] | null>(null);
   let fetchedViewers = $state<HouseholdViewer[]>([]);
 
-  // Trashcan Delete (Re-download vs Un-monitor) & Hide Non-Library Item state
+  // Trashcan Delete (Re-download vs Un-monitor), Hide Non-Library & Per-Item Marker Detection state
   let deleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
   let hideBusy = $state(false);
+  let detectingMarkers = $state(false);
+
+  async function detectItemMarkers() {
+    if (!localPlayableId || detectingMarkers) return;
+    detectingMarkers = true;
+    feedback = null;
+    try {
+      const res = await reqJSON<{
+        markers?: {
+          intro_end_sec?: number;
+          credits_start_sec?: number;
+          has_post_credits?: boolean;
+          post_credit_scenes?: { label: string }[];
+          detection_source?: string;
+        };
+      }>(`/api/markers/detect/${encodeURIComponent(localPlayableId)}`, { method: 'POST' });
+      const mk = res.markers;
+      if (mk) {
+        const bits: string[] = [];
+        if (mk.intro_end_sec && mk.intro_end_sec > 0) bits.push('Intro');
+        if (mk.credits_start_sec && mk.credits_start_sec > 0) bits.push('Credits');
+        if (mk.has_post_credits) bits.push('Post-Credit Scene');
+        feedback = {
+          tone: 'ok',
+          text: bits.length > 0 ? `Detected: ${bits.join(', ')} (${mk.detection_source || 'local'})` : 'Scanned — no chapters/markers found'
+        };
+      }
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Marker detection failed' };
+    } finally {
+      detectingMarkers = false;
+    }
+  }
 
   // Full-screen Download & Play trailer theater overlay
   let theaterTarget = $state<{
@@ -1340,6 +1373,24 @@
             >
               <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </button>
+          {/if}
+
+          <!-- Per-item Detect Markers (Intro / Credits / Post-Credits) on owned Movies & Episodes -->
+          {#if localPlayableId && !tvToken}
+            <button
+              type="button"
+              class="icon-action-btn"
+              aria-label="Detect Markers"
+              title="Detect Intro, Credits & Post-Credit Scenes"
+              disabled={detectingMarkers}
+              data-tv-focusable
+              onclick={() => void detectItemMarkers()}
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <polyline points="12 7 12 12 15.5 14" />
               </svg>
             </button>
           {/if}

@@ -36,18 +36,21 @@ func shouldSkipMediaDir(name string) bool {
 }
 
 type tmdbTitleMeta struct {
-	tmdbID      int
-	title       string
-	year        int
-	posterURL   string
-	backdropURL string
-	overview    string
-	voteAverage float64
-	genres      []string
-	trailerKey  string
-	director    string
-	cast        []CastMember
-	similar     []DiscoverItem
+	tmdbID         int
+	title          string
+	year           int
+	posterURL      string
+	backdropURL    string
+	overview       string
+	voteAverage    float64
+	genres         []string
+	certification  string
+	collectionID   int
+	collectionName string
+	trailerKey     string
+	director       string
+	cast           []CastMember
+	similar        []DiscoverItem
 }
 
 // LibraryScanner performs fast, incremental, concurrent background scanning of MEDIA_ROOT
@@ -473,6 +476,9 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 							res.genres = append(res.genres, g.Name)
 						}
 					}
+					res.certification = det.Certification
+					res.collectionID = det.CollectionID
+					res.collectionName = det.CollectionName
 					res.trailerKey = det.TrailerKey
 					res.director = det.Director
 					res.cast = det.Cast
@@ -609,6 +615,8 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 				tmdbID := 0
 				posterURL, backdropURL, overview := "", "", ""
 				voteAvg := 0.0
+				certification, collectionName := "", ""
+				collectionID := 0
 				trailerKey, director := "", ""
 				var genres []string
 				var cast []CastMember
@@ -626,6 +634,9 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 					overview = meta.overview
 					voteAvg = meta.voteAverage
 					genres = append([]string(nil), meta.genres...)
+					certification = meta.certification
+					collectionID = meta.collectionID
+					collectionName = meta.collectionName
 					trailerKey = meta.trailerKey
 					director = meta.director
 					cast = append([]CastMember(nil), meta.cast...)
@@ -633,17 +644,20 @@ func (ls *LibraryScanner) runScan(ctx context.Context, force bool) {
 				}
 
 				item := &CinemaLibraryItem{
-					MediaType:     mediaType,
-					TMDBID:        tmdbID,
-					Title:         finalTitle,
-					SortTitle:     strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(finalTitle, "The "), "A ")),
-					Year:          finalYear,
-					Overview:      overview,
-					PosterURL:     posterURL,
-					BackdropURL:   backdropURL,
-					VoteAverage:   voteAvg,
-					Genres:        genres,
-					TrailerKey:    trailerKey,
+					MediaType:      mediaType,
+					TMDBID:         tmdbID,
+					Title:          finalTitle,
+					SortTitle:      strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(finalTitle, "The "), "A ")),
+					Year:           finalYear,
+					Overview:       overview,
+					PosterURL:      posterURL,
+					BackdropURL:    backdropURL,
+					VoteAverage:    voteAvg,
+					Genres:         genres,
+					Certification:  certification,
+					CollectionID:   collectionID,
+					CollectionName: collectionName,
+					TrailerKey:     trailerKey,
 					Director:      director,
 					Cast:          cast,
 					Similar:       similar,

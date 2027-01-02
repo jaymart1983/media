@@ -1,7 +1,7 @@
 <script lang="ts">
   import { page } from '$app/state';
   import { apiFetch } from '@mwap/ui';
-  import { discoverCache, tmdbImageUrl } from '$lib/media.svelte';
+  import { discoverCache, mediaStore, tmdbImageUrl, type ParentalAlert } from '$lib/media.svelte';
 
   interface ActivityLogEntry {
     id: string;
@@ -33,10 +33,14 @@
     { id: 'deleted', label: 'Deleted / Un-monitored' },
     { id: 'hidden', label: 'Hidden' },
     { id: 'watchlist', label: 'Watchlist' },
-    { id: 'watched', label: 'Watched' }
+    { id: 'watched', label: 'Watched' },
+    { id: 'parental', label: 'Parental Alerts' }
   ] as const;
 
-  let activeTab = $state<'activity' | 'hidden'>('activity');
+  let activeTab = $state<'activity' | 'alerts' | 'hidden'>('activity');
+  let parentalAlerts = $state<ParentalAlert[]>([]);
+  let loadingAlerts = $state(true);
+  let alertsBusy = $state(false);
   let category = $state<string>('all');
   let searchQuery = $state('');
   let searchTimer: number | null = null;
@@ -78,6 +82,8 @@
         return { label: 'Downloaded', tone: 'ok' };
       case 'transcode_completed':
         return { label: 'Transcoded', tone: 'ok' };
+      case 'parental_alert':
+        return { label: 'Parental Alert', tone: 'warn' };
       default:
         return { label: actionType || 'Event', tone: 'muted' };
     }
@@ -174,15 +180,50 @@
     }, 220);
   }
 
+  async function loadParentalAlerts() {
+    loadingAlerts = true;
+    try {
+      const res = await apiFetch<{ alerts?: ParentalAlert[] }>('/api/parental-alerts?include_dismissed=1');
+      parentalAlerts = res.alerts || [];
+    } catch {
+      parentalAlerts = [];
+    } finally {
+      loadingAlerts = false;
+    }
+  }
+
+  async function dismissOneAlert(id: string) {
+    alertsBusy = true;
+    try {
+      await mediaStore.dismissParentalAlert(id);
+      parentalAlerts = parentalAlerts.map((a) => (a.id === id ? { ...a, dismissed: true } : a));
+    } finally {
+      alertsBusy = false;
+    }
+  }
+
+  async function dismissAllAlerts() {
+    alertsBusy = true;
+    try {
+      await mediaStore.dismissAllParentalAlerts();
+      parentalAlerts = parentalAlerts.map((a) => ({ ...a, dismissed: true }));
+    } finally {
+      alertsBusy = false;
+    }
+  }
+
   $effect(() => {
     const tabParam = page.url.searchParams.get('tab');
     if (tabParam === 'hidden') {
       activeTab = 'hidden';
+    } else if (tabParam === 'alerts') {
+      activeTab = 'alerts';
     }
   });
 
   $effect(() => {
     void loadActivities();
+    void loadParentalAlerts();
     void loadHidden();
   });
 </script>
@@ -209,6 +250,19 @@
         onclick={() => (activeTab = 'activity')}
       >
         Activity Log
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={activeTab === 'alerts'}
+        class="mode-tab"
+        class:active={activeTab === 'alerts'}
+        onclick={() => (activeTab = 'alerts')}
+      >
+        Parental Alerts
+        {#if mediaStore.parentalAlertsBadge > 0}
+          <span class="tab-count">{mediaStore.parentalAlertsBadge}</span>
+        {/if}
       </button>
       <button
         type="button"
@@ -320,6 +374,70 @@
         {/each}
       </ol>
     {/if}
+  {:else if activeTab === 'alerts'}
+    <section class="hidden-section">
+      <div class="hidden-toolbar">
+        <p class="hidden-hint">
+          Out-of-policy watch notifications when a restricted profile plays a title outside its rating or genre rules.
+        </p>
+        <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+          {#if parentalAlerts.some((a) => !a.dismissed)}
+            <button
+              type="button"
+              class="mwap-btn mwap-btn-primary"
+              disabled={alertsBusy}
+              onclick={() => void dismissAllAlerts()}
+            >
+              Dismiss All
+            </button>
+          {/if}
+          <button type="button" class="mwap-btn" onclick={() => void loadParentalAlerts()}>
+            Refresh
+          </button>
+        </div>
+      </div>
+
+      {#if loadingAlerts && parentalAlerts.length === 0}
+        <p class="activity-empty">Loading parental alerts…</p>
+      {:else if parentalAlerts.length === 0}
+        <p class="activity-empty">No out-of-policy parental alerts recorded.</p>
+      {:else}
+        <ol class="timeline-list">
+          {#each parentalAlerts as alert (alert.id)}
+            <li class="timeline-row" style={alert.dismissed ? 'opacity:0.65;' : ''}>
+              <div class="timeline-main">
+                <div class="timeline-top">
+                  <span class="act-badge tone-{alert.dismissed ? 'muted' : 'warn'}">
+                    {alert.dismissed ? 'Dismissed' : 'Parental Alert'}
+                  </span>
+                  <span class="act-media-pill">{alert.viewer_name}</span>
+                  {#if alert.certification}
+                    <span class="act-media-pill">{alert.certification}</span>
+                  {/if}
+                  <strong class="timeline-summary">{alert.title} — {alert.reason}</strong>
+                </div>
+                <div class="timeline-meta">
+                  <time datetime={alert.created_at} title={formatExactTime(alert.created_at)}>
+                    {formatRelativeTime(alert.created_at)}
+                  </time>
+                  <span class="exact-ts">({formatExactTime(alert.created_at)})</span>
+                  {#if !alert.dismissed}
+                    <button
+                      type="button"
+                      class="details-toggle"
+                      disabled={alertsBusy}
+                      onclick={() => void dismissOneAlert(alert.id)}
+                    >
+                      Dismiss
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </li>
+          {/each}
+        </ol>
+      {/if}
+    </section>
   {:else}
     <section class="hidden-section">
       <div class="hidden-toolbar">

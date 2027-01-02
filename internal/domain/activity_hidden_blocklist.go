@@ -186,6 +186,8 @@ func activityActionsForCategory(category string) []string {
 		return []string{ActivityWatchlistAdd, ActivityWatchlistRemove, ActivityMonitorChange}
 	case "watched":
 		return []string{ActivityKeepWatched, ActivityDeleteWatched}
+	case "parental", "parental_alert", "parental_alerts":
+		return []string{ActivityParentalAlert}
 	default:
 		return []string{strings.ToLower(strings.TrimSpace(category))}
 	}

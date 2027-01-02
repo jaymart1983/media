@@ -1,7 +1,14 @@
 <script lang="ts">
   import Hls from 'hls.js';
   import { apiFetch } from '@mwap/ui';
-  import { formatBytes, tmdbImageUrl, type StreamInfo, type WatchProgress } from '$lib/media.svelte';
+  import {
+    formatBytes,
+    tmdbImageUrl,
+    type MediaMarkers,
+    type StreamInfo,
+    type UpNextRecommendation,
+    type WatchProgress
+  } from '$lib/media.svelte';
 
   interface MediaTVBridge {
     play?: (
@@ -22,6 +29,17 @@
       itemId?: string,
       tvToken?: string,
       coverUrl?: string
+    ) => void;
+    playWithViewer?: (
+      streamUrl: string,
+      title: string,
+      resumeSec: number,
+      headersJson: string,
+      subtitlesJson: string,
+      itemId?: string,
+      tvToken?: string,
+      coverUrl?: string,
+      viewerId?: string
     ) => void;
     checkForUpdate?: () => void;
   }
@@ -87,6 +105,95 @@
   let nativeHandedOff = $state(false);
   let isNativeTVApp = $state(false);
   let showNextOverlay = $state(false);
+  let upNext = $state<UpNextRecommendation | null>(null);
+  let markers = $state<MediaMarkers | null>(null);
+  let upNextTriggerSec = $state(0);
+  let upNextCountdown = $state(15);
+  let upNextDismissed = $state(false);
+  let upNextTimer: number | null = null;
+
+  const showSkipIntro = $derived(
+    Boolean(
+      !stepMode &&
+        markers &&
+        markers.intro_end_sec > markers.intro_start_sec &&
+        currentTime >= markers.intro_start_sec &&
+        currentTime < markers.intro_end_sec - 1
+    )
+  );
+
+  const nextPostCreditScene = $derived.by(() => {
+    if (!markers?.has_post_credits || !markers.post_credit_scenes?.length) return null;
+    for (const sc of markers.post_credit_scenes) {
+      if (sc.start_sec > currentTime + 2) return sc;
+    }
+    return null;
+  });
+
+  const showPostCreditBanner = $derived(
+    Boolean(
+      !stepMode &&
+        markers?.has_post_credits &&
+        markers.credits_start_sec > 0 &&
+        currentTime >= markers.credits_start_sec &&
+        !showNextOverlay &&
+        (nextPostCreditScene !== null ||
+          (markers.post_credit_scenes?.length || 0) === 0 ||
+          currentTime < Math.max(...(markers.post_credit_scenes || []).map((s) => s.end_sec), 0))
+    )
+  );
+
+  function stopUpNextCountdown() {
+    if (upNextTimer !== null) {
+      window.clearInterval(upNextTimer);
+      upNextTimer = null;
+    }
+  }
+
+  function startUpNextOverlay() {
+    if (!upNext || !onPlayNext || showNextOverlay || upNextDismissed) return;
+    showNextOverlay = true;
+    upNextCountdown = 15;
+    stopUpNextCountdown();
+    upNextTimer = window.setInterval(() => {
+      if (!showNextOverlay || upNextDismissed) {
+        stopUpNextCountdown();
+        return;
+      }
+      upNextCountdown -= 1;
+      if (upNextCountdown <= 0) {
+        stopUpNextCountdown();
+        triggerPlayUpNext();
+      }
+    }, 1000);
+  }
+
+  function cancelUpNextOverlay() {
+    stopUpNextCountdown();
+    showNextOverlay = false;
+    upNextDismissed = true;
+  }
+
+  function triggerPlayUpNext() {
+    const target = upNext;
+    if (!target || !onPlayNext) return;
+    stopUpNextCountdown();
+    showNextOverlay = false;
+    void saveProgress(true);
+    onPlayNext(target.library_item_id);
+  }
+
+  function skipIntroNow() {
+    if (!videoEl || !markers || markers.intro_end_sec <= 0) return;
+    videoEl.currentTime = markers.intro_end_sec;
+    currentTime = markers.intro_end_sec;
+  }
+
+  function skipToNextPostCredit() {
+    if (!videoEl || !nextPostCreditScene) return;
+    videoEl.currentTime = nextPostCreditScene.start_sec;
+    currentTime = nextPostCreditScene.start_sec;
+  }
 
   // Unified Post-Watch Prompts: Keep/Delete file -> Monitor remaining/future episodes (if not already monitored)
   let postWatchStep = $state<'none' | 'keep' | 'monitor'>('none');
@@ -577,6 +684,11 @@
 
     if (e.key === 'Escape' || e.key === 'Backspace') {
       if ((e.target as HTMLElement)?.tagName === 'SELECT') return;
+      if (showNextOverlay) {
+        e.preventDefault();
+        cancelUpNextOverlay();
+        return;
+      }
       e.preventDefault();
       void closePlayer();
     } else if (e.key === ' ' || e.key === 'k') {
@@ -721,15 +833,37 @@
     loading = true;
     errorMsg = '';
     nativeHandedOff = false;
+    stopUpNextCountdown();
     showNextOverlay = false;
+    upNextDismissed = false;
+    upNext = null;
+    markers = null;
+    upNextTriggerSec = 0;
     try {
       const vqs = viewerId ? `?viewer_id=${encodeURIComponent(viewerId)}` : '';
       const data = await fetchJSON<StreamInfo>(`/api/stream/${encodeURIComponent(itemId)}/info${vqs}`);
       info = data;
+      markers = data.markers || null;
       mode = data.prefer_direct ? 'direct' : 'hls';
       selectedAudio = data.progress?.audio_track ?? 0;
       selectedSub = data.progress?.subtitle_track ?? -1;
       duration = data.item.duration_sec || 0;
+
+      // Quietly fetch Smart Up-Next (Sequel / Next Episode / Kid-Safe Match) + Markers trigger time
+      void fetchJSON<{
+        up_next?: UpNextRecommendation | null;
+        markers?: MediaMarkers | null;
+        trigger_sec?: number;
+      }>(`/api/playback/${encodeURIComponent(data.item.id)}/up-next${vqs}`)
+        .then((res) => {
+          if (info?.item?.id !== data.item.id) return;
+          if (res.up_next) upNext = res.up_next;
+          if (res.markers) markers = res.markers;
+          if (typeof res.trigger_sec === 'number' && res.trigger_sec > 0) {
+            upNextTriggerSec = res.trigger_sec;
+          }
+        })
+        .catch(() => {});
 
       // Quietly fetch TV series monitor & incomplete status for post-watch prompt
       seriesAlreadyMonitored = false;
@@ -792,7 +926,19 @@
           (vc === 'h264' || vc === 'avc' || vc === 'hevc' || vc === 'h265' || vc === '');
         const playUrl = absUrl(canNativeDirect ? data.direct_play_url : currentStreamURL());
         const fullCover = splashCoverUrl ? absUrl(splashCoverUrl) : '';
-        if (typeof bridge.playWithCover === 'function') {
+        if (typeof bridge.playWithViewer === 'function') {
+          bridge.playWithViewer(
+            playUrl,
+            displayTitle(),
+            resumeSec,
+            headersJson,
+            subsJson,
+            data.item.id,
+            tvToken,
+            fullCover,
+            viewerId || ''
+          );
+        } else if (typeof bridge.playWithCover === 'function') {
           bridge.playWithCover(
             playUrl,
             displayTitle(),
@@ -933,6 +1079,7 @@
       window.removeEventListener('mediatv:playerclosed', onNativeClosed);
       window.removeEventListener('pagehide', onPageHide);
       window.clearInterval(interval);
+      stopUpNextCountdown();
       destroyHls();
     };
   });
@@ -1073,8 +1220,18 @@
           currentTime = videoEl.currentTime;
           if (Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
             duration = videoEl.duration;
-            if (info?.next_episode && duration - currentTime <= 45 && duration > 60) {
-              showNextOverlay = true;
+            if (upNext && onPlayNext && !upNextDismissed && !showNextOverlay && duration > 60) {
+              const trigger =
+                upNextTriggerSec > 0
+                  ? upNextTriggerSec
+                  : markers?.has_post_credits
+                    ? duration - 3
+                    : markers?.credits_start_sec && markers.credits_start_sec > 0
+                      ? markers.credits_start_sec
+                      : duration - 20;
+              if (currentTime >= trigger) {
+                startUpNextOverlay();
+              }
             }
           }
         }}
@@ -1084,6 +1241,10 @@
             videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
               ? videoEl.duration
               : info?.item?.duration_sec || duration;
+          if (upNext && onPlayNext && !upNextDismissed) {
+            startUpNextOverlay();
+            return;
+          }
           triggerPostWatchFlow({ position_sec: dur, duration_sec: dur, completed: true });
         }}
       >
@@ -1112,29 +1273,69 @@
         </div>
       {/if}
 
-      {#if showNextOverlay && info?.next_episode && onPlayNext}
-        {@const nextEp = info.next_episode}
-        <div class="next-ep-card">
-          <div style="font-size:0.74rem;text-transform:uppercase;letter-spacing:0.05em;color:#a78bfa;font-weight:700;">
-            Up Next
-          </div>
-          <div style="font-weight:600;font-size:0.95rem;">
-            S{String(nextEp.season_number || 1).padStart(2, '0')}E{String(nextEp.episode_number || 1).padStart(2, '0')}
-            {nextEp.episode_title ? ` — ${nextEp.episode_title}` : ''}
-          </div>
-          <div style="display:flex;gap:0.45rem;margin-top:0.25rem;">
+      {#if showSkipIntro}
+        <button
+          type="button"
+          class="skip-intro-btn"
+          data-tv-focusable
+          onclick={skipIntroNow}
+        >
+          Skip Intro ⏭
+        </button>
+      {/if}
+
+      {#if showPostCreditBanner}
+        <div class="post-credit-banner" role="status">
+          <div class="post-credit-badge">Post-Credit Scene Detected — Keep Watching</div>
+          {#if nextPostCreditScene}
             <button
               type="button"
               class="player-btn player-btn-primary"
-              onclick={() => {
-                void saveProgress(true);
-                onPlayNext(nextEp.id);
-              }}
+              onclick={skipToNextPostCredit}
             >
-              ▶ Play Next Episode
+              Skip to {nextPostCreditScene.label || 'Post-Credit Scene'} ⏭
             </button>
-            <button type="button" class="player-btn" onclick={() => (showNextOverlay = false)}>
-              Dismiss
+          {/if}
+        </div>
+      {/if}
+
+      {#if showNextOverlay && upNext && onPlayNext}
+        <div class="next-ep-card" role="dialog" aria-label="Up Next">
+          <div class="next-ep-row">
+            {#if upNext.poster_url}
+              <img
+                src={tmdbImageUrl(upNext.poster_url, 'w185', tvToken)}
+                alt={upNext.title}
+                class="next-ep-poster"
+              />
+            {/if}
+            <div style="display:flex;flex-direction:column;gap:0.25rem;min-width:0;flex:1;">
+              <div style="display:flex;align-items:center;gap:0.4rem;flex-wrap:wrap;">
+                <span class="next-reason-pill">{upNext.reason}</span>
+                <span class="next-countdown-pill">Play in {upNextCountdown}s</span>
+              </div>
+              <strong style="font-size:0.98rem;line-height:1.25;">{upNext.title}</strong>
+              {#if upNext.subtitle}
+                <span style="font-size:0.8rem;color:#94a3b8;">{upNext.subtitle}</span>
+              {/if}
+            </div>
+          </div>
+          <div style="display:flex;gap:0.45rem;margin-top:0.4rem;">
+            <button
+              type="button"
+              class="player-btn player-btn-primary"
+              data-tv-focusable
+              onclick={triggerPlayUpNext}
+            >
+              Continue / Play Now
+            </button>
+            <button
+              type="button"
+              class="player-btn"
+              data-tv-focusable
+              onclick={cancelUpNextOverlay}
+            >
+              Stop
             </button>
           </div>
         </div>
@@ -1492,15 +1693,100 @@
     position: absolute;
     right: 1.25rem;
     bottom: 1.25rem;
-    background: rgba(15, 23, 42, 0.94);
-    border: 1px solid #7c3aed;
-    border-radius: 14px;
-    padding: 0.9rem 1.05rem;
-    max-width: 320px;
+    z-index: 20;
+    background: rgba(11, 17, 32, 0.95);
+    border: 1px solid rgba(124, 58, 237, 0.72);
+    border-radius: 16px;
+    padding: 0.95rem 1.05rem;
+    width: min(390px, calc(100vw - 2.5rem));
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
-    box-shadow: 0 20px 44px rgba(0, 0, 0, 0.6);
+    gap: 0.45rem;
+    box-shadow: 0 22px 52px rgba(0, 0, 0, 0.72);
+    backdrop-filter: blur(8px);
+  }
+
+  .next-ep-row {
+    display: flex;
+    gap: 0.75rem;
+    align-items: center;
+  }
+
+  .next-ep-poster {
+    width: 62px;
+    aspect-ratio: 2 / 3;
+    object-fit: cover;
+    border-radius: 8px;
+    flex-shrink: 0;
+  }
+
+  .next-reason-pill {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    background: rgba(124, 58, 237, 0.32);
+    color: #ddd6fe;
+    font-weight: 700;
+  }
+
+  .next-countdown-pill {
+    font-size: 0.74rem;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.25);
+    color: #fde68a;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .skip-intro-btn {
+    position: absolute;
+    right: 1.5rem;
+    bottom: 2.25rem;
+    z-index: 18;
+    padding: 0.58rem 1.1rem;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.45);
+    background: rgba(11, 17, 32, 0.88);
+    color: #ffffff;
+    font: inherit;
+    font-size: 0.92rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+  }
+
+  .skip-intro-btn:hover,
+  .skip-intro-btn:focus-visible {
+    outline: none;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+  }
+
+  .post-credit-banner {
+    position: absolute;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: 2rem;
+    z-index: 18;
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    justify-content: center;
+    padding: 0.6rem 0.95rem;
+    border-radius: 14px;
+    background: rgba(11, 17, 32, 0.92);
+    border: 1px solid rgba(245, 158, 11, 0.65);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+  }
+
+  .post-credit-badge {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: #fde68a;
   }
 
   .post-watch-backdrop {

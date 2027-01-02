@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -745,7 +746,11 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		mediaType = "movie"
 	}
 	params := url.Values{}
-	params.Set("append_to_response", "credits,watch/providers,external_ids,videos,similar,recommendations")
+	if mediaType == "tv" {
+		params.Set("append_to_response", "credits,watch/providers,external_ids,videos,similar,recommendations,content_ratings")
+	} else {
+		params.Set("append_to_response", "credits,watch/providers,external_ids,videos,similar,recommendations,release_dates")
+	}
 	params.Set("language", "en-US")
 	raw, err := p.doGet(ctx, fmt.Sprintf("/%s/%d", mediaType, tmdbID), params, 15*time.Minute)
 	if err != nil {
@@ -769,6 +774,25 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		NumberOfEpisodes int     `json:"number_of_episodes"`
 		Status           string  `json:"status"`
 		Genres           []Genre `json:"genres"`
+		BelongsToCollection *struct {
+			ID   int    `json:"id"`
+			Name string `json:"name"`
+		} `json:"belongs_to_collection"`
+		ReleaseDates struct {
+			Results []struct {
+				ISO31661     string `json:"iso_3166_1"`
+				ReleaseDates []struct {
+					Certification string `json:"certification"`
+					Type          int    `json:"type"`
+				} `json:"release_dates"`
+			} `json:"results"`
+		} `json:"release_dates"`
+		ContentRatings struct {
+			Results []struct {
+				ISO31661 string `json:"iso_3166_1"`
+				Rating   string `json:"rating"`
+			} `json:"results"`
+		} `json:"content_ratings"`
 		CreatedBy        []struct {
 			Name string `json:"name"`
 		} `json:"created_by"`
@@ -953,6 +977,55 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 	if parsed.BackdropPath != "" {
 		backdrop = tmdbImageBaseW1280 + parsed.BackdropPath
 	}
+	certification := ""
+	if mediaType == "tv" {
+		for _, cr := range parsed.ContentRatings.Results {
+			if strings.EqualFold(cr.ISO31661, region) && strings.TrimSpace(cr.Rating) != "" {
+				certification = strings.ToUpper(strings.TrimSpace(cr.Rating))
+				break
+			}
+		}
+		if certification == "" {
+			for _, cr := range parsed.ContentRatings.Results {
+				if strings.EqualFold(cr.ISO31661, "US") && strings.TrimSpace(cr.Rating) != "" {
+					certification = strings.ToUpper(strings.TrimSpace(cr.Rating))
+					break
+				}
+			}
+		}
+		if certification == "" {
+			for _, cr := range parsed.ContentRatings.Results {
+				if strings.TrimSpace(cr.Rating) != "" {
+					certification = strings.ToUpper(strings.TrimSpace(cr.Rating))
+					break
+				}
+			}
+		}
+	} else {
+		pickCert := func(country string) string {
+			for _, rd := range parsed.ReleaseDates.Results {
+				if !strings.EqualFold(rd.ISO31661, country) {
+					continue
+				}
+				for _, entry := range rd.ReleaseDates {
+					if c := strings.ToUpper(strings.TrimSpace(entry.Certification)); c != "" {
+						return c
+					}
+				}
+			}
+			return ""
+		}
+		certification = pickCert(region)
+		if certification == "" && !strings.EqualFold(region, "US") {
+			certification = pickCert("US")
+		}
+	}
+	collectionID := 0
+	collectionName := ""
+	if parsed.BelongsToCollection != nil {
+		collectionID = parsed.BelongsToCollection.ID
+		collectionName = strings.TrimSpace(parsed.BelongsToCollection.Name)
+	}
 	det := &TitleDetails{
 		TMDBID:          parsed.ID,
 		MediaType:       mediaType,
@@ -971,6 +1044,9 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 		IMDBID:          parsed.ExternalIDs.IMDBID,
 		TVDBID:          parsed.ExternalIDs.TVDBID,
 		Genres:          parsed.Genres,
+		Certification:   certification,
+		CollectionID:    collectionID,
+		CollectionName:  collectionName,
 		Director:        director,
 		Cast:            cast,
 		Similar:         similar,
@@ -982,6 +1058,47 @@ func (p *TMDBProvider) Details(ctx context.Context, mediaType string, tmdbID int
 	}
 	det.AvailabilityLabel = computeAvailabilityLabel(det)
 	return det, nil
+}
+
+// CollectionParts returns ordered TMDB movie IDs belonging to a TMDB movie collection
+// sorted chronologically by release_date.
+func (p *TMDBProvider) CollectionParts(ctx context.Context, collectionID int) ([]int, string, error) {
+	if collectionID <= 0 || !p.Configured(ctx) {
+		return nil, "", nil
+	}
+	params := url.Values{}
+	params.Set("language", "en-US")
+	raw, err := p.doGet(ctx, fmt.Sprintf("/collection/%d", collectionID), params, 24*time.Hour)
+	if err != nil {
+		return nil, "", err
+	}
+	var parsed struct {
+		Name  string `json:"name"`
+		Parts []struct {
+			ID          int    `json:"id"`
+			ReleaseDate string `json:"release_date"`
+		} `json:"parts"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, "", err
+	}
+	sort.SliceStable(parsed.Parts, func(i, j int) bool {
+		a, b := strings.TrimSpace(parsed.Parts[i].ReleaseDate), strings.TrimSpace(parsed.Parts[j].ReleaseDate)
+		if a == "" && b != "" {
+			return false
+		}
+		if a != "" && b == "" {
+			return true
+		}
+		return a < b
+	})
+	ids := make([]int, 0, len(parsed.Parts))
+	for _, part := range parsed.Parts {
+		if part.ID > 0 {
+			ids = append(ids, part.ID)
+		}
+	}
+	return ids, strings.TrimSpace(parsed.Name), nil
 }
 
 // computeAvailabilityLabel summarizes streaming availability (or "Cinema Only" / "Coming Soon" / "Rent / Buy")

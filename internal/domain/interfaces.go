@@ -194,4 +194,13 @@ type Store interface {
 	UpsertExternalWatchProgress(ctx context.Context, p *ExternalWatchProgress) error
 	ListExternalWatchProgress(ctx context.Context, userID string, limit int) ([]ExternalWatchProgress, error)
 	DeleteExternalWatchProgress(ctx context.Context, userID, id string) error
+
+	// Parental Alerts & Media Markers (0021)
+	CreateParentalAlert(ctx context.Context, a *ParentalAlert) error
+	ListParentalAlerts(ctx context.Context, includeDismissed bool, limit int) ([]ParentalAlert, error)
+	DismissParentalAlert(ctx context.Context, id string) error
+	DismissAllParentalAlerts(ctx context.Context) error
+	UpsertMediaMarkers(ctx context.Context, m *MediaMarkers) error
+	GetMediaMarkers(ctx context.Context, libraryItemID string) (*MediaMarkers, error)
+	ListMediaMarkers(ctx context.Context) ([]MediaMarkers, error)
 }

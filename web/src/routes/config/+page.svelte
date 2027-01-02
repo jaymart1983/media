@@ -1,7 +1,12 @@
 <script lang="ts">
   import { apiFetch, ConnectedAiPanel, ThemePicker } from '@mwap/ui';
   import MediaFlowStudio from '$lib/components/MediaFlowStudio.svelte';
-  import { mediaStore, type HouseholdViewer, type SettingView } from '$lib/media.svelte';
+  import {
+    mediaStore,
+    type HouseholdViewer,
+    type MarkerScanStatus,
+    type SettingView
+  } from '$lib/media.svelte';
 
   interface TestResult {
     service: string;
@@ -21,15 +26,78 @@
   let saveMsg = $state<{ tone: 'ok' | 'danger'; text: string } | null>(null);
   let testResults = $state<TestResult[]>([]);
 
-  // Admin Household Viewer Profiles ("Who's Watching?" + "For You")
+  // Admin Watch Profiles & Parental Controls ("Who's Watching?", Auto-Play Next & Parental Alerts)
   let viewers = $state<HouseholdViewer[]>([]);
   let newViewerName = $state('');
   let newViewerColor = $state('#7c3aed');
-  let newViewerRating = $state('');
+  let newViewerMovieRating = $state('');
+  let newViewerTVRating = $state('');
   let viewerBusy = $state(false);
   let viewerMsg = $state('');
+  let expandedViewerId = $state<string | null>(null);
+
+  // Intro, Credits & Post-Credit Scene Detection worker status
+  let markerStats = $state<{
+    status: MarkerScanStatus;
+    analyzed_count: number;
+    total_items: number;
+    intros_count: number;
+    credits_count: number;
+    post_credit_count: number;
+  } | null>(null);
+  let markerBusy = $state(false);
 
   const VIEWER_COLORS = ['#10b981', '#7c3aed', '#ec4899', '#3b82f6', '#f59e0b', '#ef4444', '#06b6d4'];
+  const MOVIE_RATINGS = ['', 'G', 'PG', 'PG-13', 'R', 'NC-17'];
+  const TV_RATINGS = ['', 'TV-Y', 'TV-Y7', 'TV-G', 'TV-PG', 'TV-14', 'TV-MA'];
+  const POLICY_GENRES = [
+    'Action',
+    'Adventure',
+    'Animation',
+    'Comedy',
+    'Crime',
+    'Documentary',
+    'Drama',
+    'Family',
+    'Fantasy',
+    'Horror',
+    'Mystery',
+    'Romance',
+    'Science Fiction',
+    'Thriller',
+    'War'
+  ];
+
+  async function loadMarkerStatus() {
+    try {
+      markerStats = await apiFetch('/api/markers/status');
+    } catch {
+      // ignore
+    }
+  }
+
+  async function startMarkerScan(force = false) {
+    markerBusy = true;
+    try {
+      await apiFetch('/api/markers/scan', {
+        method: 'POST',
+        body: JSON.stringify({ force })
+      });
+      await loadMarkerStatus();
+    } finally {
+      markerBusy = false;
+    }
+  }
+
+  async function stopMarkerScan() {
+    markerBusy = true;
+    try {
+      await apiFetch('/api/markers/scan/stop', { method: 'POST' });
+      await loadMarkerStatus();
+    } finally {
+      markerBusy = false;
+    }
+  }
 
   async function loadViewers() {
     try {
@@ -52,12 +120,17 @@
         body: JSON.stringify({
           name,
           avatar_color: newViewerColor,
-          max_rating: newViewerRating,
+          max_rating: newViewerMovieRating,
+          max_movie_rating: newViewerMovieRating,
+          max_tv_rating: newViewerTVRating,
+          allowed_genres: [],
+          blocked_genres: [],
           sort_order: viewers.length + 1
         })
       });
       newViewerName = '';
-      newViewerRating = '';
+      newViewerMovieRating = '';
+      newViewerTVRating = '';
       await loadViewers();
     } catch (err) {
       viewerMsg = err instanceof Error ? err.message : 'Unable to add profile';
@@ -66,17 +139,22 @@
     }
   }
 
-  async function updateViewerRating(v: HouseholdViewer, nextRating: string) {
+  async function saveViewerPatch(v: HouseholdViewer, patch: Partial<HouseholdViewer>) {
     viewerBusy = true;
     try {
+      const merged = { ...v, ...patch };
       await apiFetch(`/api/viewers/${encodeURIComponent(v.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
-          name: v.name,
-          avatar_color: v.avatar_color,
-          max_rating: nextRating,
-          sort_order: v.sort_order,
-          member_viewer_ids: v.member_viewer_ids || []
+          name: merged.name,
+          avatar_color: merged.avatar_color,
+          max_rating: merged.max_movie_rating || merged.max_rating || '',
+          max_movie_rating: merged.max_movie_rating ?? '',
+          max_tv_rating: merged.max_tv_rating ?? '',
+          allowed_genres: merged.allowed_genres || [],
+          blocked_genres: merged.blocked_genres || [],
+          sort_order: merged.sort_order,
+          member_viewer_ids: merged.member_viewer_ids || []
         })
       });
       await loadViewers();
@@ -85,27 +163,19 @@
     }
   }
 
+  async function toggleViewerGenreList(v: HouseholdViewer, field: 'blocked_genres' | 'allowed_genres', genre: string) {
+    const cur = new Set(v[field] || []);
+    if (cur.has(genre)) cur.delete(genre);
+    else cur.add(genre);
+    await saveViewerPatch(v, { [field]: Array.from(cur) });
+  }
+
   async function toggleViewerGroupMember(group: HouseholdViewer, memberId: string) {
     if (viewerBusy || group.id === memberId) return;
-    viewerBusy = true;
     const cur = new Set(group.member_viewer_ids || []);
     if (cur.has(memberId)) cur.delete(memberId);
     else cur.add(memberId);
-    try {
-      await apiFetch(`/api/viewers/${encodeURIComponent(group.id)}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          name: group.name,
-          avatar_color: group.avatar_color,
-          max_rating: group.max_rating || '',
-          sort_order: group.sort_order,
-          member_viewer_ids: Array.from(cur)
-        })
-      });
-      await loadViewers();
-    } finally {
-      viewerBusy = false;
-    }
+    await saveViewerPatch(group, { member_viewer_ids: Array.from(cur) });
   }
 
   async function removeViewer(id: string) {
@@ -220,6 +290,13 @@
   $effect(() => {
     void loadIntegrations();
     void loadViewers();
+    void loadMarkerStatus();
+    const unsub = mediaStore.subscribe((type) => {
+      if (type === 'marker_scan_progress') {
+        void loadMarkerStatus();
+      }
+    });
+    return unsub;
   });
 </script>
 
@@ -450,7 +527,7 @@
 
       <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">
-          <strong style="font-size:0.95rem;">Household Viewer Profiles</strong>
+          <strong style="font-size:0.95rem;">Watch Profiles &amp; Parental Controls</strong>
           <span class="status-pill muted">{viewers.length} profiles</span>
         </div>
 
@@ -458,11 +535,12 @@
           <div style="color:#f87171;font-size:0.84rem;">{viewerMsg}</div>
         {/if}
 
-        <div style="display:flex;flex-direction:column;gap:0.45rem;">
+        <div style="display:flex;flex-direction:column;gap:0.55rem;">
           {#each viewers as v (v.id)}
-            <div style="display:flex;flex-direction:column;gap:0.45rem;padding:0.55rem 0.7rem;border:0;background:color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);border-radius:10px;">
+            {@const isExpanded = expandedViewerId === v.id}
+            <div style="display:flex;flex-direction:column;gap:0.55rem;padding:0.65rem 0.75rem;border:0;background:color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);border-radius:10px;">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;flex-wrap:wrap;">
-                <div style="display:flex;align-items:center;gap:0.55rem;">
+                <div style="display:flex;align-items:center;gap:0.55rem;flex-wrap:wrap;">
                   <span style="width:28px;height:28px;border-radius:999px;background:{v.avatar_color || '#7c3aed'};color:#fff;display:grid;place-items:center;font-weight:700;font-size:0.78rem;">
                     {v.name.slice(0, 2).toUpperCase()}
                   </span>
@@ -470,25 +548,56 @@
                   {#if v.member_viewer_ids && v.member_viewer_ids.length > 0}
                     <span class="status-pill info">Group ({v.member_viewer_ids.length})</span>
                   {/if}
+                  {#if v.max_movie_rating || v.max_rating}
+                    <span class="status-pill warn">Movies ≤ {v.max_movie_rating || v.max_rating}</span>
+                  {/if}
+                  {#if v.max_tv_rating}
+                    <span class="status-pill warn">TV ≤ {v.max_tv_rating}</span>
+                  {/if}
+                  {#if v.blocked_genres && v.blocked_genres.length > 0}
+                    <span class="status-pill danger">{v.blocked_genres.length} blocked</span>
+                  {/if}
+                  {#if v.allowed_genres && v.allowed_genres.length > 0}
+                    <span class="status-pill ok">{v.allowed_genres.length} allowed</span>
+                  {/if}
                   {#if v.watch_count}
                     <span class="status-pill muted">{v.watch_count} watched</span>
                   {/if}
                 </div>
-                <div style="display:flex;align-items:center;gap:0.45rem;">
+                <div style="display:flex;align-items:center;gap:0.45rem;flex-wrap:wrap;">
                   {#if isAdmin}
                     <select
                       class="mwap-input"
-                      aria-label={`Max rating for ${v.name}`}
-                      style="width:auto;min-height:32px;padding:0.2rem 0.5rem;font-size:0.8rem;"
-                      value={v.max_rating || ''}
+                      aria-label={`Max movie rating for ${v.name}`}
+                      style="width:auto;min-height:32px;padding:0.2rem 0.45rem;font-size:0.8rem;"
+                      value={v.max_movie_rating ?? v.max_rating ?? ''}
                       disabled={viewerBusy}
-                      onchange={(e) => void updateViewerRating(v, (e.currentTarget as HTMLSelectElement).value)}
+                      onchange={(e) => void saveViewerPatch(v, { max_movie_rating: (e.currentTarget as HTMLSelectElement).value })}
                     >
-                      <option value="">All Ratings</option>
-                      <option value="PG-13">Max PG-13</option>
-                      <option value="PG">Max PG</option>
-                      <option value="G">Max G</option>
+                      {#each MOVIE_RATINGS as mr (mr)}
+                        <option value={mr}>{mr ? `Movies: ${mr}` : 'Movies: Any'}</option>
+                      {/each}
                     </select>
+                    <select
+                      class="mwap-input"
+                      aria-label={`Max TV rating for ${v.name}`}
+                      style="width:auto;min-height:32px;padding:0.2rem 0.45rem;font-size:0.8rem;"
+                      value={v.max_tv_rating ?? ''}
+                      disabled={viewerBusy}
+                      onchange={(e) => void saveViewerPatch(v, { max_tv_rating: (e.currentTarget as HTMLSelectElement).value })}
+                    >
+                      {#each TV_RATINGS as tr (tr)}
+                        <option value={tr}>{tr ? `TV: ${tr}` : 'TV: Any'}</option>
+                      {/each}
+                    </select>
+                    <button
+                      type="button"
+                      class="mwap-btn"
+                      style="padding:0.22rem 0.55rem;font-size:0.78rem;"
+                      onclick={() => (expandedViewerId = isExpanded ? null : v.id)}
+                    >
+                      {isExpanded ? 'Hide Rules' : 'Genres & Group'}
+                    </button>
                     <button
                       type="button"
                       class="mwap-btn"
@@ -498,28 +607,68 @@
                     >
                       ✕
                     </button>
-                  {:else if v.max_rating}
-                    <span class="status-pill info">Max {v.max_rating}</span>
                   {/if}
                 </div>
               </div>
 
-              {#if isAdmin && viewers.length > 1}
-                <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;padding-left:2.25rem;">
-                  <span style="font-size:0.74rem;color:var(--text-muted);">Group members:</span>
-                  {#each viewers.filter((o) => o.id !== v.id) as member (member.id)}
-                    {@const included = Boolean(v.member_viewer_ids?.includes(member.id))}
-                    <button
-                      type="button"
-                      class="chip-btn"
-                      class:active={included}
-                      style="padding:0.14rem 0.5rem;font-size:0.74rem;min-height:24px;"
-                      disabled={viewerBusy}
-                      onclick={() => void toggleViewerGroupMember(v, member.id)}
-                    >
-                      {included ? '✓ ' : ''}{member.name}
-                    </button>
-                  {/each}
+              {#if isAdmin && isExpanded}
+                <div style="display:flex;flex-direction:column;gap:0.55rem;padding-left:2.25rem;padding-top:0.2rem;">
+                  {#if viewers.length > 1}
+                    <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;">
+                      <span style="font-size:0.76rem;color:var(--text-muted);min-width:105px;">Group members:</span>
+                      {#each viewers.filter((o) => o.id !== v.id) as member (member.id)}
+                        {@const included = Boolean(v.member_viewer_ids?.includes(member.id))}
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          class:active={included}
+                          style="padding:0.14rem 0.5rem;font-size:0.74rem;min-height:24px;"
+                          disabled={viewerBusy}
+                          onclick={() => void toggleViewerGroupMember(v, member.id)}
+                        >
+                          {included ? '✓ ' : ''}{member.name}
+                        </button>
+                      {/each}
+                    </div>
+                  {/if}
+
+                  <div style="display:flex;align-items:flex-start;gap:0.35rem;flex-wrap:wrap;">
+                    <span style="font-size:0.76rem;color:var(--text-muted);min-width:105px;padding-top:0.15rem;">Blocked genres:</span>
+                    <div style="display:flex;gap:0.3rem;flex-wrap:wrap;flex:1;">
+                      {#each POLICY_GENRES as g (g)}
+                        {@const isBlocked = Boolean(v.blocked_genres?.includes(g))}
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          class:active={isBlocked}
+                          style="padding:0.14rem 0.48rem;font-size:0.73rem;min-height:24px;{isBlocked ? 'background:#dc2626;color:#fff;' : ''}"
+                          disabled={viewerBusy}
+                          onclick={() => void toggleViewerGenreList(v, 'blocked_genres', g)}
+                        >
+                          {isBlocked ? '✕ ' : ''}{g}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
+
+                  <div style="display:flex;align-items:flex-start;gap:0.35rem;flex-wrap:wrap;">
+                    <span style="font-size:0.76rem;color:var(--text-muted);min-width:105px;padding-top:0.15rem;">Allowed genres:</span>
+                    <div style="display:flex;gap:0.3rem;flex-wrap:wrap;flex:1;">
+                      {#each POLICY_GENRES as g (g)}
+                        {@const isAllowed = Boolean(v.allowed_genres?.includes(g))}
+                        <button
+                          type="button"
+                          class="chip-btn"
+                          class:active={isAllowed}
+                          style="padding:0.14rem 0.48rem;font-size:0.73rem;min-height:24px;"
+                          disabled={viewerBusy}
+                          onclick={() => void toggleViewerGenreList(v, 'allowed_genres', g)}
+                        >
+                          {isAllowed ? '✓ ' : ''}{g}
+                        </button>
+                      {/each}
+                    </div>
+                  </div>
                 </div>
               {/if}
             </div>
@@ -532,20 +681,29 @@
               type="text"
               class="mwap-input"
               placeholder="Profile name"
-              style="flex:1 1 160px;"
+              style="flex:1 1 150px;"
               bind:value={newViewerName}
               maxlength={40}
             />
             <select
               class="mwap-input"
               style="width:auto;"
-              bind:value={newViewerRating}
-              aria-label="Max content rating"
+              bind:value={newViewerMovieRating}
+              aria-label="Max movie rating"
             >
-              <option value="">All Ratings</option>
-              <option value="PG-13">Max PG-13</option>
-              <option value="PG">Max PG</option>
-              <option value="G">Max G</option>
+              {#each MOVIE_RATINGS as mr (mr)}
+                <option value={mr}>{mr ? `Movies: ${mr}` : 'Movies: Any'}</option>
+              {/each}
+            </select>
+            <select
+              class="mwap-input"
+              style="width:auto;"
+              bind:value={newViewerTVRating}
+              aria-label="Max TV rating"
+            >
+              {#each TV_RATINGS as tr (tr)}
+                <option value={tr}>{tr ? `TV: ${tr}` : 'TV: Any'}</option>
+              {/each}
             </select>
             <div style="display:inline-flex;gap:0.25rem;align-items:center;">
               {#each VIEWER_COLORS as col (col)}
@@ -558,9 +716,55 @@
               {/each}
             </div>
             <button type="submit" class="mwap-btn mwap-btn-primary" disabled={viewerBusy || !newViewerName.trim()}>
-              Add Profile
+              + Add Profile
             </button>
           </form>
+        {/if}
+      </div>
+
+      <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.7rem;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:0.95rem;">Intro, Credits &amp; Post-Credit Scene Detection</strong>
+            <div style="font-size:0.8rem;color:var(--text-muted);margin-top:0.15rem;">
+              {#if markerStats}
+                {markerStats.analyzed_count}/{markerStats.total_items} analyzed · {markerStats.intros_count} intros · {markerStats.credits_count} credits · {markerStats.post_credit_count} post-credit scenes
+              {:else}
+                Detect chapters, TV intros, end credits, and post-credit scenes locally.
+              {/if}
+            </div>
+          </div>
+          <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+            {#if markerStats?.status?.running || mediaStore.markerScan?.running}
+              <button type="button" class="mwap-btn" disabled={markerBusy} onclick={() => void stopMarkerScan()}>
+                Stop Scan
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="mwap-btn mwap-btn-primary"
+                disabled={markerBusy}
+                onclick={() => void startMarkerScan(false)}
+              >
+                Scan Intros, Credits &amp; Post-Credits
+              </button>
+            {/if}
+          </div>
+        </div>
+        {#if (markerStats?.status?.running || mediaStore.markerScan?.running)}
+          {@const st = mediaStore.markerScan?.running ? mediaStore.markerScan : markerStats?.status}
+          {#if st}
+            {@const pct = st.total > 0 ? Math.min(100, Math.round((st.scanned / st.total) * 100)) : 5}
+            <div style="display:flex;flex-direction:column;gap:0.25rem;">
+              <div style="display:flex;justify-content:space-between;font-size:0.78rem;color:var(--text-muted);">
+                <span>Scanning {st.current_item || 'library'}…</span>
+                <span>{st.scanned}/{st.total} ({pct}%)</span>
+              </div>
+              <div class="progress-track">
+                <div class="progress-fill" style="width:{pct}%;"></div>
+              </div>
+            </div>
+          {/if}
         {/if}
       </div>
 

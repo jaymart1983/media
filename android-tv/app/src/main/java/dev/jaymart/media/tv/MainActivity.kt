@@ -899,6 +899,21 @@ class MainActivity : AppCompatActivity() {
             tvToken: String,
             coverUrl: String
         ) {
+            playWithViewer(streamUrl, title, resumeSec, headersJson, subtitlesJson, itemId, tvToken, coverUrl, "")
+        }
+
+        @JavascriptInterface
+        fun playWithViewer(
+            streamUrl: String,
+            title: String,
+            resumeSec: Double,
+            headersJson: String,
+            subtitlesJson: String,
+            itemId: String,
+            tvToken: String,
+            coverUrl: String,
+            viewerId: String
+        ) {
             if (tvToken.isNotBlank()) {
                 prefs.edit().putString(KEY_TV_TOKEN, tvToken.trim()).apply()
             }
@@ -914,6 +929,7 @@ class MainActivity : AppCompatActivity() {
                     putExtra(PlayerActivity.EXTRA_ITEM_ID, itemId)
                     putExtra(PlayerActivity.EXTRA_TV_TOKEN, tvToken)
                     putExtra(PlayerActivity.EXTRA_SERVER_URL, serverUrl)
+                    putExtra(PlayerActivity.EXTRA_VIEWER_ID, viewerId)
                 }
                 startActivity(intent)
             }
