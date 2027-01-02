@@ -351,7 +351,7 @@
         <div style="display:flex;flex-direction:column;gap:0.55rem;">
           {#each devices as dev (dev.id)}
             <div
-              style="border:1px solid var(--border);border-radius:10px;padding:0.65rem 0.8rem;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;"
+              style="border:var(--card-border);background:var(--surface-bg);backdrop-filter:blur(var(--surface-blur));border-radius:10px;padding:0.65rem 0.8rem;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;"
             >
               <div>
                 <strong style="font-size:0.9rem;">{dev.device_name}</strong>

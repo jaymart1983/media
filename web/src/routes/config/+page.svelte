@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { apiFetch, ConnectedAiPanel, ThemePicker } from '@mwap/ui';
+  import { apiFetch, AppearanceSettingsPanel, ConnectedAiPanel } from '@mwap/ui';
   import MediaFlowStudio from '$lib/components/MediaFlowStudio.svelte';
   import {
     mediaStore,
@@ -453,7 +453,7 @@
   {:else if activeTab === 'playback_ui'}
     <div style="display:flex;flex-direction:column;gap:0.9rem;">
       <h2 style="margin:0;font-size:1.1rem;">Playback, Trailers &amp; TV Devices</h2>
-      <ThemePicker />
+      <AppearanceSettingsPanel />
 
       <div class="mwap-card" style="padding:1rem;display:flex;flex-direction:column;gap:0.75rem;">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:0.5rem;flex-wrap:wrap;">

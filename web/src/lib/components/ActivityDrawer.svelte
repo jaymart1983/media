@@ -71,7 +71,7 @@
         </div>
         <div style="display:flex;flex-direction:column;gap:0.55rem;max-height:340px;overflow-y:auto;">
           {#each recentList as act (act.id)}
-            <div style="border:1px solid var(--border);border-radius:10px;padding:0.65rem;display:flex;flex-direction:column;gap:0.35rem;">
+            <div style="border:var(--card-border);background:var(--surface-bg);backdrop-filter:blur(var(--surface-blur));border-radius:10px;padding:0.65rem;display:flex;flex-direction:column;gap:0.35rem;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:0.4rem;">
                 <strong style="font-size:0.84rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{act.title}</strong>
                 <div style="display:inline-flex;align-items:center;gap:0.35rem;flex-shrink:0;">
@@ -167,8 +167,10 @@
     display: inline-flex;
     align-items: center;
     gap: 0.5rem;
-    border: 1px solid var(--accent);
-    background: var(--surface);
+    border: var(--card-border);
+    background: var(--surface-bg);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
     color: var(--text);
     border-radius: 999px;
     padding: 0.45rem 0.9rem;
@@ -176,7 +178,7 @@
     font-size: 0.82rem;
     font-weight: 600;
     cursor: pointer;
-    box-shadow: 0 10px 26px -10px rgba(124, 58, 237, 0.6);
+    box-shadow: var(--shadow-float, 0 10px 26px -10px rgba(124, 58, 237, 0.45));
   }
   .pill-pulse {
     width: 8px;
@@ -189,7 +191,7 @@
     box-shadow: 0 0 0 4px rgba(6, 182, 212, 0.25);
   }
   .activity-dismiss-btn {
-    border: 1px solid var(--border);
+    border: var(--card-border);
     background: transparent;
     color: var(--text-muted);
     width: 22px;

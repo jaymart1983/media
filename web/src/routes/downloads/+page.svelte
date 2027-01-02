@@ -1560,13 +1560,16 @@
     gap: 0.75rem;
   }
   .dl-job-row {
-    border: 1px solid var(--border);
+    border: var(--card-border);
     border-radius: 10px;
     padding: 0.8rem 0.9rem;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
-    background: color-mix(in srgb, var(--surface) 75%, transparent);
+    background: var(--surface-bg);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
+    box-shadow: var(--shadow-card);
   }
   .dl-job-top {
     display: flex;
@@ -1597,7 +1600,7 @@
     font-size: 0.72rem;
     padding: 0.16rem 0.52rem;
     border-radius: 999px;
-    border: 1px solid var(--border);
+    border: var(--card-border);
     color: var(--text-muted);
   }
   .dl-stage-pill.active {
@@ -1661,8 +1664,8 @@
     border-radius: 999px;
     font-size: 0.72rem;
     font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    border: var(--card-border);
+    background: var(--surface-bg);
   }
   .dl-pill.ok {
     border-color: color-mix(in srgb, #10b981 55%, transparent);
@@ -1713,7 +1716,10 @@
     justify-content: space-between;
     gap: 0.65rem;
     padding: 0.6rem 0.75rem;
-    border: 1px solid var(--border);
+    background: var(--surface-bg);
+    border: var(--card-border);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
     border-radius: 10px;
   }
   .dl-cal-date {

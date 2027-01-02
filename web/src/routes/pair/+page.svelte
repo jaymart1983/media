@@ -160,7 +160,7 @@
       <div style="display:flex;flex-direction:column;gap:0.55rem;">
         {#each devices as dev (dev.id)}
           <div
-            style="border:1px solid var(--border);border-radius:10px;padding:0.75rem 0.9rem;display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;"
+            style="border:var(--card-border);background:var(--surface-bg);backdrop-filter:blur(var(--surface-blur));border-radius:10px;padding:0.75rem 0.9rem;display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;"
           >
             <div>
               <strong>{dev.device_name}</strong>

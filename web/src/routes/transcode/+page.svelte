@@ -455,7 +455,7 @@
         </p>
       {:else}
         {#each jobs as job (job.id)}
-          <div style="border:1px solid var(--border);border-radius:10px;padding:0.85rem;display:flex;flex-direction:column;gap:0.5rem;">
+          <div style="border:var(--card-border);background:var(--surface-bg);backdrop-filter:blur(var(--surface-blur));border-radius:10px;padding:0.85rem;display:flex;flex-direction:column;gap:0.5rem;">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:0.5rem;">
               <div style="min-width:0;">
                 <strong style="word-break:break-all;">{job.file_path}</strong>

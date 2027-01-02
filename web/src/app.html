@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#7c3aed" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -13,19 +14,65 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>Media</title>
     <script>
-      (() => {
+      (function () {
         try {
-          const scheme = localStorage.getItem('mwap.theme.scheme') || 'system';
-          const resolved =
-            scheme === 'system'
-              ? window.matchMedia('(prefers-color-scheme: dark)').matches
-                ? 'dark'
-                : 'light'
-              : scheme;
-          document.documentElement.dataset.theme = resolved;
-          const accent = localStorage.getItem('mwap.theme.accent');
-          if (accent) document.documentElement.dataset.accent = accent;
-        } catch {}
+          var themes = {
+            'warm-parchment': { mode: 'light', color: '#fbf8f2' },
+            'light': { mode: 'light', color: '#f5f6f8' },
+            'dark': { mode: 'dark', color: '#0b1220' },
+            'lumina': { mode: 'light', color: '#f6f7fb' },
+            'obsidian-flow': { mode: 'dark', color: '#090c14' },
+            'editorial-minimal': { mode: 'light', color: '#fafaf9' }
+          };
+
+          var savedTheme = localStorage.getItem('mwap-theme');
+          var themeDef =
+            savedTheme && Object.prototype.hasOwnProperty.call(themes, savedTheme)
+              ? themes[savedTheme]
+              : null;
+
+          if (themeDef) {
+            document.documentElement.dataset.theme = savedTheme;
+          } else {
+            delete document.documentElement.dataset.theme;
+          }
+
+          var storedScheme = localStorage.getItem('color-scheme');
+          var effectiveScheme = themeDef
+            ? themeDef.mode
+            : storedScheme === 'light' || storedScheme === 'dark'
+              ? storedScheme
+              : 'light dark';
+
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) {
+            meta.content = effectiveScheme;
+          }
+
+          var themeColorMeta = document.querySelector('meta[name="theme-color"]');
+          if (themeColorMeta && themeDef) {
+            themeColorMeta.setAttribute('content', themeDef.color);
+          }
+
+          var accent = localStorage.getItem('mwap-accent');
+          if (accent && /^(teal|blue|violet|emerald|amber|rose)$/.test(accent)) {
+            document.documentElement.dataset.accent = accent;
+          }
+
+          var chrome = localStorage.getItem('mwap-chrome');
+          if (chrome && /^(top-bar|floating-pill|left-rail|minimal)$/.test(chrome)) {
+            document.documentElement.dataset.chrome = chrome;
+          } else {
+            document.documentElement.dataset.chrome = 'top-bar';
+          }
+
+          var rawMix = Number(localStorage.getItem('mwap-canvas-mix') || '0');
+          if (Number.isFinite(rawMix) && rawMix >= 0 && rawMix <= 18) {
+            document.documentElement.style.setProperty('--canvas-mix', rawMix + '%');
+          }
+        } catch (_) {
+          /* Storage blocked; CSS defaults cleanly. */
+        }
       })();
     </script>
     %sveltekit.head%

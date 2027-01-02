@@ -631,9 +631,11 @@
     min-width: 200px;
     padding: 0.55rem 0.85rem;
     border-radius: 10px;
-    border: 1px solid var(--border, rgba(148, 163, 184, 0.22));
-    background: var(--bg-elevated, rgba(15, 23, 42, 0.7));
-    color: var(--text, #f8fafc);
+    border: var(--card-border);
+    background: var(--surface-bg);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
+    color: var(--text);
     font: inherit;
     font-size: 0.9rem;
   }
@@ -656,8 +658,11 @@
   .timeline-row {
     padding: 0.85rem 1rem;
     border-radius: 12px;
-    background: var(--bg-elevated, rgba(15, 23, 42, 0.6));
-    border: 1px solid var(--border, rgba(148, 163, 184, 0.14));
+    background: var(--surface-bg);
+    border: var(--card-border);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
+    box-shadow: var(--shadow-card);
   }
 
   .timeline-main {
@@ -794,8 +799,11 @@
     gap: 0.85rem;
     padding: 0.75rem;
     border-radius: 12px;
-    background: var(--bg-elevated, rgba(15, 23, 42, 0.65));
-    border: 1px solid var(--border, rgba(148, 163, 184, 0.16));
+    background: var(--surface-bg);
+    border: var(--card-border);
+    backdrop-filter: blur(var(--surface-blur));
+    -webkit-backdrop-filter: blur(var(--surface-blur));
+    box-shadow: var(--shadow-card);
   }
 
   .hidden-poster {

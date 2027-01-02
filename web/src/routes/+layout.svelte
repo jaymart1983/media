@@ -53,6 +53,7 @@
 
   // Profile avatar pop-out links (App Config sits here on Mobile/PWA, NOT inside Profile Settings tabs!)
   const extraUserItems = $derived([
+    { label: 'Appearance & Layout', href: '/settings#appearance' },
     { label: 'Activity & Hidden', href: '/activity' },
     { label: 'Flows & Rules', href: '/flows' },
     { label: 'App Configuration', href: '/config' },

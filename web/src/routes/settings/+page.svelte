@@ -1,17 +1,23 @@
 <script lang="ts">
-  import { ProfileSettingsPanel, type ProfileSettingsTab } from '@mwap/ui';
+  import { AppearanceSettingsPanel, ProfileSettingsPanel, type ProfileSettingsTab } from '@mwap/ui';
   import { mediaStore } from '$lib/media.svelte';
 
-  // Profile ONLY includes Profile, Security & Sessions (built into ProfileSettingsPanel), and Notifications.
+  // Profile includes Profile, Security & Sessions (built into ProfileSettingsPanel),
+  // Appearance (universal v0.15.0 dynamic theme & movable layout engine), and Notifications.
   // App configuration tabs (Native Stack, Playback & UI, Connected AI & MCP) live on /config!
   const extraTabs = $derived<ProfileSettingsTab[]>([
+    { id: 'appearance', label: 'Appearance', icon: 'palette', content: appearanceTab },
     { id: 'notifications', label: 'Notifications', icon: 'bell', content: notificationsTab }
   ]);
 </script>
 
 <svelte:head>
-  <title>Profile — Media</title>
+  <title>Profile &amp; Appearance — Media</title>
 </svelte:head>
+
+{#snippet appearanceTab()}
+  <AppearanceSettingsPanel />
+{/snippet}
 
 {#snippet notificationsTab()}
   <div style="display:flex;flex-direction:column;gap:0.5rem;">
