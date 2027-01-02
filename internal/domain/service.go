@@ -179,26 +179,32 @@ func NewService(opts Options) *Service {
 }
 
 // Start launches background workers and registers scheduled daily media audits & watchlist auto-grab.
+// Set MEDIA_DISABLE_WORKERS=true on read-only staging replicas so they never claim or mutate
+// production Usenet downloads, transcode jobs, or scheduled watchlist sweeps.
 func (s *Service) Start(ctx context.Context) {
-	s.transcoder.Start(ctx)
-	s.pipeline.Start(ctx)
-	if s.usenetMgr != nil {
-		s.RefreshUsenetPool(ctx)
-		s.usenetMgr.Start(ctx)
+	disableWorkers := strings.EqualFold(strings.TrimSpace(os.Getenv("MEDIA_DISABLE_WORKERS")), "true") ||
+		strings.TrimSpace(os.Getenv("MEDIA_DISABLE_WORKERS")) == "1"
+	if !disableWorkers {
+		s.transcoder.Start(ctx)
+		s.pipeline.Start(ctx)
+		if s.usenetMgr != nil {
+			s.RefreshUsenetPool(ctx)
+			s.usenetMgr.Start(ctx)
+		}
 	}
 	if s.streamEngine != nil {
 		s.streamEngine.Start(ctx)
 	}
-	if s.crossRef != nil {
+	if s.crossRef != nil && !disableWorkers {
 		s.crossRef.Start(ctx)
 	}
 	if s.discoverCache != nil {
 		s.discoverCache.Start(ctx)
 	}
-	if s.libScanner != nil {
+	if s.libScanner != nil && !disableWorkers {
 		s.libScanner.StartStartupCheck(ctx)
 	}
-	if s.scheduler != nil {
+	if s.scheduler != nil && !disableWorkers {
 		s.scheduler.Register(jobs.Job{
 			Name:     "daily_media_audit",
 			Interval: 24 * time.Hour,
