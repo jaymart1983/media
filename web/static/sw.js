@@ -1,7 +1,7 @@
 // Lightweight network-first PWA service worker for Media.
-// Strictly NEVER intercepts or caches /auth/*, /api/*, /mcp, /.well-known/*, or /webhooks/*.
-const CACHE_NAME = 'media-shell-v1';
-const BYPASS_PREFIXES = ['/auth/', '/api/', '/mcp', '/.well-known/', '/webhooks/'];
+// Strictly NEVER intercepts or caches /auth/*, /api/*, /tv, /mcp, /.well-known/*, or /webhooks/*.
+const CACHE_NAME = 'media-shell-v2';
+const BYPASS_PREFIXES = ['/auth/', '/api/', '/tv', '/mcp', '/.well-known/', '/webhooks/'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(self.skipWaiting());

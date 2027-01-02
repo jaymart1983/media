@@ -229,6 +229,20 @@
     return () => window.clearTimeout(t);
   });
 
+  function portalToBody(node: HTMLElement) {
+    const shell = document.querySelector<HTMLElement>('.tv-shell');
+    if (shell) {
+      const accent = getComputedStyle(shell).getPropertyValue('--tv-accent').trim();
+      if (accent) node.style.setProperty('--tv-accent', accent);
+    }
+    document.body.appendChild(node);
+    return {
+      destroy() {
+        node.remove();
+      }
+    };
+  }
+
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
       e.preventDefault();
@@ -243,7 +257,13 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
-<div class="theater-overlay" role="dialog" aria-modal="true" aria-label="Download and Play trailer theater">
+<div
+  use:portalToBody
+  class="theater-overlay"
+  role="dialog"
+  aria-modal="true"
+  aria-label="Download and Play trailer theater"
+>
   <!-- Top Bar: Now Playing Trailer + Controls -->
   <header class="theater-top">
     <div class="theater-now-playing">
@@ -355,7 +375,7 @@
   .theater-overlay {
     position: fixed;
     inset: 0;
-    z-index: 140;
+    z-index: 260;
     background: #03060f;
     color: #f8fafc;
     display: flex;
@@ -364,14 +384,14 @@
   }
 
   .theater-top {
+    flex: 0 0 auto;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
-    padding: calc(0.75rem + env(safe-area-inset-top, 0px)) 1rem 0.65rem;
-    background: linear-gradient(180deg, rgba(2, 6, 23, 0.94), rgba(2, 6, 23, 0.6));
-    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+    padding: calc(0.75rem + env(safe-area-inset-top, 0px)) 1.15rem 0.65rem;
+    background: #050812;
     z-index: 3;
   }
 
@@ -433,12 +453,14 @@
   }
 
   .theater-stage {
-    flex: 1 1 auto;
+    flex: 1 1 0;
     min-height: 0;
     position: relative;
     background: #000;
-    display: grid;
-    place-items: center;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .theater-backdrop {
@@ -451,7 +473,8 @@
   }
 
   .theater-video {
-    position: relative;
+    position: absolute;
+    inset: 0;
     z-index: 1;
     width: 100%;
     height: 100%;
@@ -470,9 +493,9 @@
   }
 
   .theater-status-bar {
-    padding: 0.8rem 1.1rem calc(0.85rem + env(safe-area-inset-bottom, 0px));
-    background: rgba(11, 17, 32, 0.96);
-    border-top: 1px solid rgba(124, 58, 237, 0.45);
+    flex: 0 0 auto;
+    padding: 0.8rem 1.15rem calc(0.85rem + env(safe-area-inset-bottom, 0px));
+    background: #070b14;
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
