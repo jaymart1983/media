@@ -626,6 +626,7 @@ export interface CinemaLibraryItem {
   backdrop_url?: string;
   vote_average: number;
   genres?: string[];
+  certification?: string;
   trailer_key?: string;
   director?: string;
   cast?: CastMember[];
@@ -663,6 +664,7 @@ export interface TVShowGroup {
   backdrop_url?: string;
   vote_average: number;
   genres?: string[];
+  certification?: string;
   trailer_key?: string;
   director?: string;
   cast?: CastMember[];

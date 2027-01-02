@@ -116,3 +116,67 @@ func TestHandleStreamHLSSegment_RecoveryAndProtection(t *testing.T) {
 		t.Fatalf("expected 404 for out-of-bounds segment, got %d", rec4.Code)
 	}
 }
+
+func TestHLSQualityTiersAndSessionKeys(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantName string
+		wantW    int
+		wantKbps int
+	}{
+		{"", "", 1920, 0},
+		{"original", "", 1920, 0},
+		{"1080p_high", "1080p_high", 1920, 12000},
+		{"1080p", "1080p", 1920, 8000},
+		{"720p", "720p", 1280, 4000},
+		{"480p", "480p", 854, 1500},
+	}
+	for _, tc := range cases {
+		gotName, gotW, gotKbps := parseHLSQuality(tc.raw)
+		if gotName != tc.wantName || gotW != tc.wantW || gotKbps != tc.wantKbps {
+			t.Fatalf("parseHLSQuality(%q) = (%q,%d,%d), want (%q,%d,%d)", tc.raw, gotName, gotW, gotKbps, tc.wantName, tc.wantW, tc.wantKbps)
+		}
+	}
+
+	kDefault := hlsSessionKey("movie-1", 0)
+	kEmpty := hlsSessionKey("movie-1", 0, "")
+	k720 := hlsSessionKey("movie-1", 0, "720p")
+	k480 := hlsSessionKey("movie-1", 0, "480p")
+	if kDefault != kEmpty {
+		t.Fatalf("default session key must match empty quality: %s vs %s", kDefault, kEmpty)
+	}
+	if k720 == kDefault || k720 == k480 {
+		t.Fatalf("distinct quality tiers must yield distinct session keys: default=%s 720p=%s 480p=%s", kDefault, k720, k480)
+	}
+
+	// Verify master playlist propagates ?quality=720p
+	store := NewMemoryStore()
+	svc := NewService(Options{Store: store})
+	req := httptest.NewRequest(http.MethodGet, "/api/stream/movie-1/master.m3u8?audio=1&quality=720p", nil)
+	req.SetPathValue("id", "movie-1")
+	rec := httptest.NewRecorder()
+	svc.handleStreamHLSMaster(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("master.m3u8 returned %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if !containsAll(body, "BANDWIDTH=4000000", "RESOLUTION=1280x720", "quality=720p", "audio=1") {
+		t.Fatalf("unexpected master.m3u8 output:\n%s", body)
+	}
+}
+
+func containsAll(haystack string, needles ...string) bool {
+	for _, n := range needles {
+		found := false
+		for i := 0; i+len(n) <= len(haystack); i++ {
+			if haystack[i:i+len(n)] == n {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}

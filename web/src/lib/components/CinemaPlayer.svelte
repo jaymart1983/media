@@ -10,6 +10,23 @@
     type WatchProgress
   } from '$lib/media.svelte';
 
+  type QualityTierId = 'original' | '1080p_high' | '1080p' | '720p' | '480p';
+
+  interface QualityOption {
+    id: QualityTierId;
+    label: string;
+  }
+
+  const QUALITY_OPTIONS: QualityOption[] = [
+    { id: 'original', label: 'Original (Direct Play)' },
+    { id: '1080p_high', label: '1080p High · 12 Mbps' },
+    { id: '1080p', label: '1080p · 8 Mbps' },
+    { id: '720p', label: '720p · 4 Mbps' },
+    { id: '480p', label: '480p · 1.5 Mbps' }
+  ];
+
+  const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
   interface MediaTVBridge {
     play?: (
       streamUrl: string,
@@ -40,6 +57,18 @@
       tvToken?: string,
       coverUrl?: string,
       viewerId?: string
+    ) => void;
+    playWithMeta?: (
+      streamUrl: string,
+      title: string,
+      resumeSec: number,
+      headersJson: string,
+      subtitlesJson: string,
+      itemId?: string,
+      tvToken?: string,
+      coverUrl?: string,
+      viewerId?: string,
+      metaJson?: string
     ) => void;
     checkForUpdate?: () => void;
   }
@@ -84,17 +113,19 @@
 
   let containerEl = $state<HTMLDivElement | null>(null);
   let videoEl = $state<WebkitVideoElement | null>(null);
+  let trackEl = $state<HTMLDivElement | null>(null);
   let info = $state<StreamInfo | null>(null);
   let loading = $state(true);
   let errorMsg = $state('');
 
-  let mode = $state<'direct' | 'hls'>('hls');
+  // Playback mode & options
+  let selectedQuality = $state<QualityTierId>('original');
   let selectedAudio = $state(0);
   let selectedSub = $state(-1);
   let playbackRate = $state(1);
 
+  // Playback runtime state
   let playing = $state(false);
-  let stepMode = $state(false);
   let videoHasFrame = $state(false);
   let currentTime = $state(0);
   let duration = $state(0);
@@ -104,6 +135,28 @@
   let castStatus = $state('');
   let nativeHandedOff = $state(false);
   let isNativeTVApp = $state(false);
+
+  // Minimal zero-center-clutter HUD state
+  // hudVisible controls Top Edge Bar + Bottom Edge Bar (stays visible indefinitely while paused; hidden on resume or ArrowUp)
+  let hudVisible = $state(false);
+  // bottomBarTempVisible flashes ONLY the slim bottom bar briefly on +/-5s seek taps during playback
+  let bottomBarTempVisible = $state(false);
+  let bottomBarHideTimer: number | null = null;
+  let optionsOpen = $state(false);
+  let optionsRowIdx = $state(0);
+  let optionsColIdx = $state(0);
+
+  // Hold-to-scrub progressive acceleration state
+  let scrubDir = $state<0 | -1 | 1>(0);
+  let scrubHolding = $state(false);
+  let scrubTargetSec = $state(0);
+  let scrubStepSec = $state(5);
+  let scrubDownAt = 0;
+  let scrubHoldStartTimer: number | null = null;
+  let scrubIntervalTimer: number | null = null;
+  let pointerScrubbing = $state(false);
+
+  // Intro / Credits / Post-Credit Scene & Smart Up-Next state (0021)
   let showNextOverlay = $state(false);
   let upNext = $state<UpNextRecommendation | null>(null);
   let markers = $state<MediaMarkers | null>(null);
@@ -112,9 +165,36 @@
   let upNextDismissed = $state(false);
   let upNextTimer: number | null = null;
 
+  const showTopBar = $derived(Boolean(!loading && !nativeHandedOff && info && videoHasFrame && hudVisible));
+  const showBottomBar = $derived(
+    Boolean(
+      !loading &&
+        !nativeHandedOff &&
+        info &&
+        videoHasFrame &&
+        (hudVisible || bottomBarTempVisible || scrubHolding || pointerScrubbing || optionsOpen)
+    )
+  );
+
+  const displayTime = $derived(scrubHolding || pointerScrubbing ? scrubTargetSec : currentTime);
+  const safeDuration = $derived(Number.isFinite(duration) && duration > 0 ? duration : info?.item?.duration_sec || 0);
+  const remainingTime = $derived(Math.max(0, safeDuration - displayTime));
+  const progressPct = $derived(
+    safeDuration > 0 ? Math.max(0, Math.min(100, (displayTime / safeDuration) * 100)) : 0
+  );
+
+  const miniPosterUrl = $derived(
+    tmdbImageUrl(info?.item?.poster_url || info?.item?.backdrop_url || coverUrl || '', 'w185', tvToken)
+  );
+
+  const splashCoverUrl = $derived(
+    tmdbImageUrl(info?.item?.backdrop_url || info?.item?.poster_url || coverUrl || '', 'w780', tvToken)
+  );
+
   const showSkipIntro = $derived(
     Boolean(
-      !stepMode &&
+      !optionsOpen &&
+        !showNextOverlay &&
         markers &&
         markers.intro_end_sec > markers.intro_start_sec &&
         currentTime >= markers.intro_start_sec &&
@@ -132,7 +212,7 @@
 
   const showPostCreditBanner = $derived(
     Boolean(
-      !stepMode &&
+      !optionsOpen &&
         markers?.has_post_credits &&
         markers.credits_start_sec > 0 &&
         currentTime >= markers.credits_start_sec &&
@@ -143,72 +223,19 @@
     )
   );
 
-  function stopUpNextCountdown() {
-    if (upNextTimer !== null) {
-      window.clearInterval(upNextTimer);
-      upNextTimer = null;
-    }
-  }
-
-  function startUpNextOverlay() {
-    if (!upNext || !onPlayNext || showNextOverlay || upNextDismissed) return;
-    showNextOverlay = true;
-    upNextCountdown = 15;
-    stopUpNextCountdown();
-    upNextTimer = window.setInterval(() => {
-      if (!showNextOverlay || upNextDismissed) {
-        stopUpNextCountdown();
-        return;
-      }
-      upNextCountdown -= 1;
-      if (upNextCountdown <= 0) {
-        stopUpNextCountdown();
-        triggerPlayUpNext();
-      }
-    }, 1000);
-  }
-
-  function cancelUpNextOverlay() {
-    stopUpNextCountdown();
-    showNextOverlay = false;
-    upNextDismissed = true;
-  }
-
-  function triggerPlayUpNext() {
-    const target = upNext;
-    if (!target || !onPlayNext) return;
-    stopUpNextCountdown();
-    showNextOverlay = false;
-    void saveProgress(true);
-    onPlayNext(target.library_item_id);
-  }
-
-  function skipIntroNow() {
-    if (!videoEl || !markers || markers.intro_end_sec <= 0) return;
-    videoEl.currentTime = markers.intro_end_sec;
-    currentTime = markers.intro_end_sec;
-  }
-
-  function skipToNextPostCredit() {
-    if (!videoEl || !nextPostCreditScene) return;
-    videoEl.currentTime = nextPostCreditScene.start_sec;
-    currentTime = nextPostCreditScene.start_sec;
-  }
-
-  // Unified Post-Watch Prompts: Keep/Delete file -> Monitor remaining/future episodes (if not already monitored)
+  // Unified Post-Watch Prompts: Keep/Delete file (last 10% only) -> Monitor remaining/future episodes
   let postWatchStep = $state<'none' | 'keep' | 'monitor'>('none');
   let postWatchBusy = $state(false);
   let lastWatchSample = $state<{ position_sec: number; duration_sec: number; completed: boolean } | null>(null);
+  let seriesAlreadyMonitored = $state(false);
+  let seriesHasIncomplete = $state(false);
+  let seriesSeasonNums = $state<number[]>([]);
 
-  // Restrict post-playback Keep/Delete prompt STRICTLY to last 10% of runtime or completed playback
   function reachedLastTenPercent(posSec: number, durSec: number, completed = false): boolean {
     if (completed) return true;
     if (!Number.isFinite(durSec) || durSec <= 0 || !Number.isFinite(posSec) || posSec < 0) return false;
     return posSec >= durSec * 0.9;
   }
-  let seriesAlreadyMonitored = $state(false);
-  let seriesHasIncomplete = $state(false);
-  let seriesSeasonNums = $state<number[]>([]);
 
   const isFirstEpisode = $derived(
     Boolean(
@@ -217,20 +244,13 @@
         (info.item.episode_number || 0) === 1
     )
   );
+
   const shouldAskMonitorAfterKeep = $derived(
     Boolean(
       info?.item?.media_type === 'tv' &&
         (info.item.tmdb_id || 0) > 0 &&
         !seriesAlreadyMonitored &&
         (isFirstEpisode || seriesHasIncomplete)
-    )
-  );
-
-  const splashCoverUrl = $derived(
-    tmdbImageUrl(
-      info?.item?.backdrop_url || info?.item?.poster_url || coverUrl || '',
-      'w780',
-      tvToken
     )
   );
 
@@ -282,46 +302,129 @@
     return `${m}:${String(s).padStart(2, '0')}`;
   }
 
-  const remainingTime = $derived(
-    Math.max(0, (Number.isFinite(duration) && duration > 0 ? duration : 0) - currentTime)
-  );
-
   function displayTitle(): string {
-    if (!info) return 'Cinema Player';
+    if (!info) return titleHint || 'Cinema Player';
     const it = info.item;
     if (it.media_type === 'tv' && it.season_number && it.episode_number) {
       const code = `S${String(it.season_number).padStart(2, '0')}E${String(it.episode_number).padStart(2, '0')}`;
-      return `${it.title} · ${code}${it.episode_title ? ` — ${it.episode_title}` : ''}`;
+      return `${it.title} · ${code}${it.episode_title ? ` ${it.episode_title}` : ''}`;
     }
-    return `${it.title}${it.year ? ` (${it.year})` : ''}`;
+    return it.title;
   }
 
-  function currentStreamURL(): string {
-    if (!info) return '';
-    if (mode === 'direct') {
-      return info.direct_play_url;
+  function buildStreamURL(quality: QualityTierId, audioIdx: number): { url: string; useDirect: boolean } {
+    if (!info) return { url: '', useDirect: false };
+    // Original (Direct Play) when file is browser-compatible AND audio track is 0, else HLS auto
+    if (quality === 'original') {
+      if (info.prefer_direct && audioIdx === 0) {
+        return { url: info.direct_play_url, useDirect: true };
+      }
+      const sep = info.hls_url.includes('?') ? '&' : '?';
+      return { url: `${info.hls_url}${sep}audio=${audioIdx}`, useDirect: false };
     }
     const sep = info.hls_url.includes('?') ? '&' : '?';
-    return `${info.hls_url}${sep}audio=${selectedAudio}`;
+    return {
+      url: `${info.hls_url}${sep}audio=${audioIdx}&quality=${encodeURIComponent(quality)}`,
+      useDirect: false
+    };
+  }
+
+  function clearBottomBarTimer() {
+    if (bottomBarHideTimer !== null) {
+      window.clearTimeout(bottomBarHideTimer);
+      bottomBarHideTimer = null;
+    }
+  }
+
+  function flashBottomBar(durationMs = 2500) {
+    clearBottomBarTimer();
+    bottomBarTempVisible = true;
+    // Never auto-hide if paused (hudVisible stays pinned while paused)
+    if (playing && !hudVisible && !optionsOpen) {
+      bottomBarHideTimer = window.setTimeout(() => {
+        bottomBarTempVisible = false;
+        bottomBarHideTimer = null;
+      }, durationMs);
+    }
+  }
+
+  function stopUpNextCountdown() {
+    if (upNextTimer !== null) {
+      window.clearInterval(upNextTimer);
+      upNextTimer = null;
+    }
+  }
+
+  function startUpNextOverlay() {
+    if (!upNext || !onPlayNext || showNextOverlay || upNextDismissed) return;
+    optionsOpen = false;
+    hudVisible = false;
+    showNextOverlay = true;
+    upNextCountdown = 15;
+    stopUpNextCountdown();
+    upNextTimer = window.setInterval(() => {
+      if (!showNextOverlay || upNextDismissed) {
+        stopUpNextCountdown();
+        return;
+      }
+      upNextCountdown -= 1;
+      if (upNextCountdown <= 0) {
+        stopUpNextCountdown();
+        triggerPlayUpNext();
+      }
+    }, 1000);
+  }
+
+  function cancelUpNextOverlay() {
+    stopUpNextCountdown();
+    showNextOverlay = false;
+    upNextDismissed = true;
+  }
+
+  function triggerPlayUpNext() {
+    const target = upNext;
+    if (!target || !onPlayNext) return;
+    stopUpNextCountdown();
+    showNextOverlay = false;
+    void saveProgress(true);
+    onPlayNext(target.library_item_id);
+  }
+
+  function skipIntroNow() {
+    if (!videoEl || !markers || markers.intro_end_sec <= 0) return;
+    videoEl.currentTime = markers.intro_end_sec;
+    currentTime = markers.intro_end_sec;
+  }
+
+  function skipToNextPostCredit() {
+    if (!videoEl || !nextPostCreditScene) return;
+    videoEl.currentTime = nextPostCreditScene.start_sec;
+    currentTime = nextPostCreditScene.start_sec;
   }
 
   async function saveProgress(force = false) {
     if (!info) return;
     const pos = videoEl ? videoEl.currentTime : currentTime;
-    const dur = videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : info.item.duration_sec || duration;
+    const dur =
+      videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
+        ? videoEl.duration
+        : info.item.duration_sec || duration;
     if (!force && Math.abs(pos - lastSavedSec) < 5) return;
     lastSavedSec = pos;
     try {
-      const res = await fetchJSON<{ progress?: WatchProgress }>(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          viewer_id: viewerId || undefined,
-          position_sec: Math.floor(pos),
-          duration_sec: Math.floor(dur || 0),
-          audio_track: selectedAudio,
-          subtitle_track: selectedSub
-        })
-      });
+      const res = await fetchJSON<{ progress?: WatchProgress }>(
+        `/api/watch-progress/${encodeURIComponent(info.item.id)}`,
+        {
+          method: 'PUT',
+          body: JSON.stringify({
+            viewer_id: viewerId || undefined,
+            position_sec: Math.floor(pos),
+            duration_sec: Math.floor(dur || 0),
+            audio_track: selectedAudio,
+            subtitle_track: selectedSub
+          })
+        }
+      );
       if (res?.progress) {
         onProgressSaved?.(res.progress);
       }
@@ -337,10 +440,10 @@
     }
   }
 
-  function attachVideoSource(resumeAt?: number) {
+  function attachVideoSource(resumeAt?: number, keepPaused = false) {
     if (!videoEl || !info) return;
     destroyHls();
-    const src = currentStreamURL();
+    const { url: src, useDirect } = buildStreamURL(selectedQuality, selectedAudio);
     const seekTarget =
       resumeAt ??
       (startFromZero
@@ -351,15 +454,18 @@
 
     const onLoaded = () => {
       if (!videoEl) return;
-      if (seekTarget > 5 && Number.isFinite(videoEl.duration) && seekTarget < videoEl.duration - 15) {
+      if (seekTarget > 1 && Number.isFinite(videoEl.duration) && seekTarget < videoEl.duration - 2) {
         videoEl.currentTime = seekTarget;
+        currentTime = seekTarget;
       }
       videoEl.playbackRate = playbackRate;
       applySubtitleSelection();
-      void videoEl.play().catch(() => {});
+      if (!keepPaused) {
+        void videoEl.play().catch(() => {});
+      }
     };
 
-    if (mode === 'direct') {
+    if (useDirect) {
       videoEl.src = src;
       videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
       videoEl.load();
@@ -401,12 +507,10 @@
             hls.recoverMediaError();
             return;
           }
-          errorMsg = `Playback interrupted (${data.details}). Try switching between HLS and Direct Play.`;
+          errorMsg = `Playback interrupted (${data.details}). Try switching quality mode.`;
         }
       });
     } else {
-      // Fallback to direct
-      mode = 'direct';
       videoEl.src = info.direct_play_url;
       videoEl.addEventListener('loadedmetadata', onLoaded, { once: true });
       videoEl.load();
@@ -417,55 +521,302 @@
     if (!videoEl) return;
     const tracks = videoEl.textTracks;
     for (let i = 0; i < tracks.length; i++) {
-      const track = tracks[i];
-      track.mode = i === selectedSub ? 'showing' : 'disabled';
+      tracks[i].mode = i === selectedSub ? 'showing' : 'disabled';
     }
   }
 
-  function switchAudioTrack(idx: number) {
+  function selectSubtitle(idx: number) {
+    selectedSub = idx;
+    applySubtitleSelection();
+    void saveProgress(true);
+  }
+
+  function selectAudioTrack(idx: number) {
+    if (selectedAudio === idx) return;
+    const cur = videoEl ? videoEl.currentTime : currentTime;
+    const wasPaused = videoEl ? videoEl.paused : !playing;
     selectedAudio = idx;
-    mode = 'hls';
-    const cur = videoEl ? videoEl.currentTime : 0;
-    attachVideoSource(cur);
+    attachVideoSource(cur, wasPaused);
+    void saveProgress(true);
   }
 
-  function switchStreamMode(next: 'direct' | 'hls') {
-    if (mode === next) return;
-    mode = next;
-    const cur = videoEl ? videoEl.currentTime : 0;
-    attachVideoSource(cur);
+  function selectPlaybackRate(rate: number) {
+    playbackRate = rate;
+    if (videoEl) {
+      videoEl.playbackRate = rate;
+    }
   }
 
-  function togglePlay() {
+  function selectQuality(tier: QualityTierId) {
+    if (selectedQuality === tier) return;
+    const cur = videoEl ? videoEl.currentTime : currentTime;
+    const wasPaused = videoEl ? videoEl.paused : !playing;
+    selectedQuality = tier;
+    attachVideoSource(cur, wasPaused);
+  }
+
+  /**
+   * Center / OK / Enter / Space / Click video behavior:
+   * - While playing -> pause + show Top & Bottom edge bars INDEFINITELY while paused.
+   * - While paused -> un-pause + IMMEDIATELY hide Top & Bottom edge bars (zero lingering HUD).
+   */
+  function togglePlayPause() {
     if (!videoEl) return;
     if (videoEl.paused) {
+      optionsOpen = false;
+      hudVisible = false;
+      bottomBarTempVisible = false;
+      clearBottomBarTimer();
       void videoEl.play().catch(() => {});
     } else {
       videoEl.pause();
+      clearBottomBarTimer();
+      hudVisible = true;
       void saveProgress(true);
     }
   }
 
-  function enterStepMode() {
-    stepMode = true;
-    if (videoEl && !videoEl.paused) {
-      videoEl.pause();
-      void saveProgress(true);
-    }
-  }
-
-  function exitStepMode(resumePlay: boolean) {
-    stepMode = false;
-    if (resumePlay && videoEl) {
-      void videoEl.play().catch(() => {});
-    }
-  }
-
-  function skipBy(delta: number) {
+  function seekToSeconds(targetSec: number, flashBar = true) {
     if (!videoEl) return;
-    const target = Math.max(0, Math.min(videoEl.duration || Infinity, videoEl.currentTime + delta));
-    videoEl.currentTime = target;
-    currentTime = target;
+    const maxDur = Number.isFinite(videoEl.duration) && videoEl.duration > 0 ? videoEl.duration : safeDuration;
+    const clamped = Math.max(0, Math.min(maxDur > 0 ? maxDur : Infinity, targetSec));
+    videoEl.currentTime = clamped;
+    currentTime = clamped;
+    if (flashBar) {
+      flashBottomBar(2500);
+    }
+  }
+
+  function computeScrubStep(holdMs: number): number {
+    if (holdMs < 1500) return 5;
+    if (holdMs < 3500) return 15;
+    if (holdMs < 6000) return 30;
+    if (holdMs < 9000) return 60;
+    return 120;
+  }
+
+  function stopScrubTimers() {
+    if (scrubHoldStartTimer !== null) {
+      window.clearTimeout(scrubHoldStartTimer);
+      scrubHoldStartTimer = null;
+    }
+    if (scrubIntervalTimer !== null) {
+      window.clearInterval(scrubIntervalTimer);
+      scrubIntervalTimer = null;
+    }
+  }
+
+  function beginDirectionalScrub(dir: -1 | 1) {
+    if (scrubDir === dir) return;
+    stopScrubTimers();
+    scrubDir = dir;
+    scrubHolding = false;
+    scrubDownAt = performance.now();
+    scrubTargetSec = videoEl ? videoEl.currentTime : currentTime;
+    scrubStepSec = 5;
+
+    scrubHoldStartTimer = window.setTimeout(() => {
+      scrubHoldStartTimer = null;
+      if (scrubDir !== dir) return;
+      scrubHolding = true;
+      clearBottomBarTimer();
+      const advance = () => {
+        if (scrubDir !== dir) return;
+        const holdMs = performance.now() - scrubDownAt;
+        const step = computeScrubStep(holdMs);
+        scrubStepSec = step;
+        const maxDur = safeDuration > 0 ? safeDuration : Infinity;
+        scrubTargetSec = Math.max(0, Math.min(maxDur, scrubTargetSec + dir * step));
+      };
+      advance();
+      scrubIntervalTimer = window.setInterval(advance, 240);
+    }, 260);
+  }
+
+  function finishDirectionalScrub(dir: -1 | 1) {
+    if (scrubDir !== dir) return;
+    stopScrubTimers();
+    const wasHolding = scrubHolding;
+    const target = scrubTargetSec;
+    scrubDir = 0;
+    scrubHolding = false;
+
+    if (wasHolding) {
+      seekToSeconds(target, true);
+    } else {
+      // Short tap: clean ±5 seconds
+      const base = videoEl ? videoEl.currentTime : currentTime;
+      seekToSeconds(base + dir * 5, true);
+    }
+  }
+
+  function cancelActiveScrub() {
+    stopScrubTimers();
+    scrubDir = 0;
+    scrubHolding = false;
+  }
+
+  function seekFromPointerEvent(ev: PointerEvent) {
+    if (!trackEl || safeDuration <= 0) return;
+    const rect = trackEl.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    scrubTargetSec = frac * safeDuration;
+  }
+
+  function handleTrackPointerDown(ev: PointerEvent) {
+    if (!trackEl || safeDuration <= 0) return;
+    ev.stopPropagation();
+    pointerScrubbing = true;
+    trackEl.setPointerCapture(ev.pointerId);
+    seekFromPointerEvent(ev);
+  }
+
+  function handleTrackPointerMove(ev: PointerEvent) {
+    if (!pointerScrubbing) return;
+    ev.stopPropagation();
+    seekFromPointerEvent(ev);
+  }
+
+  function handleTrackPointerUp(ev: PointerEvent) {
+    if (!pointerScrubbing) return;
+    ev.stopPropagation();
+    seekFromPointerEvent(ev);
+    pointerScrubbing = false;
+    seekToSeconds(scrubTargetSec, true);
+  }
+
+  // Options Drawer D-pad / keyboard matrix
+  interface DrawerRow {
+    id: string;
+    label: string;
+    items: { key: string; label: string; active: boolean; onSelect: () => void }[];
+  }
+
+  const drawerRows = $derived.by((): DrawerRow[] => {
+    const rows: DrawerRow[] = [];
+
+    // 1. Closed Captions / Subtitles
+    const ccItems = [
+      {
+        key: 'cc-off',
+        label: 'Off',
+        active: selectedSub === -1,
+        onSelect: () => selectSubtitle(-1)
+      },
+      ...(info?.subtitle_tracks || []).map((sub, idx) => ({
+        key: `cc-${sub.index}`,
+        label: sub.label,
+        active: selectedSub === idx,
+        onSelect: () => selectSubtitle(idx)
+      }))
+    ];
+    rows.push({ id: 'cc', label: 'Closed Captions', items: ccItems });
+
+    // 2. Audio Track
+    const audioItems =
+      (info?.audio_tracks || []).length > 0
+        ? (info?.audio_tracks || []).map((tr) => ({
+            key: `aud-${tr.index}`,
+            label: tr.label,
+            active: selectedAudio === tr.index,
+            onSelect: () => selectAudioTrack(tr.index)
+          }))
+        : [
+            {
+              key: 'aud-default',
+              label: info?.item?.audio_codec
+                ? `${info.item.audio_codec.toUpperCase()} ${info.item.audio_channels || 2}ch`
+                : 'Default Audio',
+              active: true,
+              onSelect: () => {}
+            }
+          ];
+    rows.push({ id: 'audio', label: 'Audio Track', items: audioItems });
+
+    // 3. Playback Speed
+    rows.push({
+      id: 'speed',
+      label: 'Playback Speed',
+      items: SPEED_OPTIONS.map((rate) => ({
+        key: `spd-${rate}`,
+        label: `${rate}x`,
+        active: Math.abs(playbackRate - rate) < 0.01,
+        onSelect: () => selectPlaybackRate(rate)
+      }))
+    });
+
+    // 4. Quality / Streaming Mode
+    rows.push({
+      id: 'quality',
+      label: 'Quality',
+      items: QUALITY_OPTIONS.map((opt) => ({
+        key: `q-${opt.id}`,
+        label: opt.label,
+        active: selectedQuality === opt.id,
+        onSelect: () => selectQuality(opt.id)
+      }))
+    });
+
+    // 5. Web utilities (Cast / AirPlay / Fullscreen / Mute / Exit) on non-TV browsers
+    if (!tvToken) {
+      const utilItems: { key: string; label: string; active: boolean; onSelect: () => void }[] = [
+        {
+          key: 'util-mute',
+          label: muted ? 'Unmute' : 'Mute',
+          active: muted,
+          onSelect: () => {
+            muted = !muted;
+            if (videoEl) videoEl.muted = muted;
+          }
+        },
+        {
+          key: 'util-fs',
+          label: 'Fullscreen',
+          active: false,
+          onSelect: () => toggleFullscreen()
+        },
+        {
+          key: 'util-cast',
+          label: castReady ? 'Cast' : 'Cast (Chrome)',
+          active: false,
+          onSelect: () => void startGoogleCast()
+        }
+      ];
+      if (airPlaySupported) {
+        utilItems.push({
+          key: 'util-airplay',
+          label: 'AirPlay',
+          active: false,
+          onSelect: () => triggerAirPlay()
+        });
+      }
+      utilItems.push({
+        key: 'util-close',
+        label: 'Exit Player',
+        active: false,
+        onSelect: () => void closePlayer()
+      });
+      rows.push({ id: 'tools', label: 'Display & Cast', items: utilItems });
+    }
+
+    return rows;
+  });
+
+  function openOptionsDrawer() {
+    if (!info || loading) return;
+    optionsOpen = true;
+    optionsRowIdx = 0;
+    const firstActive = drawerRows[0]?.items.findIndex((x) => x.active) ?? 0;
+    optionsColIdx = firstActive >= 0 ? firstActive : 0;
+    clearBottomBarTimer();
+  }
+
+  function closeOptionsDrawer() {
+    optionsOpen = false;
+    if (playing && !hudVisible) {
+      bottomBarTempVisible = false;
+    }
   }
 
   function toggleFullscreen() {
@@ -525,15 +876,17 @@
     try {
       const w = window as unknown as Record<string, unknown>;
       const castObj = w.cast as { framework?: { CastContext: { getInstance: () => CastContext } } } | undefined;
-      const chromeObj = w.chrome as {
-        cast?: {
-          media?: {
-            MediaInfo: new (url: string, contentType: string) => Record<string, unknown>;
-            GenericMediaMetadata: new () => Record<string, unknown>;
-            LoadRequest: new (mediaInfo: Record<string, unknown>) => Record<string, unknown>;
-          };
-        };
-      } | undefined;
+      const chromeObj = w.chrome as
+        | {
+            cast?: {
+              media?: {
+                MediaInfo: new (url: string, contentType: string) => Record<string, unknown>;
+                GenericMediaMetadata: new () => Record<string, unknown>;
+                LoadRequest: new (mediaInfo: Record<string, unknown>) => Record<string, unknown>;
+              };
+            };
+          }
+        | undefined;
       if (!castObj?.framework || !chromeObj?.cast?.media) {
         castStatus = 'Google Cast requires Chrome or a Cast-enabled browser.';
         return;
@@ -546,8 +899,9 @@
       }
       if (!session) return;
 
-      const castUrl = absUrl(mode === 'direct' ? info.direct_play_url : currentStreamURL());
-      const contentType = mode === 'direct' ? 'video/mp4' : 'application/x-mpegURL';
+      const { url, useDirect } = buildStreamURL(selectedQuality, selectedAudio);
+      const castUrl = absUrl(url);
+      const contentType = useDirect ? 'video/mp4' : 'application/x-mpegURL';
       const mediaInfo = new chromeObj.cast.media.MediaInfo(castUrl, contentType);
       const metadata = new chromeObj.cast.media.GenericMediaMetadata();
       metadata.title = displayTitle();
@@ -579,7 +933,6 @@
         window.setTimeout(tryFocus, 80);
       }
     });
-    // Retry once after Android Activity transition completes so WebView focus always sticks on TV
     window.setTimeout(() => {
       if (postWatchStep !== 'none') {
         const active = document.activeElement as HTMLElement | null;
@@ -591,42 +944,14 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    // When Post-Watch dialog is open, handle D-pad / keyboard strictly inside the dialog!
+    // 1. Post-Watch dialog strictly captures D-pad / keyboard
     if (postWatchStep !== 'none') {
       const btns = Array.from(
         document.querySelectorAll<HTMLElement>('.post-watch-card [data-tv-focusable]:not([disabled])')
       );
       const active = document.activeElement as HTMLElement | null;
       const idx = active ? btns.indexOf(active) : -1;
-
-      // Step-Through Mode: Right = +1.0s, Left = -0.5s with ZERO UI overlays!
-    if (stepMode) {
-      if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        if (videoEl && !videoEl.paused) videoEl.pause();
-        skipBy(1.0);
-        return;
-      }
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        if (videoEl && !videoEl.paused) videoEl.pause();
-        skipBy(-0.5);
-        return;
-      }
-      if (e.key === ' ' || e.key === 'Enter' || e.key === 'k') {
-        e.preventDefault();
-        exitStepMode(true);
-        return;
-      }
-      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        e.preventDefault();
-        exitStepMode(false);
-        return;
-      }
-      return;
-    }
-
-    if (e.key === 'Escape' || e.key === 'Backspace') {
+      if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
         void finishAndClose();
         return;
@@ -634,16 +959,14 @@
       if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
         e.preventDefault();
         if (btns.length > 0) {
-          const next = idx >= 0 ? (idx + 1) % btns.length : 0;
-          btns[next].focus({ preventScroll: true });
+          btns[idx >= 0 ? (idx + 1) % btns.length : 0].focus({ preventScroll: true });
         }
         return;
       }
       if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
         e.preventDefault();
         if (btns.length > 0) {
-          const prev = idx > 0 ? idx - 1 : btns.length - 1;
-          btns[prev].focus({ preventScroll: true });
+          btns[idx > 0 ? idx - 1 : btns.length - 1].focus({ preventScroll: true });
         }
         return;
       }
@@ -655,62 +978,146 @@
       return;
     }
 
-    // Step-Through Mode: Right = +1.0s, Left = -0.5s with ZERO UI overlays!
-    if (stepMode) {
-      if (e.key === 'ArrowRight') {
+    // 2. Smart Up-Next overlay
+    if (showNextOverlay) {
+      if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
-        if (videoEl && !videoEl.paused) videoEl.pause();
-        skipBy(1.0);
+        cancelUpNextOverlay();
         return;
       }
-      if (e.key === 'ArrowLeft') {
+      if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        if (videoEl && !videoEl.paused) videoEl.pause();
-        skipBy(-0.5);
-        return;
-      }
-      if (e.key === ' ' || e.key === 'Enter' || e.key === 'k') {
-        e.preventDefault();
-        exitStepMode(true);
-        return;
-      }
-      if (e.key === 'Escape' || e.key === 'Backspace' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        e.preventDefault();
-        exitStepMode(false);
+        triggerPlayUpNext();
         return;
       }
       return;
     }
 
-    if (e.key === 'Escape' || e.key === 'Backspace') {
-      if ((e.target as HTMLElement)?.tagName === 'SELECT') return;
-      if (showNextOverlay) {
+    // 3. Playback Options Drawer D-pad navigation
+    if (optionsOpen) {
+      if (e.key === 'Escape' || e.key === 'Backspace') {
         e.preventDefault();
-        cancelUpNextOverlay();
+        closeOptionsDrawer();
         return;
       }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (optionsRowIdx <= 0) {
+          closeOptionsDrawer();
+        } else {
+          optionsRowIdx -= 1;
+          const row = drawerRows[optionsRowIdx];
+          const activeIdx = row?.items.findIndex((x) => x.active) ?? 0;
+          optionsColIdx = activeIdx >= 0 ? activeIdx : 0;
+        }
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (optionsRowIdx < drawerRows.length - 1) {
+          optionsRowIdx += 1;
+          const row = drawerRows[optionsRowIdx];
+          const activeIdx = row?.items.findIndex((x) => x.active) ?? 0;
+          optionsColIdx = activeIdx >= 0 ? activeIdx : 0;
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        const len = drawerRows[optionsRowIdx]?.items.length || 1;
+        optionsColIdx = (optionsColIdx - 1 + len) % len;
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        const len = drawerRows[optionsRowIdx]?.items.length || 1;
+        optionsColIdx = (optionsColIdx + 1) % len;
+        return;
+      }
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        drawerRows[optionsRowIdx]?.items[optionsColIdx]?.onSelect();
+        return;
+      }
+      return;
+    }
+
+    // 4. Normal playback controls
+    if (e.key === 'Escape' || e.key === 'Backspace') {
       e.preventDefault();
+      cancelActiveScrub();
       void closePlayer();
-    } else if (e.key === ' ' || e.key === 'k') {
+      return;
+    }
+
+    if (e.key === 'ArrowUp') {
       e.preventDefault();
-      togglePlay();
-    } else if (e.key === 'ArrowLeft') {
+      if (hudVisible || bottomBarTempVisible) {
+        hudVisible = false;
+        bottomBarTempVisible = false;
+        clearBottomBarTimer();
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowDown') {
       e.preventDefault();
-      skipBy(-10);
-    } else if (e.key === 'ArrowRight') {
+      openOptionsDrawer();
+      return;
+    }
+
+    if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      skipBy(30);
-    } else if (e.key === 'f' || e.key === 'F') {
+      if (!e.repeat) {
+        beginDirectionalScrub(-1);
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      if (!e.repeat) {
+        beginDirectionalScrub(1);
+      }
+      return;
+    }
+
+    if (e.key === ' ' || e.key === 'Enter' || e.key === 'k') {
+      e.preventDefault();
+      // When Skip Intro or Skip Post-Credit is showing cleanly during unobstructed playback, Enter triggers it
+      if (!hudVisible && e.key === 'Enter') {
+        if (showSkipIntro) {
+          skipIntroNow();
+          return;
+        }
+        if (showPostCreditBanner && nextPostCreditScene) {
+          skipToNextPostCredit();
+          return;
+        }
+      }
+      togglePlayPause();
+      return;
+    }
+
+    if (e.key === 'f' || e.key === 'F') {
       e.preventDefault();
       toggleFullscreen();
     }
   }
 
+  function handleKeyup(e: KeyboardEvent) {
+    if (e.key === 'ArrowLeft') {
+      finishDirectionalScrub(-1);
+    } else if (e.key === 'ArrowRight') {
+      finishDirectionalScrub(1);
+    }
+  }
+
   async function finishAndClose() {
+    cancelActiveScrub();
+    clearBottomBarTimer();
     postWatchStep = 'none';
     destroyHls();
-    // Native TV PlayerActivity already synced exact watch progress & completed state;
-    // never overwrite it with WebView's 0:00 or block closing!
     if (!nativeHandedOff && videoEl) {
       await saveProgress(true);
     }
@@ -725,9 +1132,7 @@
       void finishAndClose();
       return;
     }
-    const pos =
-      sample?.position_sec ??
-      (videoEl ? videoEl.currentTime : currentTime);
+    const pos = sample?.position_sec ?? (videoEl ? videoEl.currentTime : currentTime);
     const dur =
       sample?.duration_sec ??
       (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0
@@ -757,7 +1162,6 @@
         })
       });
     } catch {
-      // fallback for older servers if needed
       if (!keepFile) {
         await fetchJSON(`/api/library/items/${encodeURIComponent(info.item.id)}?reason=watched`, {
           method: 'DELETE'
@@ -833,6 +1237,10 @@
     loading = true;
     errorMsg = '';
     nativeHandedOff = false;
+    hudVisible = false;
+    bottomBarTempVisible = false;
+    optionsOpen = false;
+    cancelActiveScrub();
     stopUpNextCountdown();
     showNextOverlay = false;
     upNextDismissed = false;
@@ -844,7 +1252,7 @@
       const data = await fetchJSON<StreamInfo>(`/api/stream/${encodeURIComponent(itemId)}/info${vqs}`);
       info = data;
       markers = data.markers || null;
-      mode = data.prefer_direct ? 'direct' : 'hls';
+      selectedQuality = 'original';
       selectedAudio = data.progress?.audio_track ?? 0;
       selectedSub = data.progress?.subtitle_track ?? -1;
       duration = data.item.duration_sec || 0;
@@ -872,7 +1280,13 @@
       if (data.item.media_type === 'tv' && data.item.tmdb_id > 0) {
         void fetchJSON<{
           monitor?: { monitor_mode?: string };
-          seasons?: { season_number: number; owned_count: number; missing_count: number; upcoming_count?: number; total_count: number }[];
+          seasons?: {
+            season_number: number;
+            owned_count: number;
+            missing_count: number;
+            upcoming_count?: number;
+            total_count: number;
+          }[];
         }>(`/api/tv/${data.item.tmdb_id}/monitor`)
           .then((res) => {
             seriesAlreadyMonitored = Boolean(res.monitor?.monitor_mode && res.monitor.monitor_mode !== 'none');
@@ -885,7 +1299,6 @@
           .catch(() => {});
       }
 
-      // If Watch Again / Play from Beginning was selected, reset stored watch_progress cleanly to 0:00
       if (startFromZero) {
         void fetchJSON(`/api/watch-progress/${encodeURIComponent(data.item.id)}`, {
           method: 'PUT',
@@ -908,15 +1321,19 @@
             ? data.progress.position_sec
             : 0;
 
-      // Native Hybrid APK / desktop mpv bridge handoff
+      // Native Hybrid APK bridge handoff with full metadata for top bar & options drawer
       const bridge = (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge;
       if (bridge?.play) {
         isNativeTVApp = true;
-        const resumeSec = resolvedResumeSec;
         const headersJson = JSON.stringify(authHeaders());
-        const subsJson = '[]';
-        // Direct Play <=1080p H.264/HEVC natively on Chromecast HD hardware decoder (0% QuickSync);
-        // use Intel QSV 1080p VOD HLS only when >1080p (4K exceeds Chromecast HD's 1920x1088 hardware decoder limit).
+        const subsList = (data.subtitle_tracks || []).map((st) => ({
+          index: st.index,
+          language: st.language || 'en',
+          label: st.label,
+          url: absUrl(st.url || '')
+        }));
+        const subsJson = JSON.stringify(subsList);
+
         const itemW = data.item.width || 0;
         const itemH = data.item.height || 0;
         const vc = (data.item.video_codec || '').toLowerCase();
@@ -924,13 +1341,42 @@
           itemW <= 1920 &&
           itemH <= 1088 &&
           (vc === 'h264' || vc === 'avc' || vc === 'hevc' || vc === 'h265' || vc === '');
-        const playUrl = absUrl(canNativeDirect ? data.direct_play_url : currentStreamURL());
+        const directAbs = absUrl(data.direct_play_url);
+        const hlsAbs = absUrl(data.hls_url);
+        const playUrl = canNativeDirect ? directAbs : absUrl(buildStreamURL('original', selectedAudio).url);
         const fullCover = splashCoverUrl ? absUrl(splashCoverUrl) : '';
-        if (typeof bridge.playWithViewer === 'function') {
+        const posterThumbAbs = miniPosterUrl ? absUrl(miniPosterUrl) : fullCover;
+
+        const metaJson = JSON.stringify({
+          poster_url: posterThumbAbs,
+          certification: data.item.certification || '',
+          vote_average: data.item.vote_average || 0,
+          duration_sec: data.item.duration_sec || 0,
+          direct_play_url: directAbs,
+          hls_url: hlsAbs,
+          prefer_direct: canNativeDirect,
+          audio_tracks: data.audio_tracks || [],
+          subtitle_tracks: subsList
+        });
+
+        if (typeof bridge.playWithMeta === 'function') {
+          bridge.playWithMeta(
+            playUrl,
+            displayTitle(),
+            resolvedResumeSec,
+            headersJson,
+            subsJson,
+            data.item.id,
+            tvToken,
+            fullCover,
+            viewerId || '',
+            metaJson
+          );
+        } else if (typeof bridge.playWithViewer === 'function') {
           bridge.playWithViewer(
             playUrl,
             displayTitle(),
-            resumeSec,
+            resolvedResumeSec,
             headersJson,
             subsJson,
             data.item.id,
@@ -942,7 +1388,7 @@
           bridge.playWithCover(
             playUrl,
             displayTitle(),
-            resumeSec,
+            resolvedResumeSec,
             headersJson,
             subsJson,
             data.item.id,
@@ -953,7 +1399,7 @@
           bridge.play(
             playUrl,
             displayTitle(),
-            resumeSec,
+            resolvedResumeSec,
             headersJson,
             subsJson,
             data.item.id,
@@ -992,6 +1438,7 @@
     let sawHidden = false;
     let handledNativeClose = false;
     const onVisChange = () => {
+      cancelActiveScrub();
       if (!nativeHandedOff) {
         if (document.hidden && playing) {
           void saveProgress(true);
@@ -1001,9 +1448,6 @@
       if (document.hidden) {
         sawHidden = true;
       } else if (sawHidden) {
-        // User pressed Back or finished playback in native PlayerActivity.
-        // Wait briefly for mediatv:playerclosed detail; if absent, fetch persisted watch_progress
-        // and show Keep/Delete ONLY when within last 10% (position >= 90% or completed).
         sawHidden = false;
         window.setTimeout(() => {
           if (handledNativeClose || postWatchStep !== 'none') return;
@@ -1063,13 +1507,16 @@
       }
     };
     const onPageHide = () => {
+      cancelActiveScrub();
       if (!nativeHandedOff && playing) void saveProgress(true);
     };
+    const onBlur = () => cancelActiveScrub();
+
     document.addEventListener('visibilitychange', onVisChange);
     window.addEventListener('mediatv:playerclosed', onNativeClosed);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('blur', onBlur);
 
-    // Save watch progress to Postgres every 1 minute (60s) during active playback
     const interval = window.setInterval(() => {
       if (playing) void saveProgress(true);
     }, 60_000);
@@ -1078,17 +1525,19 @@
       document.removeEventListener('visibilitychange', onVisChange);
       window.removeEventListener('mediatv:playerclosed', onNativeClosed);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('blur', onBlur);
       window.clearInterval(interval);
+      cancelActiveScrub();
+      clearBottomBarTimer();
       stopUpNextCountdown();
       destroyHls();
     };
   });
 </script>
 
-<svelte:window onkeydown={handleKeydown} />
+<svelte:window onkeydown={handleKeydown} onkeyup={handleKeyup} />
 
 {#if isNativeTVApp && !errorMsg}
-  <!-- Instant full-bleed cover art + spinning wheel while native TV playback launches -->
   <div
     bind:this={containerEl}
     class="tv-launch-cover"
@@ -1107,56 +1556,13 @@
     {/if}
   </div>
 {:else}
-<div
-  bind:this={containerEl}
-  class="cinema-player-backdrop"
-  role="dialog"
-  aria-modal="true"
-  aria-label={displayTitle()}
->
-  {#if !stepMode}
-  <header class="cinema-player-topbar">
-    <div style="min-width:0;">
-      <strong style="font-size:1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
-        {displayTitle()}
-      </strong>
-      {#if info}
-        <span style="font-size:0.76rem;color:#94a3b8;">
-          {info.item.height && info.item.height >= 2000 ? '4K UHD' : info.item.height ? `${info.item.height}p` : 'HD'}
-          {info.item.hdr ? ' · HDR' : ''}
-          {info.item.video_codec ? ` · ${info.item.video_codec.toUpperCase()}` : ''}
-          {info.item.audio_codec ? ` · ${info.item.audio_codec.toUpperCase()} ${info.item.audio_channels || 2}ch` : ''}
-          · {mode === 'direct' ? 'Direct Play' : 'HLS Adaptive'}
-        </span>
-      {/if}
-    </div>
-
-    <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
-      {#if airPlaySupported}
-        <button type="button" class="player-btn" onclick={triggerAirPlay} title="Stream via AirPlay">
-          AirPlay
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="player-btn"
-        onclick={() => void startGoogleCast()}
-        title={castReady ? 'Cast to Chromecast' : 'Cast via Chrome'}
-      >
-        Cast
-      </button>
-      <button type="button" class="player-btn" onclick={() => switchStreamMode(mode === 'direct' ? 'hls' : 'direct')}>
-        {mode === 'direct' ? 'Use HLS' : 'Direct Play'}
-      </button>
-      <button type="button" class="player-btn" onclick={toggleFullscreen}>Fullscreen</button>
-      <button type="button" class="player-btn player-btn-primary" onclick={() => void closePlayer()}>
-        Close
-      </button>
-    </div>
-  </header>
-  {/if}
-
-  <div class="cinema-player-stage">
+  <div
+    bind:this={containerEl}
+    class="cinema-player-root"
+    role="dialog"
+    aria-modal="true"
+    aria-label={displayTitle()}
+  >
     {#if loading}
       <div class="stage-cover-splash">
         {#if splashCoverUrl}
@@ -1168,30 +1574,33 @@
         </div>
       </div>
     {:else if errorMsg}
-      <div style="max-width:460px;text-align:center;color:#fca5a5;display:grid;gap:0.75rem;">
+      <div class="cinema-error-box">
         <p style="margin:0;">{errorMsg}</p>
-        <div style="display:flex;gap:0.5rem;justify-content:center;">
+        <div style="display:flex;gap:0.5rem;justify-content:center;flex-wrap:wrap;">
           <button type="button" class="player-btn player-btn-primary" onclick={() => void loadStream()}>
             Retry
           </button>
-          <button type="button" class="player-btn" onclick={() => switchStreamMode(mode === 'direct' ? 'hls' : 'direct')}>
-            Switch to {mode === 'direct' ? 'HLS' : 'Direct Play'}
+          <button
+            type="button"
+            class="player-btn"
+            onclick={() => selectQuality(selectedQuality === 'original' ? '1080p' : 'original')}
+          >
+            {selectedQuality === 'original' ? 'Switch to 1080p HLS' : 'Switch to Original'}
+          </button>
+          <button type="button" class="player-btn" onclick={() => void closePlayer()}>
+            Exit
           </button>
         </div>
       </div>
     {:else if nativeHandedOff}
-      <div style="max-width:480px;text-align:center;color:#e2e8f0;display:grid;gap:0.75rem;">
-        <h3 style="margin:0;">Playing in Native TV ExoPlayer</h3>
-        <p style="margin:0;color:#94a3b8;font-size:0.9rem;">
-          4K HDR / HEVC / EAC3 5.1 playback was handed off to the native Google TV player.
-        </p>
-        <div>
-          <button type="button" class="player-btn player-btn-primary" onclick={() => void closePlayer()}>
-            Return to Library
-          </button>
-        </div>
+      <div class="cinema-error-box" style="color:#e2e8f0;">
+        <h3 style="margin:0;">Playing in Native TV Player</h3>
+        <button type="button" class="player-btn player-btn-primary" onclick={() => void closePlayer()}>
+          Return to Library
+        </button>
       </div>
     {:else}
+      <!-- Full-bleed video canvas: ZERO center-screen overlays or scrims -->
       <!-- svelte-ignore a11y_media_has_caption -->
       <video
         bind:this={videoEl}
@@ -1199,10 +1608,10 @@
         playsinline
         crossorigin="anonymous"
         onclick={() => {
-          if (stepMode) {
-            exitStepMode(true);
+          if (optionsOpen) {
+            closeOptionsDrawer();
           } else {
-            togglePlay();
+            togglePlayPause();
           }
         }}
         onloadeddata={() => (videoHasFrame = true)}
@@ -1273,10 +1682,37 @@
         </div>
       {/if}
 
+      <!-- TOP EDGE BAR: flush to top, slim translucent gradient, ZERO center clutter -->
+      {#if showTopBar && info}
+        <header class="edge-top-bar" aria-label="Now playing">
+          <div class="edge-top-left">
+            {#if miniPosterUrl}
+              <img src={miniPosterUrl} alt="" class="edge-mini-poster" />
+            {/if}
+            <div class="edge-title-cluster">
+              <span class="edge-title">{displayTitle()}</span>
+              <div class="edge-meta-pills">
+                {#if info.item.certification}
+                  <span class="edge-rating-pill">{info.item.certification}</span>
+                {/if}
+                {#if info.item.vote_average > 0}
+                  <span class="edge-score-pill">★ {info.item.vote_average.toFixed(1)}</span>
+                {/if}
+              </div>
+            </div>
+          </div>
+          <div class="edge-top-right" title="Total duration" aria-label="Total duration">
+            {formatClockTime(safeDuration)}
+          </div>
+        </header>
+      {/if}
+
+      <!-- Floating Skip Intro button (0021) -->
       {#if showSkipIntro}
         <button
           type="button"
           class="skip-intro-btn"
+          class:raised={showBottomBar}
           data-tv-focusable
           onclick={skipIntroNow}
         >
@@ -1284,8 +1720,9 @@
         </button>
       {/if}
 
+      <!-- Post-Credit Scene Detected Banner (0021) -->
       {#if showPostCreditBanner}
-        <div class="post-credit-banner" role="status">
+        <div class="post-credit-banner" class:raised={showBottomBar} role="status">
           <div class="post-credit-badge">Post-Credit Scene Detected — Keep Watching</div>
           {#if nextPostCreditScene}
             <button
@@ -1299,6 +1736,7 @@
         </div>
       {/if}
 
+      <!-- Smart Auto-Play Next Overlay (0021) -->
       {#if showNextOverlay && upNext && onPlayNext}
         <div class="next-ep-card" role="dialog" aria-label="Up Next">
           <div class="next-ep-row">
@@ -1340,125 +1778,83 @@
           </div>
         </div>
       {/if}
+
+      <!-- PLAYBACK OPTIONS DRAWER (Arrow Down): sleek translucent bottom drawer -->
+      {#if optionsOpen && info}
+        <section class="options-drawer" aria-label="Playback options">
+          {#each drawerRows as row, rIdx (row.id)}
+            <div class="options-row" class:row-focused={optionsRowIdx === rIdx}>
+              <span class="options-row-label">{row.label}</span>
+              <div class="options-chips">
+                {#each row.items as item, cIdx (item.key)}
+                  <button
+                    type="button"
+                    class="option-chip"
+                    class:is-active={item.active}
+                    class:is-focused={optionsRowIdx === rIdx && optionsColIdx === cIdx}
+                    onclick={() => {
+                      optionsRowIdx = rIdx;
+                      optionsColIdx = cIdx;
+                      item.onSelect();
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/each}
+          {#if castStatus}
+            <div class="options-status-msg">{castStatus}</div>
+          {/if}
+        </section>
+      {/if}
+
+      <!-- BOTTOM EDGE BAR: Elapsed | Tracking Play/Pause Progress Bar | -Remaining -->
+      {#if showBottomBar && info}
+        <footer class="edge-bottom-bar" aria-label="Playback progress">
+          <span class="edge-time edge-time-left" title="Time played" aria-label="Time played">
+            {formatClockTime(displayTime)}
+          </span>
+
+          <div
+            bind:this={trackEl}
+            class="edge-track-wrap"
+            role="slider"
+            tabindex="-1"
+            aria-label="Seek timeline"
+            aria-valuemin={0}
+            aria-valuemax={Math.floor(safeDuration)}
+            aria-valuenow={Math.floor(displayTime)}
+            onpointerdown={handleTrackPointerDown}
+            onpointermove={handleTrackPointerMove}
+            onpointerup={handleTrackPointerUp}
+          >
+            <div class="edge-track-rail">
+              <div class="edge-track-fill" style="width:{progressPct}%;"></div>
+            </div>
+
+            <!-- Tracking Play/Pause glyph positioned directly along the bar -->
+            <div class="edge-track-marker" style="left:{progressPct}%;">
+              {#if scrubHolding && scrubDir === -1}
+                <span class="scrub-speed-badge">« {scrubStepSec}s</span>
+              {/if}
+              <span class="track-play-badge" aria-hidden="true">
+                {playing ? '❚❚' : '▶'}
+              </span>
+              {#if scrubHolding && scrubDir === 1}
+                <span class="scrub-speed-badge">» {scrubStepSec}s</span>
+              {/if}
+            </div>
+          </div>
+
+          <span class="edge-time edge-time-right" title="Time remaining" aria-label="Time remaining">
+            -{formatClockTime(remainingTime)}
+          </span>
+        </footer>
+      {/if}
     {/if}
   </div>
-
-  {#if !loading && !nativeHandedOff && info && !stepMode}
-    <footer class="cinema-player-controls">
-      <div style="display:flex;align-items:center;gap:0.65rem;">
-        <span
-          style="font-size:0.78rem;color:#e2e8f0;font-weight:600;min-width:68px;font-variant-numeric:tabular-nums;"
-          title="Time remaining"
-          aria-label="Time remaining"
-        >
-          -{formatClockTime(remainingTime)}
-        </span>
-        <input
-          type="range"
-          min={0}
-          max={Math.max(duration, 1)}
-          step={1}
-          value={currentTime}
-          aria-label="Seek timeline"
-          style="flex:1;accent-color:#7c3aed;"
-          oninput={(e) => {
-            const val = Number((e.currentTarget as HTMLInputElement).value);
-            currentTime = val;
-            if (videoEl) videoEl.currentTime = val;
-          }}
-        />
-        <span
-          style="font-size:0.78rem;color:#94a3b8;min-width:68px;text-align:right;font-variant-numeric:tabular-nums;"
-          title="Total time"
-          aria-label="Total time"
-        >
-          {formatClockTime(duration)}
-        </span>
-      </div>
-
-      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:0.6rem;">
-        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
-          <button type="button" class="player-btn player-btn-primary" onclick={togglePlay}>
-            {playing ? 'Pause' : 'Play'}
-          </button>
-          <button type="button" class="player-btn" onclick={() => skipBy(-10)}>-10s</button>
-          <button type="button" class="player-btn" onclick={() => skipBy(30)}>+30s</button>
-          <button
-            type="button"
-            class="player-btn"
-            onclick={enterStepMode}
-            title="Step through video (+1s right, -0.5s left, zero UI)"
-          >
-            ⏭ Step
-          </button>
-          <button
-            type="button"
-            class="player-btn"
-            onclick={() => {
-              muted = !muted;
-              if (videoEl) videoEl.muted = muted;
-            }}
-          >
-            {muted ? 'Unmute' : 'Mute'}
-          </button>
-        </div>
-
-        <div style="display:flex;gap:0.45rem;align-items:center;flex-wrap:wrap;">
-          {#if info.audio_tracks.length > 0}
-            <select
-              class="player-select"
-              aria-label="Audio track"
-              value={selectedAudio}
-              onchange={(e) => switchAudioTrack(Number((e.currentTarget as HTMLSelectElement).value))}
-            >
-              {#each info.audio_tracks as tr (tr.index)}
-                <option value={tr.index}>Audio: {tr.label}</option>
-              {/each}
-            </select>
-          {/if}
-
-          {#if info.subtitle_tracks.length > 0}
-            <select
-              class="player-select"
-              aria-label="Subtitle track"
-              value={selectedSub}
-              onchange={(e) => {
-                selectedSub = Number((e.currentTarget as HTMLSelectElement).value);
-                applySubtitleSelection();
-                void saveProgress(true);
-              }}
-            >
-              <option value={-1}>Subtitles: Off</option>
-              {#each info.subtitle_tracks as sub, idx (sub.index)}
-                <option value={idx}>CC: {sub.label}</option>
-              {/each}
-            </select>
-          {/if}
-
-          <select
-            class="player-select"
-            aria-label="Playback speed"
-            value={playbackRate}
-            onchange={(e) => {
-              playbackRate = Number((e.currentTarget as HTMLSelectElement).value) || 1;
-              if (videoEl) videoEl.playbackRate = playbackRate;
-            }}
-          >
-            <option value={0.75}>0.75x</option>
-            <option value={1}>1.0x</option>
-            <option value={1.25}>1.25x</option>
-            <option value={1.5}>1.5x</option>
-            <option value={2}>2.0x</option>
-          </select>
-        </div>
-      </div>
-
-      {#if castStatus}
-        <div style="font-size:0.78rem;color:#38bdf8;">{castStatus}</div>
-      {/if}
-    </footer>
-  {/if}
-</div>
 {/if}
 
 {#if postWatchStep !== 'none' && info?.item}
@@ -1496,9 +1892,7 @@
         </div>
       {:else if postWatchStep === 'monitor'}
         <h3 style="margin:0;font-size:1.2rem;">
-          {isFirstEpisode
-            ? `Monitor ${info.item.title}?`
-            : `Monitor remaining & future episodes?`}
+          {isFirstEpisode ? `Monitor ${info.item.title}?` : `Monitor remaining & future episodes?`}
         </h3>
         <div class="post-watch-actions">
           <button
@@ -1560,7 +1954,7 @@
   .stage-cover-splash {
     position: absolute;
     inset: 0;
-    z-index: 2;
+    z-index: 5;
     background: #000;
     overflow: hidden;
   }
@@ -1570,7 +1964,7 @@
     inset: 0;
     display: grid;
     place-items: center;
-    z-index: 3;
+    z-index: 6;
   }
 
   .cinema-spinner {
@@ -1578,7 +1972,7 @@
     height: 54px;
     border-radius: 50%;
     border: 4px solid rgba(255, 255, 255, 0.2);
-    border-top-color: #a78bfa;
+    border-top-color: var(--tv-accent, #a78bfa);
     animation: cinema-spin 0.8s linear infinite;
   }
 
@@ -1588,50 +1982,313 @@
     }
   }
 
-  .cinema-player-backdrop {
+  .cinema-player-root {
     position: fixed;
     inset: 0;
     z-index: 90;
-    background: #05070d;
-    color: #f8fafc;
-    display: flex;
-    flex-direction: column;
-  }
-
-  .cinema-player-topbar {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 0.75rem;
-    padding: 0.75rem 1.1rem;
-    background: linear-gradient(180deg, rgba(5, 7, 13, 0.96), rgba(5, 7, 13, 0.72));
-    border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-  }
-
-  .cinema-player-stage {
-    position: relative;
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    place-items: center;
     background: #000;
+    color: #f8fafc;
+    overflow: hidden;
+    user-select: none;
   }
 
   .cinema-video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
-    max-height: 100%;
     object-fit: contain;
     background: #000;
+    cursor: pointer;
   }
 
-  .cinema-player-controls {
+  .cinema-error-box {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.85rem;
+    padding: 1.5rem;
+    text-align: center;
+    color: #fca5a5;
+  }
+
+  /* TOP EDGE BAR — flush to top, slim translucent gradient, ZERO center intrusion */
+  .edge-top-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: 0.75rem 1.4rem 1.6rem;
+    background: linear-gradient(180deg, rgba(4, 7, 15, 0.88) 0%, rgba(4, 7, 15, 0.5) 62%, rgba(4, 7, 15, 0) 100%);
+    pointer-events: none;
+  }
+
+  .edge-top-left {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    min-width: 0;
+    flex: 1;
+  }
+
+  .edge-mini-poster {
+    width: 34px;
+    height: 51px;
+    object-fit: cover;
+    border-radius: 5px;
+    flex-shrink: 0;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+  }
+
+  .edge-title-cluster {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+
+  .edge-title {
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: min(56vw, 680px);
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
+  }
+
+  .edge-meta-pills {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+  }
+
+  .edge-rating-pill {
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    padding: 0.14rem 0.48rem;
+    border-radius: 5px;
+    background: rgba(255, 255, 255, 0.16);
+    border: 1px solid rgba(255, 255, 255, 0.34);
+    color: #f8fafc;
+  }
+
+  .edge-score-pill {
+    font-size: 0.74rem;
+    font-weight: 700;
+    padding: 0.14rem 0.5rem;
+    border-radius: 5px;
+    background: rgba(245, 158, 11, 0.24);
+    border: 1px solid rgba(245, 158, 11, 0.48);
+    color: #fde68a;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .edge-top-right {
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: #e2e8f0;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    flex-shrink: 0;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.75);
+  }
+
+  /* BOTTOM EDGE BAR — flush to bottom, elapsed | tracking progress bar | -remaining */
+  .edge-bottom-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 16;
+    display: flex;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 1.5rem 1.4rem 0.85rem;
+    background: linear-gradient(0deg, rgba(4, 7, 15, 0.9) 0%, rgba(4, 7, 15, 0.52) 60%, rgba(4, 7, 15, 0) 100%);
+  }
+
+  .edge-time {
+    font-size: 0.86rem;
+    font-weight: 700;
+    color: #f1f5f9;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    min-width: 62px;
+    text-shadow: 0 1px 8px rgba(0, 0, 0, 0.85);
+  }
+
+  .edge-time-left {
+    text-align: left;
+  }
+
+  .edge-time-right {
+    text-align: right;
+    color: #cbd5e1;
+  }
+
+  .edge-track-wrap {
+    position: relative;
+    flex: 1;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    cursor: pointer;
+    touch-action: none;
+  }
+
+  .edge-track-rail {
+    position: relative;
+    width: 100%;
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.26);
+    overflow: hidden;
+  }
+
+  .edge-track-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--tv-accent, #7c3aed);
+    transition: width 80ms linear;
+  }
+
+  .edge-track-marker {
+    position: absolute;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    pointer-events: none;
+    transition: left 80ms linear;
+  }
+
+  .track-play-badge {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    background: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    font-size: 0.68rem;
+    font-weight: 900;
+    display: grid;
+    place-items: center;
+    box-shadow: 0 2px 12px rgba(0, 0, 0, 0.75);
+    line-height: 1;
+  }
+
+  .scrub-speed-badge {
+    padding: 0.14rem 0.48rem;
+    border-radius: 999px;
+    background: rgba(4, 7, 15, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.32);
+    color: #fde68a;
+    font-size: 0.74rem;
+    font-weight: 800;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+  }
+
+  /* PLAYBACK OPTIONS DRAWER — translucent bottom panel triggered by Arrow Down */
+  .options-drawer {
+    position: absolute;
+    left: 1.4rem;
+    right: 1.4rem;
+    bottom: 3.7rem;
+    z-index: 22;
+    padding: 0.85rem 1.05rem;
+    border-radius: 14px;
+    background: rgba(7, 11, 22, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    backdrop-filter: blur(12px);
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
-    padding: 0.75rem 1.1rem 1rem;
-    background: linear-gradient(0deg, rgba(5, 7, 13, 0.98), rgba(5, 7, 13, 0.8));
-    border-top: 1px solid rgba(148, 163, 184, 0.16);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72);
+  }
+
+  .options-row {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    padding: 0.28rem 0.4rem;
+    border-radius: 10px;
+    transition: background-color 120ms ease;
+  }
+
+  .options-row.row-focused {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .options-row-label {
+    font-size: 0.76rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #94a3b8;
+    min-width: 118px;
+    flex-shrink: 0;
+  }
+
+  .options-row.row-focused .options-row-label {
+    color: #f8fafc;
+  }
+
+  .options-chips {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .option-chip {
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(18, 22, 34, 0.88);
+    color: #e2e8f0;
+    border-radius: 999px;
+    padding: 0.28rem 0.78rem;
+    font: inherit;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+  }
+
+  .option-chip.is-active {
+    border-color: var(--tv-accent, #7c3aed);
+    background: color-mix(in srgb, var(--tv-accent, #7c3aed) 30%, #0b1120);
+    color: #ffffff;
+  }
+
+  .option-chip:hover,
+  .option-chip.is-focused {
+    outline: none;
+    background: var(--tv-accent, #7c3aed);
+    border-color: var(--tv-accent, #7c3aed);
+    color: #ffffff;
+    transform: scale(1.03);
+  }
+
+  .options-status-msg {
+    font-size: 0.78rem;
+    color: #38bdf8;
+    padding-left: 0.4rem;
   }
 
   .player-btn {
@@ -1655,50 +2312,21 @@
     color: #ffffff;
   }
 
-  .player-btn:active {
-    animation: btnPulse 220ms ease-out;
-  }
-
   .player-btn-primary {
     background: #1a2030;
     color: #ffffff;
   }
 
-  @keyframes btnPulse {
-    0% {
-      transform: scale(1);
-      filter: brightness(1);
-    }
-    45% {
-      transform: scale(0.93);
-      filter: brightness(1.28);
-    }
-    100% {
-      transform: scale(1.03);
-      filter: brightness(1);
-    }
-  }
-
-  .player-select {
-    background: rgba(15, 23, 42, 0.92);
-    color: #f8fafc;
-    border: 1px solid rgba(148, 163, 184, 0.3);
-    border-radius: 8px;
-    padding: 0.38rem 0.6rem;
-    font: inherit;
-    font-size: 0.8rem;
-  }
-
   .next-ep-card {
     position: absolute;
-    right: 1.25rem;
-    bottom: 1.25rem;
-    z-index: 20;
+    right: 1.4rem;
+    bottom: 2.2rem;
+    z-index: 25;
     background: rgba(11, 17, 32, 0.95);
     border: 1px solid rgba(124, 58, 237, 0.72);
     border-radius: 16px;
     padding: 0.95rem 1.05rem;
-    width: min(390px, calc(100vw - 2.5rem));
+    width: min(390px, calc(100vw - 2.8rem));
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
@@ -1756,6 +2384,11 @@
     font-weight: 700;
     cursor: pointer;
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.55);
+    transition: bottom 150ms ease, background-color 140ms ease;
+  }
+
+  .skip-intro-btn.raised {
+    bottom: 4.5rem;
   }
 
   .skip-intro-btn:hover,
@@ -1781,6 +2414,11 @@
     background: rgba(11, 17, 32, 0.92);
     border: 1px solid rgba(245, 158, 11, 0.65);
     box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+    transition: bottom 150ms ease;
+  }
+
+  .post-credit-banner.raised {
+    bottom: 4.5rem;
   }
 
   .post-credit-badge {
@@ -1822,7 +2460,7 @@
 
   .player-btn-danger {
     background: #05070d;
-    border-color: rgba(255, 255, 255, 0.4);
+    border: 1px solid rgba(255, 255, 255, 0.4);
     color: #ffffff;
   }
 
@@ -1833,5 +2471,29 @@
     border-color: var(--tv-accent, #7c3aed);
     color: #ffffff;
     box-shadow: 0 0 0 3px var(--tv-accent, #7c3aed), 0 0 18px color-mix(in srgb, var(--tv-accent, #7c3aed) 60%, transparent);
+  }
+
+  @media (max-width: 720px) {
+    .edge-top-bar {
+      padding: 0.6rem 0.85rem 1.2rem;
+    }
+    .edge-bottom-bar {
+      padding: 1.2rem 0.85rem 0.7rem;
+      gap: 0.55rem;
+    }
+    .options-drawer {
+      left: 0.7rem;
+      right: 0.7rem;
+      bottom: 3.4rem;
+      padding: 0.7rem 0.75rem;
+    }
+    .options-row {
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.35rem;
+    }
+    .options-row-label {
+      min-width: 0;
+    }
   }
 </style>

@@ -24,6 +24,7 @@ type hlsSession struct {
 	dir           string
 	item          *CinemaLibraryItem
 	audioTrack    int
+	quality       string
 	segDuration   int
 	totalSegs     int
 	mu            sync.Mutex
@@ -77,8 +78,32 @@ func (se *StreamEngine) segmentWaitTimeout() time.Duration {
 	return 25 * time.Second
 }
 
-func hlsSessionKey(itemID string, audioTrack int) string {
-	h := sha256.Sum256([]byte(fmt.Sprintf("vod:%s:%d", itemID, audioTrack)))
+// parseHLSQuality normalizes optional ?quality= query parameter into (canonical, maxWidth, bitrateKbps).
+func parseHLSQuality(raw string) (string, int, int) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1080p_high", "1080p-high", "1080h":
+		return "1080p_high", 1920, 12000
+	case "1080p", "1080":
+		return "1080p", 1920, 8000
+	case "720p", "720":
+		return "720p", 1280, 4000
+	case "480p", "480":
+		return "480p", 854, 1500
+	default:
+		return "", 1920, 0
+	}
+}
+
+func hlsSessionKey(itemID string, audioTrack int, quality ...string) string {
+	q := ""
+	if len(quality) > 0 {
+		q, _, _ = parseHLSQuality(quality[0])
+	}
+	raw := fmt.Sprintf("vod:%s:%d", itemID, audioTrack)
+	if q != "" {
+		raw += ":" + q
+	}
+	h := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(h[:8])
 }
 
@@ -214,10 +239,11 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 	kfExpr := fmt.Sprintf("expr:gte(t,n_forced*%d)", segDur)
 	vc := strings.ToLower(item.VideoCodec)
 	useVAAPI := !useSWFallback && se.vaapiAvailable(context.Background())
+	qCanon, maxW, bitrateKbps := parseHLSQuality(sess.quality)
 	pipeline := "libx264"
 
 	args := []string{"-y", "-hide_banner", "-loglevel", "error"}
-	if (vc == "h264" || vc == "avc") && item.Width > 0 && item.Width <= 1920 && startSeg == 0 {
+	if qCanon == "" && (vc == "h264" || vc == "avc") && item.Width > 0 && item.Width <= 1920 && startSeg == 0 {
 		pipeline = "copy"
 		if startSec > 0 {
 			args = append(args, "-ss", strconv.Itoa(startSec))
@@ -227,12 +253,12 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 		// Full Intel VAAPI hardware decode + hardware scale + hardware H.264 encode (>1.7x-3.5x realtime on 4K 10-bit HEVC).
 		pipeline = "vaapi"
 		targetW := item.Width
-		if targetW <= 0 || targetW > 1920 {
-			targetW = 1920
+		if targetW <= 0 || targetW > maxW {
+			targetW = maxW
 		}
 		targetW &^= 1
 		if targetW < 2 {
-			targetW = 1920
+			targetW = maxW
 		}
 		args = append(args,
 			"-hwaccel", "vaapi",
@@ -246,9 +272,18 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 			"-i", item.FilePath,
 			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
 			"-vf", fmt.Sprintf("scale_vaapi=w=%d:h=-2:format=nv12", targetW),
-			"-c:v", "h264_vaapi", "-qp", "23",
-			"-force_key_frames", kfExpr,
+			"-c:v", "h264_vaapi",
 		)
+		if bitrateKbps > 0 {
+			args = append(args,
+				"-b:v", fmt.Sprintf("%dk", bitrateKbps),
+				"-maxrate", fmt.Sprintf("%dk", bitrateKbps),
+				"-bufsize", fmt.Sprintf("%dk", bitrateKbps*2),
+			)
+		} else {
+			args = append(args, "-qp", "23")
+		}
+		args = append(args, "-force_key_frames", kfExpr)
 	} else if caps.QSVAvailable {
 		pipeline = "qsv"
 		if startSec > 0 {
@@ -258,10 +293,19 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 			"-i", item.FilePath,
 			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
 			"-init_hw_device", "qsv=hw", "-filter_hw_device", "hw",
-			"-vf", "scale=min(1920\\,iw):-2,format=nv12",
-			"-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23",
-			"-force_key_frames", kfExpr,
+			"-vf", fmt.Sprintf("scale=min(%d\\,iw):-2,format=nv12", maxW),
+			"-c:v", "h264_qsv", "-preset", "veryfast",
 		)
+		if bitrateKbps > 0 {
+			args = append(args,
+				"-b:v", fmt.Sprintf("%dk", bitrateKbps),
+				"-maxrate", fmt.Sprintf("%dk", bitrateKbps),
+				"-bufsize", fmt.Sprintf("%dk", bitrateKbps*2),
+			)
+		} else {
+			args = append(args, "-global_quality", "23")
+		}
+		args = append(args, "-force_key_frames", kfExpr)
 	} else {
 		pipeline = "libx264"
 		if startSec > 0 {
@@ -270,10 +314,19 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 		args = append(args,
 			"-i", item.FilePath,
 			"-map", "0:v:0", "-map", fmt.Sprintf("0:a:%d?", sess.audioTrack),
-			"-vf", "scale=min(1920\\,iw):-2,format=yuv420p",
-			"-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
-			"-force_key_frames", kfExpr,
+			"-vf", fmt.Sprintf("scale=min(%d\\,iw):-2,format=yuv420p", maxW),
+			"-c:v", "libx264", "-preset", "veryfast",
 		)
+		if bitrateKbps > 0 {
+			args = append(args,
+				"-b:v", fmt.Sprintf("%dk", bitrateKbps),
+				"-maxrate", fmt.Sprintf("%dk", bitrateKbps),
+				"-bufsize", fmt.Sprintf("%dk", bitrateKbps*2),
+			)
+		} else {
+			args = append(args, "-crf", "22")
+		}
+		args = append(args, "-force_key_frames", kfExpr)
 	}
 
 	args = append(args,
@@ -345,7 +398,7 @@ func (se *StreamEngine) startHLSWorker(sess *hlsSession, startSeg int) {
 	}()
 }
 
-func (se *StreamEngine) buildHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, key string) (*hlsSession, error) {
+func (se *StreamEngine) buildHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, quality string, key string) (*hlsSession, error) {
 	sessDir := filepath.Join(se.hlsRootDir(ctx), key)
 	if err := os.MkdirAll(sessDir, 0o755); err != nil {
 		return nil, err
@@ -364,25 +417,28 @@ func (se *StreamEngine) buildHLSSession(ctx context.Context, item *CinemaLibrary
 	}
 
 	itemCopy := *item
+	qCanon, _, _ := parseHLSQuality(quality)
 	return &hlsSession{
 		key:         key,
 		dir:         sessDir,
 		item:        &itemCopy,
 		audioTrack:  audioTrack,
+		quality:     qCanon,
 		segDuration: segDur,
 		totalSegs:   totalSegs,
 		lastAccess:  time.Now(),
 	}, nil
 }
 
-func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, startSec int) (*hlsSession, error) {
+func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibraryItem, audioTrack int, quality string, startSec int) (*hlsSession, error) {
 	if startSec < 0 {
 		startSec = 0
 	}
 	if audioTrack < 0 {
 		audioTrack = 0
 	}
-	key := hlsSessionKey(item.ID, audioTrack)
+	qCanon, _, _ := parseHLSQuality(quality)
+	key := hlsSessionKey(item.ID, audioTrack, qCanon)
 
 	se.mu.Lock()
 	if existing, ok := se.sessions[key]; ok {
@@ -391,7 +447,7 @@ func (se *StreamEngine) ensureHLSSession(ctx context.Context, item *CinemaLibrar
 		return existing, nil
 	}
 
-	sess, err := se.buildHLSSession(ctx, item, audioTrack, key)
+	sess, err := se.buildHLSSession(ctx, item, audioTrack, qCanon, key)
 	if err != nil {
 		se.mu.Unlock()
 		return nil, err
@@ -428,9 +484,17 @@ func (se *StreamEngine) recoverHLSSession(ctx context.Context, item *CinemaLibra
 		return nil, false
 	}
 	matchedAudio := -1
-	for track := 0; track < 12; track++ {
-		if hlsSessionKey(item.ID, track) == sessKey {
-			matchedAudio = track
+	matchedQuality := ""
+	qualities := []string{"", "1080p_high", "1080p", "720p", "480p"}
+	for _, q := range qualities {
+		for track := 0; track < 12; track++ {
+			if hlsSessionKey(item.ID, track, q) == sessKey {
+				matchedAudio = track
+				matchedQuality = q
+				break
+			}
+		}
+		if matchedAudio >= 0 {
 			break
 		}
 	}
@@ -449,12 +513,12 @@ func (se *StreamEngine) recoverHLSSession(ctx context.Context, item *CinemaLibra
 		existing.lastAccess = time.Now()
 		return existing, true
 	}
-	sess, err := se.buildHLSSession(ctx, item, matchedAudio, sessKey)
+	sess, err := se.buildHLSSession(ctx, item, matchedAudio, matchedQuality, sessKey)
 	if err != nil {
 		return nil, false
 	}
 	se.sessions[sessKey] = sess
-	se.logger.Info("hls session recovered", "item", item.ID, "session", sessKey, "audio_track", matchedAudio)
+	se.logger.Info("hls session recovered", "item", item.ID, "session", sessKey, "audio_track", matchedAudio, "quality", matchedQuality)
 	return sess, true
 }
 
@@ -506,16 +570,17 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 
 	audioTracks := make([]StreamTrackOption, 0)
 	subTracks := make([]StreamTrackOption, 0)
-	// Performance: Native TV ExoPlayer demuxes tracks directly in <5ms and does NOT use WebVTT sidecars,
-	// so skip synchronous ffprobe on TV tokens (eliminates 5-10s HDD spinup/probe delay on Play!).
-	if item.FilePath != "" && tvTokenQuery == "" {
+	// Always read cached probe metadata from Postgres (<1ms, zero HDD spinup) so both Web and
+	// Android TV Options Drawer receive real audio/subtitle track lists immediately; only skip
+	// live synchronous ffprobe fallback on TV tokens to eliminate 5-10s HDD spinup delay on Play.
+	if item.FilePath != "" {
 		var probe *ProbeResult
 		if mf, err := s.store.GetMediaFileByPath(ctx, item.FilePath); err == nil && mf != nil {
 			probe = &ProbeResult{
 				AudioStreams:    mf.AudioStreams,
 				SubtitleStreams: ExtractSubtitleStreamsFromProbe(mf.ProbeJSON),
 			}
-		} else if s.engine != nil {
+		} else if tvTokenQuery == "" && s.engine != nil {
 			probeCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 			probe, _ = s.engine.ProbeFile(probeCtx, item.FilePath)
 			cancel()
@@ -672,11 +737,15 @@ func (s *Service) handleStreamDirect(w http.ResponseWriter, r *http.Request) {
 func (s *Service) handleStreamHLSMaster(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	audio := r.URL.Query().Get("audio")
+	quality, maxW, bitrateKbps := parseHLSQuality(r.URL.Query().Get("quality"))
 	start := r.URL.Query().Get("start")
 	tvTok := extractTVToken(r)
 	q := []string{}
 	if audio != "" {
 		q = append(q, "audio="+audio)
+	}
+	if quality != "" {
+		q = append(q, "quality="+quality)
 	}
 	if start != "" {
 		q = append(q, "start="+start)
@@ -688,9 +757,14 @@ func (s *Service) handleStreamHLSMaster(w http.ResponseWriter, r *http.Request) 
 	if len(q) > 0 {
 		qs = "?" + strings.Join(q, "&")
 	}
+	bw := 6000000
+	if bitrateKbps > 0 {
+		bw = bitrateKbps * 1000
+	}
+	resH := (maxW * 9) / 16
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080\n/api/stream/%s/playlist.m3u8%s\n", id, qs)
+	_, _ = fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-STREAM-INF:BANDWIDTH=%d,RESOLUTION=%dx%d\n/api/stream/%s/playlist.m3u8%s\n", bw, maxW, resH, id, qs)
 }
 
 func (s *Service) handleStreamHLSPlaylist(w http.ResponseWriter, r *http.Request) {
@@ -701,8 +775,9 @@ func (s *Service) handleStreamHLSPlaylist(w http.ResponseWriter, r *http.Request
 		return
 	}
 	audioIdx, _ := strconv.Atoi(r.URL.Query().Get("audio"))
+	quality := r.URL.Query().Get("quality")
 	startSec, _ := strconv.Atoi(r.URL.Query().Get("start"))
-	sess, err := s.streamEngine.ensureHLSSession(ctx, item, audioIdx, startSec)
+	sess, err := s.streamEngine.ensureHLSSession(ctx, item, audioIdx, quality, startSec)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
