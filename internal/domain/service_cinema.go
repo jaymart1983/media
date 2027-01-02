@@ -231,11 +231,16 @@ func interleaveDiscoverLists(primary, secondary, fallback []DiscoverItem, limit 
 func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	wpMap := s.loadWatchProgressMap(r)
+	allViewers, _ := s.store.ListHouseholdViewers(ctx)
+	vsMap := s.buildViewerStatusMap(ctx)
 	allMovies, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
 	attachWatchProgressToItems(allMovies, wpMap)
 	attachWatchProgressToItems(tvEps, wpMap)
+	attachViewerStatusesToItems(allMovies, vsMap)
+	attachViewerStatusesToItems(tvEps, vsMap)
 	allShows := GroupTVShows(tvEps)
 	attachWatchProgressToShows(allShows, wpMap)
+	attachViewerStatusesToShows(allShows, allViewers, vsMap)
 
 	recentMovies := allMovies
 	if len(recentMovies) > 48 {
@@ -548,6 +553,9 @@ func (s *Service) handleHomeOverview(w http.ResponseWriter, r *http.Request) {
 			}
 			wpCopy := wp
 			li.WatchProgress = &wpCopy
+			if badges, ok := vsMap[li.ID]; ok {
+				li.ViewerStatuses = badges
+			}
 			continueWatching = append(continueWatching, ContinueWatchingItem{
 				Item:        *li,
 				Progress:    wp,
@@ -734,11 +742,16 @@ func (s *Service) handleDiscoverPerson(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wpMap := s.loadWatchProgressMap(r)
+	allViewers, _ := s.store.ListHouseholdViewers(ctx)
+	vsMap := s.buildViewerStatusMap(ctx)
 	allMovies, allTVEps, _ := s.loadCachedLibrarySnapshot(ctx)
 	attachWatchProgressToItems(allMovies, wpMap)
 	attachWatchProgressToItems(allTVEps, wpMap)
+	attachViewerStatusesToItems(allMovies, vsMap)
+	attachViewerStatusesToItems(allTVEps, vsMap)
 	allShows := GroupTVShows(allTVEps)
 	attachWatchProgressToShows(allShows, wpMap)
+	attachViewerStatusesToShows(allShows, allViewers, vsMap)
 
 	libMovies := make([]CinemaLibraryItem, 0)
 	ownedMovieTMDB := make(map[int]bool)
@@ -910,10 +923,15 @@ func (s *Service) handleLibraryAll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	allViewers, _ := s.store.ListHouseholdViewers(r.Context())
+	vsMap := s.buildViewerStatusMap(r.Context())
 	attachWatchProgressToItems(movies, wpMap)
 	attachWatchProgressToItems(eps, wpMap)
+	attachViewerStatusesToItems(movies, vsMap)
+	attachViewerStatusesToItems(eps, vsMap)
 	shows := GroupTVShows(eps)
 	attachWatchProgressToShows(shows, wpMap)
+	attachViewerStatusesToShows(shows, allViewers, vsMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"movies":       movies,
 		"movies_total": len(movies),
@@ -939,7 +957,9 @@ func (s *Service) handleLibraryMovies(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	vsMap := s.buildViewerStatusMap(r.Context())
 	attachWatchProgressToItems(movies, wpMap)
+	attachViewerStatusesToItems(movies, vsMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"movies": movies,
 		"total":  len(movies),
@@ -962,9 +982,13 @@ func (s *Service) handleLibraryTV(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	allViewers, _ := s.store.ListHouseholdViewers(r.Context())
+	vsMap := s.buildViewerStatusMap(r.Context())
 	attachWatchProgressToItems(eps, wpMap)
+	attachViewerStatusesToItems(eps, vsMap)
 	shows := GroupTVShows(eps)
 	attachWatchProgressToShows(shows, wpMap)
+	attachViewerStatusesToShows(shows, allViewers, vsMap)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"shows": shows,
 		"total": len(shows),

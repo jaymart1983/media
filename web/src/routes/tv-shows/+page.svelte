@@ -8,22 +8,95 @@
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
   import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
+  import SmartPlayMenu from '$lib/components/SmartPlayMenu.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import {
     isTouchOrCompactViewport,
+    matchesViewerFilter,
     mediaStore,
+    type HouseholdViewer,
     type InteractiveRelease,
     type PreviewCandidate,
-    type TVShowGroup
+    type TVShowGroup,
+    type ViewerStatusBadge
   } from '$lib/media.svelte';
 
   let shows = $state<TVShowGroup[]>([]);
+  let viewers = $state<HouseholdViewer[]>([]);
+  let selectedViewerId = $state('');
+  let unwatchedOnly = $state(false);
   let search = $state('');
   let loading = $state(true);
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playingViewerId = $state('');
+  let playResumeSec = $state<number | null>(null);
   let playStartFromZero = $state(false);
+  let smartPlayReq = $state<{
+    itemId: string;
+    title: string;
+    statuses: ViewerStatusBadge[];
+    cand: PreviewCandidate | null;
+  } | null>(null);
   let queryHandled = $state(false);
+
+  const visibleShows = $derived.by(() =>
+    shows.filter((sh) => matchesViewerFilter(sh.viewer_statuses, selectedViewerId, unwatchedOnly))
+  );
+
+  async function loadViewers() {
+    try {
+      const res = await apiFetch<{ viewers?: HouseholdViewer[] }>('/api/viewers');
+      viewers = res.viewers || [];
+    } catch {
+      viewers = [];
+    }
+  }
+
+  function requestPlay(id: string, fromZero = false, cand: PreviewCandidate | null = null) {
+    const resolvedCand = cand || detailItem || focusedItem;
+    if (viewers.length > 0 && !fromZero) {
+      smartPlayReq = {
+        itemId: id,
+        title: resolvedCand?.title || '',
+        statuses: [],
+        cand: resolvedCand
+      };
+      return;
+    }
+    playingViewerId = '';
+    playResumeSec = null;
+    playStartFromZero = fromZero;
+    playingItemId = id;
+  }
+
+  function handleSmartPlayChoice(choice: { viewer: HouseholdViewer | null; resumeSec: number; startFromZero: boolean }) {
+    const req = smartPlayReq;
+    smartPlayReq = null;
+    if (!req) return;
+    if (choice.viewer) {
+      const now = new Date();
+      void apiFetch('/api/viewers/watch-event', {
+        method: 'POST',
+        body: JSON.stringify({
+          viewer_id: choice.viewer.id,
+          tmdb_id: req.cand?.tmdb_id || 0,
+          media_type: 'tv',
+          library_item_id: req.itemId,
+          title: req.title || 'Episode',
+          genres: req.cand?.genres || [],
+          source: 'local',
+          day_of_week: now.getDay(),
+          hour_of_day: now.getHours()
+        })
+      }).catch(() => {});
+    }
+    playingViewerId = choice.viewer?.id || '';
+    playResumeSec = choice.startFromZero ? 0 : choice.resumeSec > 0 ? choice.resumeSec : null;
+    playStartFromZero = choice.startFromZero;
+    playingItemId = req.itemId;
+  }
 
   // Episodes & Missing Drawer state (Web UI only)
   interface TVEpisodeMonitorView {
@@ -213,6 +286,7 @@
       similar: sh.similar,
       local_status: 'in_library',
       watch_progress: sh.watch_progress || null,
+      viewer_statuses: sh.viewer_statuses || [],
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -254,6 +328,7 @@
   }
 
   $effect(() => {
+    void loadViewers();
     void loadTV().then(() => {
       if (queryHandled) return;
       queryHandled = true;
@@ -287,7 +362,7 @@
   <header class="media-header">
     <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
       <GridZoomControl />
-      <h1 style="margin:0;">TV <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">({shows.length})</span></h1>
+      <h1 style="margin:0;">TV <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">({visibleShows.length})</span></h1>
     </div>
 
     <form
@@ -297,6 +372,28 @@
         void loadTV();
       }}
     >
+      {#if viewers.length > 0}
+        <select
+          class="mwap-input"
+          style="width:auto;min-width:110px;"
+          aria-label="Filter by viewer"
+          bind:value={selectedViewerId}
+        >
+          <option value="">All Viewers</option>
+          {#each viewers as v (v.id)}
+            <option value={v.id}>{v.name}</option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="mwap-btn"
+          class:mwap-btn-primary={unwatchedOnly}
+          aria-pressed={unwatchedOnly}
+          onclick={() => (unwatchedOnly = !unwatchedOnly)}
+        >
+          Unwatched
+        </button>
+      {/if}
       <input class="mwap-input" placeholder="Search TV shows…" bind:value={search} />
       <button type="submit" class="mwap-btn">Search</button>
       <button
@@ -331,7 +428,7 @@
   {:else}
     <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
       <div class="cinema-grid">
-        {#each shows as show (show.key)}
+        {#each visibleShows as show (show.key)}
           {@const cand = toCandidate(show)}
           <button
             type="button"
@@ -346,6 +443,7 @@
               {:else}
                 <div class="poster-placeholder">{show.title}</div>
               {/if}
+              <ViewerStatusDots statuses={show.viewer_statuses} filterViewerId={selectedViewerId} />
             </div>
           </button>
         {/each}
@@ -355,15 +453,16 @@
         <div class="cinema-preview-sticky">
           <CinemaPreviewPane
             item={focusedItem}
-            paused={Boolean(playingItemId || detailItem || monitorShow)}
+            {viewers}
+            paused={Boolean(playingItemId || detailItem || monitorShow || smartPlayReq)}
+            onListChanged={() => void loadTV()}
             onWatch={(it, fromZero = false) => {
               const firstEp =
                 it.watch_progress?.library_item_id ||
                 it.show_group?.watch_progress?.library_item_id ||
                 it.show_group?.seasons?.[0]?.episodes?.[0]?.id;
               if (firstEp) {
-                playStartFromZero = fromZero;
-                playingItemId = firstEp;
+                requestPlay(firstEp, fromZero, it);
               } else {
                 detailItem = it;
               }
@@ -390,11 +489,13 @@
 {#if detailItem}
   <CinemaDetailModal
     candidate={detailItem}
+    {viewers}
     onClose={() => (detailItem = null)}
+    onLibraryChanged={() => void loadTV()}
     onPlayItem={(id, fromZero = false) => {
+      const cand = detailItem;
       detailItem = null;
-      playStartFromZero = fromZero;
-      playingItemId = id;
+      requestPlay(id, fromZero, cand);
     }}
     onSelectSimilar={(next) => (detailItem = next)}
     onSelectActor={(actor) => {
@@ -403,6 +504,17 @@
       if (actor.id) qs.set('actor_id', String(actor.id));
       void goto(`/movies?${qs.toString()}`);
     }}
+  />
+{/if}
+
+{#if smartPlayReq}
+  <SmartPlayMenu
+    itemId={smartPlayReq.itemId}
+    title={smartPlayReq.title}
+    {viewers}
+    statuses={smartPlayReq.statuses}
+    onPlay={handleSmartPlayChoice}
+    onCancel={() => (smartPlayReq = null)}
   />
 {/if}
 
@@ -558,12 +670,14 @@
                       class="mwap-btn"
                       style="padding:0.25rem 0.55rem;font-size:0.78rem;"
                       onclick={() => {
+                        const sh = monitorShow;
                         monitorShow = null;
-                        playStartFromZero = false;
-                        playingItemId = ep.library_item_id || null;
+                        if (ep.library_item_id) {
+                          requestPlay(ep.library_item_id, false, sh ? toCandidate(sh) : null);
+                        }
                       }}
                     >
-                      ▶ Play
+                      PLAY
                     </button>
                   {:else if ep.aired && monitorShow}
                     <button
@@ -599,14 +713,19 @@
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
+    viewerId={playingViewerId}
+    resumeSecOverride={playResumeSec}
     startFromZero={playStartFromZero}
     onClose={() => {
       playStartFromZero = false;
+      playingViewerId = '';
+      playResumeSec = null;
       playingItemId = null;
       void loadTV();
     }}
     onPlayNext={(nextId) => {
       playStartFromZero = false;
+      playResumeSec = null;
       playingItemId = nextId;
     }}
   />

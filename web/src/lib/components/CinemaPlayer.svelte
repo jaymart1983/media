@@ -43,6 +43,8 @@
   let {
     itemId,
     tvToken = '',
+    viewerId = '',
+    resumeSecOverride = null,
     startFromZero = false,
     coverUrl = '',
     titleHint = '',
@@ -52,6 +54,8 @@
   }: {
     itemId: string;
     tvToken?: string;
+    viewerId?: string;
+    resumeSecOverride?: number | null;
     startFromZero?: boolean;
     coverUrl?: string;
     titleHint?: string;
@@ -204,6 +208,7 @@
       const res = await fetchJSON<{ progress?: WatchProgress }>(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
         method: 'PUT',
         body: JSON.stringify({
+          viewer_id: viewerId || undefined,
           position_sec: Math.floor(pos),
           duration_sec: Math.floor(dur || 0),
           audio_track: selectedAudio,
@@ -718,7 +723,8 @@
     nativeHandedOff = false;
     showNextOverlay = false;
     try {
-      const data = await fetchJSON<StreamInfo>(`/api/stream/${encodeURIComponent(itemId)}/info`);
+      const vqs = viewerId ? `?viewer_id=${encodeURIComponent(viewerId)}` : '';
+      const data = await fetchJSON<StreamInfo>(`/api/stream/${encodeURIComponent(itemId)}/info${vqs}`);
       info = data;
       mode = data.prefer_direct ? 'direct' : 'hls';
       selectedAudio = data.progress?.audio_track ?? 0;
@@ -745,11 +751,12 @@
           .catch(() => {});
       }
 
-      // If Watch Again was selected, reset stored watch_progress cleanly to 0:00
+      // If Watch Again / Play from Beginning was selected, reset stored watch_progress cleanly to 0:00
       if (startFromZero) {
         void fetchJSON(`/api/watch-progress/${encodeURIComponent(data.item.id)}`, {
           method: 'PUT',
           body: JSON.stringify({
+            viewer_id: viewerId || undefined,
             position_sec: 0,
             duration_sec: Math.floor(data.item.duration_sec || 0),
             completed: false,
@@ -759,15 +766,19 @@
         }).catch(() => {});
       }
 
+      const resolvedResumeSec = startFromZero
+        ? 0
+        : typeof resumeSecOverride === 'number' && Number.isFinite(resumeSecOverride) && resumeSecOverride > 0
+          ? resumeSecOverride
+          : data.progress && !data.progress.completed
+            ? data.progress.position_sec
+            : 0;
+
       // Native Hybrid APK / desktop mpv bridge handoff
       const bridge = (window as unknown as { MediaTVBridge?: MediaTVBridge }).MediaTVBridge;
       if (bridge?.play) {
         isNativeTVApp = true;
-        const resumeSec = startFromZero
-          ? 0
-          : data.progress && !data.progress.completed
-            ? data.progress.position_sec
-            : 0;
+        const resumeSec = resolvedResumeSec;
         const headersJson = JSON.stringify(authHeaders());
         const subsJson = '[]';
         // Direct Play <=1080p H.264/HEVC natively on Chromecast HD hardware decoder (0% QuickSync);
@@ -814,7 +825,7 @@
           videoEl.setAttribute('x-webkit-airplay', 'allow');
           videoEl.setAttribute('airplay', 'allow');
           airPlaySupported = typeof videoEl.webkitShowPlaybackTargetPicker === 'function';
-          attachVideoSource(startFromZero ? 0 : undefined);
+          attachVideoSource(startFromZero ? 0 : resolvedResumeSec > 0 ? resolvedResumeSec : undefined);
         }
       });
     } catch (e) {
@@ -881,7 +892,22 @@
       sawHidden = false;
       handledNativeClose = true;
       const detail = (ev as CustomEvent<WatchProgress | undefined>).detail;
-      if (detail) onProgressSaved?.(detail);
+      if (detail) {
+        onProgressSaved?.(detail);
+        if (viewerId && info?.item?.id) {
+          void fetchJSON(`/api/watch-progress/${encodeURIComponent(info.item.id)}`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              viewer_id: viewerId,
+              position_sec: Math.floor(detail.position_sec || 0),
+              duration_sec: Math.floor(detail.duration_sec || info.item.duration_sec || duration || 0),
+              completed: Boolean(detail.completed),
+              audio_track: selectedAudio,
+              subtitle_track: selectedSub
+            })
+          }).catch(() => {});
+        }
+      }
       if (postWatchStep === 'none') {
         triggerPostWatchFlow({
           position_sec: detail?.position_sec ?? 0,

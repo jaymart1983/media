@@ -6,6 +6,8 @@
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
+  import SmartPlayMenu from '$lib/components/SmartPlayMenu.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import {
     formatBytes,
     isTouchOrCompactViewport,
@@ -15,14 +17,25 @@
     type DiscoverItem,
     type DownloadActivity,
     type ExternalWatchProgress,
+    type HouseholdViewer,
     type PreviewCandidate,
-    type TVShowGroup
+    type TVShowGroup,
+    type ViewerStatusBadge
   } from '$lib/media.svelte';
 
   let loading = $state(true);
   let notice = $state('');
+  let viewers = $state<HouseholdViewer[]>([]);
   let playingItemId = $state<string | null>(null);
+  let playingViewerId = $state('');
+  let playResumeSec = $state<number | null>(null);
   let playStartFromZero = $state(false);
+  let smartPlayReq = $state<{
+    itemId: string;
+    title: string;
+    statuses: ViewerStatusBadge[];
+    cand: PreviewCandidate | null;
+  } | null>(null);
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
 
@@ -58,6 +71,7 @@
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
       watch_progress: m.watch_progress || null,
+      viewer_statuses: m.viewer_statuses || [],
       library_item: m
     };
   }
@@ -80,6 +94,7 @@
       similar: sh.similar,
       local_status: 'in_library',
       watch_progress: sh.watch_progress || null,
+      viewer_statuses: sh.viewer_statuses || [],
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -145,6 +160,7 @@
       audio_channels: it.audio_channels,
       duration_sec: it.duration_sec,
       watch_progress: cw.progress,
+      viewer_statuses: it.viewer_statuses || [],
       library_item: it
     };
   }
@@ -220,16 +236,68 @@
     focusedItem = cand;
   }
 
-  function handleWatch(it: PreviewCandidate, fromZero = false) {
+  async function loadViewers() {
+    try {
+      const res = await apiFetch<{ viewers?: HouseholdViewer[] }>('/api/viewers');
+      viewers = res.viewers || [];
+    } catch {
+      viewers = [];
+    }
+  }
+
+  function requestPlay(id: string, fromZero = false, cand: PreviewCandidate | null = null) {
+    const resolvedCand = cand || detailItem || focusedItem;
+    if (viewers.length > 0 && !fromZero) {
+      smartPlayReq = {
+        itemId: id,
+        title: resolvedCand?.title || '',
+        statuses: resolvedCand?.viewer_statuses || [],
+        cand: resolvedCand
+      };
+      return;
+    }
+    playingViewerId = '';
+    playResumeSec = null;
     playStartFromZero = fromZero;
+    playingItemId = id;
+  }
+
+  function handleSmartPlayChoice(choice: { viewer: HouseholdViewer | null; resumeSec: number; startFromZero: boolean }) {
+    const req = smartPlayReq;
+    smartPlayReq = null;
+    if (!req) return;
+    if (choice.viewer) {
+      const now = new Date();
+      void apiFetch('/api/viewers/watch-event', {
+        method: 'POST',
+        body: JSON.stringify({
+          viewer_id: choice.viewer.id,
+          tmdb_id: req.cand?.tmdb_id || 0,
+          media_type: req.cand?.media_type === 'tv' ? 'tv' : 'movie',
+          library_item_id: req.itemId,
+          title: req.title || 'Video',
+          genres: req.cand?.genres || [],
+          source: 'local',
+          day_of_week: now.getDay(),
+          hour_of_day: now.getHours()
+        })
+      }).catch(() => {});
+    }
+    playingViewerId = choice.viewer?.id || '';
+    playResumeSec = choice.startFromZero ? 0 : choice.resumeSec > 0 ? choice.resumeSec : null;
+    playStartFromZero = choice.startFromZero;
+    playingItemId = req.itemId;
+  }
+
+  function handleWatch(it: PreviewCandidate, fromZero = false) {
     if (it.watch_progress?.library_item_id) {
-      playingItemId = it.watch_progress.library_item_id;
+      requestPlay(it.watch_progress.library_item_id, fromZero, it);
     } else if (it.library_item_id) {
-      playingItemId = it.library_item_id;
+      requestPlay(it.library_item_id, fromZero, it);
     } else if (it.show_group?.watch_progress?.library_item_id) {
-      playingItemId = it.show_group.watch_progress.library_item_id;
+      requestPlay(it.show_group.watch_progress.library_item_id, fromZero, it);
     } else if (it.show_group?.seasons?.[0]?.episodes?.[0]?.id) {
-      playingItemId = it.show_group.seasons[0].episodes[0].id;
+      requestPlay(it.show_group.seasons[0].episodes[0].id, fromZero, it);
     } else {
       detailItem = it;
     }
@@ -247,6 +315,7 @@
   }
 
   $effect(() => {
+    void loadViewers();
     void loadHome();
     const unsub = mediaStore.subscribe((type, data) => {
       if (type === 'library.updated' || type === 'activity.ready') {
@@ -359,6 +428,7 @@
                   <div style="position:absolute;left:0;right:0;bottom:0;height:4px;background:rgba(0,0,0,0.65);">
                     <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                   </div>
+                  <ViewerStatusDots statuses={item.viewer_statuses} />
                 </div>
               </button>
             {/each}
@@ -440,6 +510,7 @@
                       <div style="height:100%;width:{pct}%;background:linear-gradient(90deg,var(--accent),var(--prism-cyan));"></div>
                     </div>
                   {/if}
+                  <ViewerStatusDots statuses={cand.viewer_statuses || item.viewer_statuses} />
                 </div>
               </button>
             {/each}
@@ -483,8 +554,10 @@
       <div class="cinema-preview-sticky">
         <CinemaPreviewPane
           item={focusedItem}
+          {viewers}
           allowTrailerAutoPlay={false}
-          paused={Boolean(playingItemId || detailItem)}
+          paused={Boolean(playingItemId || detailItem || smartPlayReq)}
+          onListChanged={() => void loadHome()}
           onWatch={handleWatch}
           onMoreInfo={(it) => (detailItem = it)}
           onDismiss={() => (focusedItem = null)}
@@ -497,11 +570,13 @@
 {#if detailItem}
   <CinemaDetailModal
     candidate={detailItem}
+    {viewers}
     onClose={() => (detailItem = null)}
+    onLibraryChanged={() => void loadHome()}
     onPlayItem={(id, fromZero = false) => {
+      const cand = detailItem;
       detailItem = null;
-      playStartFromZero = fromZero;
-      playingItemId = id;
+      requestPlay(id, fromZero, cand);
     }}
     onSelectSimilar={(next) => (detailItem = next)}
     onSelectActor={(actor) => {
@@ -513,17 +588,33 @@
   />
 {/if}
 
+{#if smartPlayReq}
+  <SmartPlayMenu
+    itemId={smartPlayReq.itemId}
+    title={smartPlayReq.title}
+    {viewers}
+    statuses={smartPlayReq.statuses}
+    onPlay={handleSmartPlayChoice}
+    onCancel={() => (smartPlayReq = null)}
+  />
+{/if}
+
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
+    viewerId={playingViewerId}
+    resumeSecOverride={playResumeSec}
     startFromZero={playStartFromZero}
     onClose={() => {
       playStartFromZero = false;
+      playingViewerId = '';
+      playResumeSec = null;
       playingItemId = null;
       void loadHome();
     }}
     onPlayNext={(nextId) => {
       playStartFromZero = false;
+      playResumeSec = null;
       playingItemId = nextId;
     }}
   />

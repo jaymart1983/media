@@ -470,6 +470,10 @@ func (s *Service) registerStreamingRoutes(mux *http.ServeMux) {
 
 	mux.Handle("GET /api/watch-progress", reqStreamAuth(s.handleListWatchProgress))
 	mux.Handle("PUT /api/watch-progress/{id}", reqStreamAuth(s.handleSaveWatchProgress))
+	mux.Handle("GET /api/watch-progress/{id}/viewers", reqStreamAuth(s.handleGetItemViewerStatuses))
+	mux.Handle("POST /api/watch-progress/{id}/branch", reqStreamAuth(s.handleBranchWatchProgress))
+	mux.Handle("PUT /api/watch-progress/{id}/watched", reqStreamAuth(s.handleToggleWatched))
+	mux.Handle("PUT /api/watch-progress/tv/{tmdbId}/watched", reqStreamAuth(s.handleBulkToggleTVWatched))
 }
 
 func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
@@ -565,6 +569,23 @@ func (s *Service) handleStreamInfo(w http.ResponseWriter, r *http.Request) {
 
 	uid := userIDFromReq(r)
 	wp, _ := s.store.GetWatchProgress(ctx, uid, item.ID)
+	viewerID := strings.TrimSpace(r.URL.Query().Get("viewer_id"))
+	if viewerID != "" {
+		s.setActiveViewerSession(uid, item.ID, viewerID)
+		if vp, err := s.store.GetViewerWatchProgress(ctx, viewerID, item.ID); err == nil && vp != nil {
+			wp = &WatchProgress{
+				UserID:        uid,
+				LibraryItemID: item.ID,
+				PositionSec:   vp.PositionSec,
+				DurationSec:   vp.DurationSec,
+				Completed:     vp.Watched,
+				UpdatedAt:     vp.UpdatedAt,
+			}
+		} else {
+			wp = nil
+		}
+	}
+	item.ViewerStatuses = s.buildViewerStatusesForItem(ctx, item.ID)
 
 	// Find Next Episode if TV show
 	var nextEp *CinemaLibraryItem
@@ -870,6 +891,7 @@ func (s *Service) handleListWatchProgress(w http.ResponseWriter, r *http.Request
 
 func (s *Service) handleSaveWatchProgress(w http.ResponseWriter, r *http.Request) {
 	var in struct {
+		ViewerID      string  `json:"viewer_id"`
 		PositionSec   float64 `json:"position_sec"`
 		DurationSec   float64 `json:"duration_sec"`
 		Completed     *bool   `json:"completed"`
@@ -880,15 +902,20 @@ func (s *Service) handleSaveWatchProgress(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusBadRequest, "invalid watch progress payload")
 		return
 	}
+	itemID := strings.TrimSpace(r.PathValue("id"))
+	uid := userIDFromReq(r)
 	completed := false
 	if in.Completed != nil {
 		completed = *in.Completed
 	} else if in.DurationSec > 30 && (in.PositionSec/in.DurationSec) >= 0.90 {
 		completed = true
 	}
+	if !completed && in.DurationSec > 0 && in.PositionSec >= in.DurationSec*0.90 {
+		completed = true
+	}
 	wp := &WatchProgress{
-		UserID:        userIDFromReq(r),
-		LibraryItemID: r.PathValue("id"),
+		UserID:        uid,
+		LibraryItemID: itemID,
 		PositionSec:   in.PositionSec,
 		DurationSec:   in.DurationSec,
 		Completed:     completed,
@@ -899,5 +926,22 @@ func (s *Service) handleSaveWatchProgress(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"progress": wp})
+
+	viewerID := strings.TrimSpace(in.ViewerID)
+	if viewerID == "" {
+		viewerID = strings.TrimSpace(r.Header.Get("X-Media-Viewer-ID"))
+	}
+	if viewerID == "" {
+		viewerID = s.getActiveViewerSession(uid, itemID)
+	}
+	if viewerID != "" {
+		s.setActiveViewerSession(uid, itemID, viewerID)
+		_, _ = s.recordViewerProgressWithRollDown(r.Context(), viewerID, itemID, in.PositionSec, in.DurationSec, completed)
+	}
+
+	statuses := s.buildViewerStatusesForItem(r.Context(), itemID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"progress":        wp,
+		"viewer_statuses": statuses,
+	})
 }

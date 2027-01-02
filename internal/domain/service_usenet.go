@@ -165,9 +165,10 @@ type TVEpisodeMonitorView struct {
 	HDR           bool           `json:"hdr,omitempty"`
 	AudioCodec    string         `json:"audio_codec,omitempty"`
 	AudioChannels int            `json:"audio_channels,omitempty"`
-	DurationSec   float64        `json:"duration_sec,omitempty"`
-	SizeBytes     int64          `json:"size_bytes,omitempty"`
-	WatchProgress *WatchProgress `json:"watch_progress,omitempty"`
+	DurationSec    float64             `json:"duration_sec,omitempty"`
+	SizeBytes      int64               `json:"size_bytes,omitempty"`
+	WatchProgress  *WatchProgress      `json:"watch_progress,omitempty"`
+	ViewerStatuses []ViewerStatusBadge `json:"viewer_statuses,omitempty"`
 }
 
 // TVSeasonMonitorView groups monitored and owned/missing/upcoming episodes for a season.
@@ -2607,10 +2608,12 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Map owned local episodes + user watch progress
+	// Map owned local episodes + user watch progress + per-viewer statuses
 	wpMap := s.loadWatchProgressMap(r)
+	vsMap := s.buildViewerStatusMap(ctx)
 	_, tvEps, _ := s.loadCachedLibrarySnapshot(ctx)
 	attachWatchProgressToItems(tvEps, wpMap)
+	attachViewerStatusesToItems(tvEps, vsMap)
 	ownedBySE := make(map[string]CinemaLibraryItem)
 	localSeasons := make(map[int][]CinemaLibraryItem)
 	showTitle := ms.Title
@@ -2687,6 +2690,7 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 					ev.DurationSec = owned.DurationSec
 					ev.SizeBytes = owned.SizeBytes
 					ev.WatchProgress = owned.WatchProgress
+					ev.ViewerStatuses = owned.ViewerStatuses
 					sv.OwnedCount++
 				} else if aired {
 					sv.MissingCount++
@@ -2734,9 +2738,10 @@ func (s *Service) handleGetTVMonitor(w http.ResponseWriter, r *http.Request) {
 					HDR:           ep.HDR,
 					AudioCodec:    ep.AudioCodec,
 					AudioChannels: ep.AudioChannels,
-					DurationSec:   ep.DurationSec,
-					SizeBytes:     ep.SizeBytes,
-					WatchProgress: ep.WatchProgress,
+					DurationSec:    ep.DurationSec,
+					SizeBytes:      ep.SizeBytes,
+					WatchProgress:  ep.WatchProgress,
+					ViewerStatuses: ep.ViewerStatuses,
 				})
 			}
 			seasonViews = append(seasonViews, sv)

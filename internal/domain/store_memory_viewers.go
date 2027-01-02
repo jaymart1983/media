@@ -37,6 +37,9 @@ func (m *MemoryStore) ListHouseholdViewers(_ context.Context) ([]HouseholdViewer
 	out := make([]HouseholdViewer, 0, len(m.viewers))
 	for _, v := range m.viewers {
 		v.WatchCount = counts[v.ID]
+		if v.MemberViewerIDs == nil {
+			v.MemberViewerIDs = []string{}
+		}
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -127,5 +130,68 @@ func (m *MemoryStore) ListViewerWatchEvents(_ context.Context, viewerID string, 
 			}
 		}
 	}
+	return out, nil
+}
+
+func viewerProgressKey(viewerID, libraryItemID string) string {
+	return viewerID + ":" + libraryItemID
+}
+
+func (m *MemoryStore) UpsertViewerWatchProgress(_ context.Context, p *ViewerWatchProgress) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.viewerProgress == nil {
+		m.viewerProgress = make(map[string]ViewerWatchProgress)
+	}
+	now := time.Now().UTC()
+	cp := *p
+	cp.UpdatedAt = now
+	if cp.Watched && cp.WatchedAt == nil {
+		cp.WatchedAt = &now
+	} else if !cp.Watched {
+		cp.WatchedAt = nil
+	}
+	if prev, ok := m.viewerProgress[viewerProgressKey(cp.ViewerID, cp.LibraryItemID)]; ok {
+		if cp.DurationSec <= 0 {
+			cp.DurationSec = prev.DurationSec
+		}
+	}
+	m.viewerProgress[viewerProgressKey(cp.ViewerID, cp.LibraryItemID)] = cp
+	p.WatchedAt = cp.WatchedAt
+	p.UpdatedAt = cp.UpdatedAt
+	return nil
+}
+
+func (m *MemoryStore) GetViewerWatchProgress(_ context.Context, viewerID, libraryItemID string) (*ViewerWatchProgress, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if p, ok := m.viewerProgress[viewerProgressKey(viewerID, libraryItemID)]; ok {
+		cp := p
+		return &cp, nil
+	}
+	return nil, ErrNotFound
+}
+
+func (m *MemoryStore) ListViewerWatchProgressByItem(_ context.Context, libraryItemID string) ([]ViewerWatchProgress, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]ViewerWatchProgress, 0)
+	for _, p := range m.viewerProgress {
+		if p.LibraryItemID == libraryItemID {
+			out = append(out, p)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out, nil
+}
+
+func (m *MemoryStore) ListAllViewerWatchProgress(_ context.Context) ([]ViewerWatchProgress, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]ViewerWatchProgress, 0, len(m.viewerProgress))
+	for _, p := range m.viewerProgress {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
 	return out, nil
 }

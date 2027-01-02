@@ -26,10 +26,11 @@ func (s *Service) handleListHouseholdViewers(w http.ResponseWriter, r *http.Requ
 
 func (s *Service) handleCreateHouseholdViewer(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name        string `json:"name"`
-		AvatarColor string `json:"avatar_color"`
-		MaxRating   string `json:"max_rating"`
-		SortOrder   int    `json:"sort_order"`
+		Name            string   `json:"name"`
+		AvatarColor     string   `json:"avatar_color"`
+		MaxRating       string   `json:"max_rating"`
+		SortOrder       int      `json:"sort_order"`
+		MemberViewerIDs []string `json:"member_viewer_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid viewer payload")
@@ -45,10 +46,11 @@ func (s *Service) handleCreateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		in.SortOrder = len(existing) + 1
 	}
 	v := &HouseholdViewer{
-		Name:        name,
-		AvatarColor: strings.TrimSpace(in.AvatarColor),
-		MaxRating:   strings.TrimSpace(in.MaxRating),
-		SortOrder:   in.SortOrder,
+		Name:            name,
+		AvatarColor:     strings.TrimSpace(in.AvatarColor),
+		MaxRating:       strings.TrimSpace(in.MaxRating),
+		SortOrder:       in.SortOrder,
+		MemberViewerIDs: in.MemberViewerIDs,
 	}
 	if err := s.store.CreateHouseholdViewer(r.Context(), v); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -64,10 +66,11 @@ func (s *Service) handleUpdateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var in struct {
-		Name        string `json:"name"`
-		AvatarColor string `json:"avatar_color"`
-		MaxRating   string `json:"max_rating"`
-		SortOrder   int    `json:"sort_order"`
+		Name            string   `json:"name"`
+		AvatarColor     string   `json:"avatar_color"`
+		MaxRating       string   `json:"max_rating"`
+		SortOrder       int      `json:"sort_order"`
+		MemberViewerIDs []string `json:"member_viewer_ids"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid viewer payload")
@@ -79,11 +82,12 @@ func (s *Service) handleUpdateHouseholdViewer(w http.ResponseWriter, r *http.Req
 		return
 	}
 	v := &HouseholdViewer{
-		ID:          id,
-		Name:        name,
-		AvatarColor: strings.TrimSpace(in.AvatarColor),
-		MaxRating:   strings.TrimSpace(in.MaxRating),
-		SortOrder:   in.SortOrder,
+		ID:              id,
+		Name:            name,
+		AvatarColor:     strings.TrimSpace(in.AvatarColor),
+		MaxRating:       strings.TrimSpace(in.MaxRating),
+		SortOrder:       in.SortOrder,
+		MemberViewerIDs: in.MemberViewerIDs,
 	}
 	if err := s.store.UpdateHouseholdViewer(r.Context(), v); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -159,6 +163,9 @@ func (s *Service) handleRecordViewerWatchEvent(w http.ResponseWriter, r *http.Re
 		DayOfWeek:     dow,
 		HourOfDay:     hod,
 		Completed:     in.Completed,
+	}
+	if ev.LibraryItemID != "" && ev.ViewerID != "" {
+		s.setActiveViewerSession(userIDFromReq(r), ev.LibraryItemID, ev.ViewerID)
 	}
 	if err := s.store.RecordViewerWatchEvent(r.Context(), ev); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())

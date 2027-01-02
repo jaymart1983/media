@@ -139,7 +139,63 @@ export interface HouseholdViewer {
   avatar_color: string;
   max_rating: string;
   sort_order: number;
+  member_viewer_ids?: string[];
   watch_count?: number;
+}
+
+export interface ViewerStatusBadge {
+  viewer_id: string;
+  name: string;
+  initials: string;
+  color: string;
+  position_sec: number;
+  duration_sec: number;
+  watched: boolean;
+  in_progress: boolean;
+}
+
+export function viewerInitials(name: string): string {
+  const cleaned = (name || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+  if (cleaned.length >= 2) return cleaned.slice(0, 2);
+  if (cleaned.length === 1) return cleaned;
+  return '??';
+}
+
+export function formatPlayTimePill(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  const totalMins = Math.max(1, Math.round(sec / 60));
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}`;
+  return `${totalMins}m`;
+}
+
+export function formatResumeStamp(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return ':00';
+  const totalMins = Math.max(1, Math.floor(sec / 60));
+  const h = Math.floor(totalMins / 60);
+  const m = totalMins % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}`;
+  return `:${String(m).padStart(2, '0')}`;
+}
+
+export function formatViewerStatusPill(badge: ViewerStatusBadge): string {
+  const init = badge.initials || viewerInitials(badge.name);
+  if (badge.watched) return `${init} · Watched`;
+  return `${init} · ${formatResumeStamp(badge.position_sec)}`;
+}
+
+export function matchesViewerFilter(
+  statuses: ViewerStatusBadge[] | undefined,
+  viewerId: string,
+  unwatchedOnly: boolean
+): boolean {
+  if (!unwatchedOnly) return true;
+  const list = statuses || [];
+  if (viewerId) {
+    return !list.some((s) => s.viewer_id === viewerId && s.watched);
+  }
+  return !list.some((s) => s.watched);
 }
 
 export interface ForYouSection {
@@ -453,6 +509,7 @@ export interface PreviewCandidate {
   episode_count?: number;
   release_date?: string;
   watch_progress?: WatchProgress | null;
+  viewer_statuses?: ViewerStatusBadge[];
   show_group?: TVShowGroup;
   library_item?: CinemaLibraryItem;
 }
@@ -520,6 +577,7 @@ export interface CinemaLibraryItem {
   audio_codec?: string;
   audio_channels?: number;
   watch_progress?: WatchProgress | null;
+  viewer_statuses?: ViewerStatusBadge[];
   added_at: string;
 }
 
@@ -543,6 +601,7 @@ export interface TVShowGroup {
   cast?: CastMember[];
   similar?: DiscoverItem[];
   watch_progress?: WatchProgress | null;
+  viewer_statuses?: ViewerStatusBadge[];
   episode_count: number;
   latest_added: string;
   seasons: TVSeasonGroup[];

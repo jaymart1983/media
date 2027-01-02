@@ -3,21 +3,25 @@
   import DownloadAndPlayOverlay from '$lib/components/DownloadAndPlayOverlay.svelte';
   import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
   import NZBReleasePicker from '$lib/components/NZBReleasePicker.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import {
     discoverCache,
     formatBytes,
-    formatDuration,
-    getPlaybackButtonState,
+    formatPlayTimePill,
+    formatViewerStatusPill,
     localStatusMeta,
     mediaStore,
     tmdbImageUrl,
+    viewerInitials,
     type CastMember,
     type DiscoverItem,
+    type HouseholdViewer,
     type InteractiveRelease,
     type PreviewCandidate,
     type TitleDetails,
     type TrailerStreamMeta,
     type TVShowGroup,
+    type ViewerStatusBadge,
     type WatchProgress,
     type WatchProviderBadge
   } from '$lib/media.svelte';
@@ -40,6 +44,7 @@
     duration_sec?: number;
     size_bytes?: number;
     watch_progress?: WatchProgress | null;
+    viewer_statuses?: ViewerStatusBadge[];
   }
 
   interface TVSeasonMonitorView {
@@ -62,6 +67,7 @@
   let {
     candidate,
     tvToken = '',
+    viewers = [],
     initialOpenNzbPicker = false,
     onClose,
     onPlayItem,
@@ -72,6 +78,7 @@
   }: {
     candidate: PreviewCandidate;
     tvToken?: string;
+    viewers?: HouseholdViewer[];
     initialOpenNzbPicker?: boolean;
     onClose: () => void;
     onPlayItem: (libraryItemId: string, startFromZero?: boolean) => void;
@@ -95,10 +102,14 @@
   let selectedSeasonNum = $state<number | null>(null);
   let selectedEpisodeNum = $state<number | null>(null);
 
-  // Unified Eyeball popup (Save for Later | Monitor | Both) for Show, Season, Episode & Movie
+  // Unified Eyeball popup (Save for Later | Monitor | Both) + Mark Watched popover
   let savedForLater = $state(false);
   let movieMonitored = $state(false);
   let eyePopupOpen = $state(false);
+  let watchedPopupOpen = $state(false);
+  let watchedBusy = $state(false);
+  let liveViewerStatuses = $state<ViewerStatusBadge[] | null>(null);
+  let fetchedViewers = $state<HouseholdViewer[]>([]);
 
   // Trashcan Delete (Re-download vs Un-monitor) & Hide Non-Library Item state
   let deleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
@@ -276,6 +287,8 @@
 
   function drillToShow() {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     drillLevel = 'show';
     selectedSeasonNum = null;
     selectedEpisodeNum = null;
@@ -284,6 +297,8 @@
 
   function drillToSeason(seasonNum: number) {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     selectedSeasonNum = seasonNum;
     selectedEpisodeNum = null;
     drillLevel = 'season';
@@ -295,6 +310,8 @@
 
   function drillToEpisode(seasonNum: number, episodeNum: number) {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     selectedSeasonNum = seasonNum;
     selectedEpisodeNum = episodeNum;
     drillLevel = 'episode';
@@ -787,7 +804,92 @@
           candidate.library_item?.duration_sec ||
           (details?.runtime_minutes ? details.runtime_minutes * 60 : 0)
   );
-  const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
+  const totalPlayTimePill = $derived(formatPlayTimePill(effectiveDurationSec));
+
+  const effectiveViewers = $derived(viewers.length > 0 ? viewers : fetchedViewers);
+
+  const effectiveViewerStatuses = $derived.by<ViewerStatusBadge[]>(() => {
+    if (liveViewerStatuses !== null) return liveViewerStatuses;
+    if (isTV && drillLevel === 'episode' && selectedEpisode?.viewer_statuses) {
+      return selectedEpisode.viewer_statuses;
+    }
+    return (
+      candidate.viewer_statuses ||
+      candidate.library_item?.viewer_statuses ||
+      candidate.show_group?.viewer_statuses ||
+      []
+    );
+  });
+
+  const canToggleWatchedHere = $derived.by(() => {
+    if (effectiveViewers.length === 0) return false;
+    if (localPlayableId) return true;
+    if (isTV && drillLevel === 'season' && selectedSeason && selectedSeason.owned_count > 0 && (details?.tmdb_id || candidate.tmdb_id) > 0) {
+      return true;
+    }
+    return false;
+  });
+
+  function isViewerWatchedHere(viewerId: string): boolean {
+    if (isTV && drillLevel === 'season' && selectedSeason) {
+      const ownedEps = selectedSeason.episodes.filter((e) => e.owned);
+      if (ownedEps.length === 0) return false;
+      return ownedEps.every((e) => e.viewer_statuses?.some((s) => s.viewer_id === viewerId && s.watched));
+    }
+    return effectiveViewerStatuses.some((s) => s.viewer_id === viewerId && s.watched);
+  }
+
+  async function toggleWatchedForViewer(viewer: HouseholdViewer) {
+    if (watchedBusy) return;
+    const nextWatched = !isViewerWatchedHere(viewer.id);
+    watchedBusy = true;
+    feedback = null;
+    try {
+      if (localPlayableId) {
+        const res = await reqJSON<{ viewer_statuses?: ViewerStatusBadge[] }>(
+          `/api/watch-progress/${encodeURIComponent(localPlayableId)}/watched`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              viewer_id: viewer.id,
+              watched: nextWatched,
+              duration_sec: Math.floor(effectiveDurationSec || 0)
+            })
+          }
+        );
+        if (res.viewer_statuses) {
+          liveViewerStatuses = res.viewer_statuses;
+        }
+        if (isTV) {
+          discoverCache.clear();
+          void loadTVSeasonsAndMonitor(candidate);
+        }
+      } else if (isTV && drillLevel === 'season' && selectedSeason) {
+        const tmdbID = details?.tmdb_id || candidate.tmdb_id;
+        if (tmdbID > 0) {
+          await reqJSON(`/api/watch-progress/tv/${tmdbID}/watched`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              viewer_id: viewer.id,
+              season_number: selectedSeason.season_number,
+              watched: nextWatched
+            })
+          });
+          discoverCache.clear();
+          void loadTVSeasonsAndMonitor(candidate);
+        }
+      }
+      feedback = {
+        tone: 'ok',
+        text: `${viewer.name}: ${nextWatched ? 'Watched' : 'Unwatched'}`
+      };
+      onLibraryChanged?.();
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Unable to update watched status' };
+    } finally {
+      watchedBusy = false;
+    }
+  }
 
   const isOwnedNonLibraryCheck = $derived.by(() => {
     if (localPlayableId) return true;
@@ -857,15 +959,29 @@
 
   $effect(() => {
     const id = localPlayableId;
+    if (viewers.length === 0 && fetchedViewers.length === 0) {
+      void reqJSON<{ viewers?: HouseholdViewer[] }>('/api/viewers')
+        .then((res) => {
+          fetchedViewers = res.viewers || [];
+        })
+        .catch(() => {});
+    }
     if (!id) {
       liveProgress = null;
+      liveViewerStatuses = null;
       return;
     }
     const fetchProgress = async () => {
       try {
-        const res = await reqJSON<{ progress?: WatchProgress[] }>('/api/watch-progress');
-        const hit = (res.progress || []).find((p) => p.library_item_id === id) || null;
-        if (id === localPlayableId && hit) liveProgress = hit;
+        const [pRes, vRes] = await Promise.all([
+          reqJSON<{ progress?: WatchProgress[] }>('/api/watch-progress'),
+          reqJSON<{ viewer_statuses?: ViewerStatusBadge[] }>(`/api/watch-progress/${encodeURIComponent(id)}/viewers`)
+        ]);
+        const hit = (pRes.progress || []).find((p) => p.library_item_id === id) || null;
+        if (id === localPlayableId) {
+          if (hit) liveProgress = hit;
+          liveViewerStatuses = vRes.viewer_statuses || [];
+        }
       } catch {
         // non-fatal
       }
@@ -900,7 +1016,9 @@
     if (theaterTarget) return;
     if (e.key === 'Escape') {
       e.preventDefault();
-      if (eyePopupOpen) {
+      if (watchedPopupOpen) {
+        watchedPopupOpen = false;
+      } else if (eyePopupOpen) {
         eyePopupOpen = false;
       } else if (drillLevel === 'episode' && selectedSeasonNum !== null) {
         drillToSeason(selectedSeasonNum);
@@ -1070,31 +1188,18 @@
             {#if localPlayableId}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary icon-combo-btn"
-                aria-label={playbackState.label}
-                title={playbackState.label}
+                class="mwap-btn mwap-btn-primary icon-combo-btn modal-play-btn"
+                aria-label="Play"
+                title="Play"
                 data-tv-focusable
-                onclick={() => onPlayItem(localPlayableId, playbackState.startFromZero)}
+                onclick={() => onPlayItem(localPlayableId, false)}
               >
-                {#if playbackState.mode === 'resume'}
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <polygon points="6 4 20 12 6 20 6 4" />
-                  </svg>
-                  <span>Resume</span>
-                  <span class="icon-pipe" aria-hidden="true">|</span>
-                  <span style="font-variant-numeric:tabular-nums;">{playbackState.resumeTimestamp}</span>
-                {:else if playbackState.mode === 'watch_again'}
-                  <span>↺ Watch Again</span>
-                {:else}
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <polygon points="6 4 20 12 6 20 6 4" />
-                  </svg>
-                {/if}
+                <span>PLAY</span>
               </button>
             {:else if integratedStreamProvider}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary icon-combo-btn"
+                class="mwap-btn mwap-btn-primary icon-combo-btn modal-play-btn"
                 aria-label={`Play on ${integratedStreamProvider.name}`}
                 title={`Play on ${integratedStreamProvider.name}`}
                 data-tv-focusable
@@ -1107,23 +1212,19 @@
                     class="btn-provider-icon"
                   />
                 {/if}
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <polygon points="6 4 20 12 6 20 6 4" />
-                </svg>
+                <span>PLAY</span>
               </button>
             {:else if nzbQualifiedCount > 0 && candidate.tmdb_id > 0}
               <button
                 type="button"
-                class="mwap-btn mwap-btn-primary icon-combo-btn"
-                aria-label="Download & Play"
-                title="Download & Play"
+                class="mwap-btn mwap-btn-primary icon-combo-btn modal-play-btn"
+                aria-label="Play & Download"
+                title="Play & Download"
                 disabled={actionBusy}
                 data-tv-focusable
                 onclick={() => void startDownloadAndPlay()}
               >
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <polygon points="6 4 20 12 6 20 6 4" />
-                </svg>
+                <span>PLAY</span>
                 <span class="icon-pipe" aria-hidden="true">|</span>
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -1222,6 +1323,27 @@
             </button>
           {/if}
 
+          <!-- Mark Watched / Unwatched toggle on owned Movies, Episodes & Seasons -->
+          {#if canToggleWatchedHere}
+            <button
+              type="button"
+              class="icon-action-btn"
+              class:eye-active={effectiveViewerStatuses.some((s) => s.watched)}
+              aria-label="Mark Watched / Unwatched"
+              title="Mark Watched / Unwatched"
+              disabled={watchedBusy}
+              data-tv-focusable
+              onclick={() => {
+                eyePopupOpen = false;
+                watchedPopupOpen = !watchedPopupOpen;
+              }}
+            >
+              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="20 6 9 17 4 12" />
+              </svg>
+            </button>
+          {/if}
+
           <!-- Trashcan Delete (Re-download / Un-monitor) button on every downloaded Movie or Episode -->
           {#if localPlayableId}
             <button
@@ -1249,6 +1371,27 @@
           {/if}
         </div>
       </div>
+
+      <!-- Mark Watched / Unwatched Popover -->
+      {#if watchedPopupOpen && canToggleWatchedHere}
+        <div class="watchlist-popover" role="menu" aria-label="Mark watched by profile">
+          {#each effectiveViewers as v (v.id)}
+            {@const w = isViewerWatchedHere(v.id)}
+            <button
+              type="button"
+              class="mwap-btn modal-watched-opt"
+              class:is-watched={w}
+              style="--vs-color:{v.avatar_color || '#7c3aed'};"
+              disabled={watchedBusy}
+              onclick={() => void toggleWatchedForViewer(v)}
+            >
+              <span class="modal-watched-dot" style="background:{v.avatar_color || '#7c3aed'};"></span>
+              <span>{viewerInitials(v.name)} · {v.name}</span>
+              <span>{w ? '✓' : '○'}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       <!-- Unified Eyeball Popover: Bookmark (Save for Later) | Download (Monitor) | Bookmark | Download (Both) -->
       {#if eyePopupOpen}
@@ -1333,7 +1476,7 @@
             <span class="status-pill ok">5.1</span>
           {/if}
           {#if selectedEpisode.owned && selectedEpisode.duration_sec}
-            <span class="status-pill muted">{formatDuration(selectedEpisode.duration_sec)}</span>
+            <span class="status-pill muted">{formatPlayTimePill(selectedEpisode.duration_sec)}</span>
           {/if}
           {#if selectedEpisode.owned && selectedEpisode.size_bytes}
             <span class="status-pill muted">{formatBytes(selectedEpisode.size_bytes)}</span>
@@ -1365,7 +1508,9 @@
           {#if (details?.vote_average || candidate.vote_average || 0) > 0}
             <span class="status-pill warn">★ {(details?.vote_average || candidate.vote_average || 0).toFixed(1)}</span>
           {/if}
-          {#if details?.runtime_minutes}<span class="status-pill muted">{details.runtime_minutes} min</span>{/if}
+          {#if !isTV && totalPlayTimePill}
+            <span class="status-pill muted">{totalPlayTimePill}</span>
+          {/if}
           {#if isTV && tvSeasons.length > 0}
             {@const showIncompleteRed = tvSummary.missing > 0 && nzbQualifiedCount > 0}
             <span class="status-pill info">
@@ -1429,6 +1574,18 @@
             <span class="status-pill info">{g.name}</span>
           {/each}
         {/if}
+
+        <!-- Per-Profile 2-Initial Watched / Resume Pills -->
+        {#each effectiveViewerStatuses as vs (vs.viewer_id)}
+          <span
+            class="status-pill viewer-status-pill"
+            class:vs-watched={vs.watched}
+            style="--vs-color:{vs.color || '#7c3aed'};"
+            title={`${vs.name}: ${vs.watched ? 'Watched' : formatViewerStatusPill(vs)}`}
+          >
+            {formatViewerStatusPill(vs)}
+          </span>
+        {/each}
       </div>
 
       {#if feedback}
@@ -1579,6 +1736,12 @@
                       {#if ep.owned && ep.hdr}<span class="status-pill warn">HDR</span>{/if}
                       {#if ep.owned && ep.audio_channels && ep.audio_channels >= 6}
                         <span class="status-pill ok">5.1</span>
+                      {/if}
+                      {#if ep.duration_sec}
+                        <span class="status-pill muted">{formatPlayTimePill(ep.duration_sec)}</span>
+                      {/if}
+                      {#if ep.viewer_statuses && ep.viewer_statuses.length > 0}
+                        <ViewerStatusDots statuses={ep.viewer_statuses} position="inline" />
                       {/if}
                     </div>
                   </div>
@@ -2321,5 +2484,45 @@
     outline: none;
     background: #dc2626;
     color: #ffffff;
+  }
+
+  .modal-play-btn {
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    padding-left: 0.95rem;
+    padding-right: 0.95rem;
+  }
+
+  .viewer-status-pill {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 22%, rgba(15, 23, 42, 0.9));
+    border: 1px solid color-mix(in srgb, var(--vs-color, #7c3aed) 70%, transparent);
+    color: #f8fafc;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .viewer-status-pill.vs-watched {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 34%, rgba(15, 23, 42, 0.85));
+  }
+
+  .modal-watched-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.34rem 0.65rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .modal-watched-opt.is-watched {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 36%, #141927);
+    border-color: var(--vs-color, #7c3aed);
+  }
+
+  .modal-watched-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
   }
 </style>

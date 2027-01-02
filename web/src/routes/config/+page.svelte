@@ -75,7 +75,31 @@
           name: v.name,
           avatar_color: v.avatar_color,
           max_rating: nextRating,
-          sort_order: v.sort_order
+          sort_order: v.sort_order,
+          member_viewer_ids: v.member_viewer_ids || []
+        })
+      });
+      await loadViewers();
+    } finally {
+      viewerBusy = false;
+    }
+  }
+
+  async function toggleViewerGroupMember(group: HouseholdViewer, memberId: string) {
+    if (viewerBusy || group.id === memberId) return;
+    viewerBusy = true;
+    const cur = new Set(group.member_viewer_ids || []);
+    if (cur.has(memberId)) cur.delete(memberId);
+    else cur.add(memberId);
+    try {
+      await apiFetch(`/api/viewers/${encodeURIComponent(group.id)}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: group.name,
+          avatar_color: group.avatar_color,
+          max_rating: group.max_rating || '',
+          sort_order: group.sort_order,
+          member_viewer_ids: Array.from(cur)
         })
       });
       await loadViewers();
@@ -436,44 +460,68 @@
 
         <div style="display:flex;flex-direction:column;gap:0.45rem;">
           {#each viewers as v (v.id)}
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;padding:0.45rem 0.65rem;border:0;background:color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);border-radius:10px;flex-wrap:wrap;">
-              <div style="display:flex;align-items:center;gap:0.55rem;">
-                <span style="width:28px;height:28px;border-radius:999px;background:{v.avatar_color || '#7c3aed'};color:#fff;display:grid;place-items:center;font-weight:700;font-size:0.82rem;">
-                  {v.name.slice(0, 1).toUpperCase()}
-                </span>
-                <strong>{v.name}</strong>
-                {#if v.watch_count}
-                  <span class="status-pill muted">{v.watch_count} watched</span>
-                {/if}
+            <div style="display:flex;flex-direction:column;gap:0.45rem;padding:0.55rem 0.7rem;border:0;background:color-mix(in srgb, var(--surface-2, var(--surface)) 75%, transparent);border-radius:10px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:0.6rem;flex-wrap:wrap;">
+                <div style="display:flex;align-items:center;gap:0.55rem;">
+                  <span style="width:28px;height:28px;border-radius:999px;background:{v.avatar_color || '#7c3aed'};color:#fff;display:grid;place-items:center;font-weight:700;font-size:0.78rem;">
+                    {v.name.slice(0, 2).toUpperCase()}
+                  </span>
+                  <strong>{v.name}</strong>
+                  {#if v.member_viewer_ids && v.member_viewer_ids.length > 0}
+                    <span class="status-pill info">Group ({v.member_viewer_ids.length})</span>
+                  {/if}
+                  {#if v.watch_count}
+                    <span class="status-pill muted">{v.watch_count} watched</span>
+                  {/if}
+                </div>
+                <div style="display:flex;align-items:center;gap:0.45rem;">
+                  {#if isAdmin}
+                    <select
+                      class="mwap-input"
+                      aria-label={`Max rating for ${v.name}`}
+                      style="width:auto;min-height:32px;padding:0.2rem 0.5rem;font-size:0.8rem;"
+                      value={v.max_rating || ''}
+                      disabled={viewerBusy}
+                      onchange={(e) => void updateViewerRating(v, (e.currentTarget as HTMLSelectElement).value)}
+                    >
+                      <option value="">All Ratings</option>
+                      <option value="PG-13">Max PG-13</option>
+                      <option value="PG">Max PG</option>
+                      <option value="G">Max G</option>
+                    </select>
+                    <button
+                      type="button"
+                      class="mwap-btn"
+                      style="padding:0.22rem 0.55rem;font-size:0.78rem;"
+                      disabled={viewerBusy || viewers.length <= 1}
+                      onclick={() => void removeViewer(v.id)}
+                    >
+                      ✕
+                    </button>
+                  {:else if v.max_rating}
+                    <span class="status-pill info">Max {v.max_rating}</span>
+                  {/if}
+                </div>
               </div>
-              <div style="display:flex;align-items:center;gap:0.45rem;">
-                {#if isAdmin}
-                  <select
-                    class="mwap-input"
-                    aria-label={`Max rating for ${v.name}`}
-                    style="width:auto;min-height:32px;padding:0.2rem 0.5rem;font-size:0.8rem;"
-                    value={v.max_rating || ''}
-                    disabled={viewerBusy}
-                    onchange={(e) => void updateViewerRating(v, (e.currentTarget as HTMLSelectElement).value)}
-                  >
-                    <option value="">All Ratings</option>
-                    <option value="PG-13">Max PG-13</option>
-                    <option value="PG">Max PG</option>
-                    <option value="G">Max G</option>
-                  </select>
-                  <button
-                    type="button"
-                    class="mwap-btn"
-                    style="padding:0.22rem 0.55rem;font-size:0.78rem;"
-                    disabled={viewerBusy || viewers.length <= 1}
-                    onclick={() => void removeViewer(v.id)}
-                  >
-                    ✕
-                  </button>
-                {:else if v.max_rating}
-                  <span class="status-pill info">Max {v.max_rating}</span>
-                {/if}
-              </div>
+
+              {#if isAdmin && viewers.length > 1}
+                <div style="display:flex;align-items:center;gap:0.35rem;flex-wrap:wrap;padding-left:2.25rem;">
+                  <span style="font-size:0.74rem;color:var(--text-muted);">Group members:</span>
+                  {#each viewers.filter((o) => o.id !== v.id) as member (member.id)}
+                    {@const included = Boolean(v.member_viewer_ids?.includes(member.id))}
+                    <button
+                      type="button"
+                      class="chip-btn"
+                      class:active={included}
+                      style="padding:0.14rem 0.5rem;font-size:0.74rem;min-height:24px;"
+                      disabled={viewerBusy}
+                      onclick={() => void toggleViewerGroupMember(v, member.id)}
+                    >
+                      {included ? '✓ ' : ''}{member.name}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {/each}
         </div>

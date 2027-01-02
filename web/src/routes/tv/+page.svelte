@@ -3,11 +3,14 @@
   import CinemaPlayer from '$lib/components/CinemaPlayer.svelte';
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
+  import SmartPlayMenu from '$lib/components/SmartPlayMenu.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import WhosWatchingModal from '$lib/components/WhosWatchingModal.svelte';
   import {
     cachedImg,
     CINEMA_THEMES,
     discoverCache,
+    matchesViewerFilter,
     mediaStore,
     tmdbImageUrl,
     type CastMember,
@@ -29,6 +32,7 @@
     type StreamingLaunchTarget,
     type StreamingProvider,
     type TVShowGroup,
+    type ViewerStatusBadge,
     type WatchlistItem,
     type WatchProgress
   } from '$lib/media.svelte';
@@ -154,6 +158,14 @@
     | { kind: 'play'; itemId: string; fromZero: boolean; cand: PreviewCandidate | null }
     | { kind: 'stream'; target: StreamingLaunchTarget; cand: PreviewCandidate | null }
   >(null);
+  let smartPlayReq = $state<{
+    itemId: string;
+    title: string;
+    statuses: ViewerStatusBadge[];
+    cand: PreviewCandidate | null;
+  } | null>(null);
+  let playingViewerId = $state('');
+  let playResumeSec = $state<number | null>(null);
 
   let tvToken = $state('');
   let paired = $state(false);
@@ -267,11 +279,22 @@
   let tvStatusFilter = $state<'all' | 'in_progress'>('all');
   let tvSortBy = $state<'recent' | 'title' | 'rating' | 'release_date'>('recent');
   let tvGenreFilter = $state('');
+  let movieViewerFilter = $state('');
+  let movieUnwatchedOnly = $state(false);
+  let tvViewerFilter = $state('');
+  let tvUnwatchedOnly = $state(false);
   let libGenreModalOpen = $state(false);
   let libSortModalOpen = $state(false);
+  let libViewerModalOpen = $state(false);
+
+  const selectedMovieViewer = $derived(householdViewers.find((v) => v.id === movieViewerFilter) || null);
+  const selectedTVViewer = $derived(householdViewers.find((v) => v.id === tvViewerFilter) || null);
 
   const filteredMovies = $derived.by(() => {
     let list = movies;
+    if (movieUnwatchedOnly) {
+      list = list.filter((m) => matchesViewerFilter(m.viewer_statuses, movieViewerFilter, true));
+    }
     if (movieGenreFilter) {
       const gLow = movieGenreFilter.toLowerCase();
       list = list.filter((m) => (m.genres || []).some((g) => g.toLowerCase() === gLow));
@@ -289,6 +312,9 @@
 
   const filteredShows = $derived.by(() => {
     let list = shows;
+    if (tvUnwatchedOnly) {
+      list = list.filter((sh) => matchesViewerFilter(sh.viewer_statuses, tvViewerFilter, true));
+    }
     if (tvStatusFilter === 'in_progress') {
       list = list.filter((sh) => Boolean(sh.watch_progress && !sh.watch_progress.completed && sh.watch_progress.position_sec >= 30));
     }
@@ -1191,6 +1217,7 @@
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
       watch_progress: m.watch_progress || null,
+      viewer_statuses: m.viewer_statuses || [],
       library_item: m
     };
   }
@@ -1213,6 +1240,7 @@
       similar: sh.similar,
       local_status: 'in_library',
       watch_progress: sh.watch_progress || null,
+      viewer_statuses: sh.viewer_statuses || [],
       season_count: sh.seasons.length,
       episode_count: sh.episode_count,
       show_group: sh
@@ -1245,6 +1273,7 @@
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
       watch_progress: cw.progress,
+      viewer_statuses: m.viewer_statuses || [],
       library_item: m
     };
   }
@@ -1333,12 +1362,33 @@
   }
 
   function requestPlayWithViewerPrompt(itemId: string, fromZero = false, cand: PreviewCandidate | null = null) {
+    const resolvedCand = cand || expandedItem || focusedItem;
     if (householdViewers.length > 0) {
-      whoPrompt = { kind: 'play', itemId, fromZero, cand: cand || expandedItem || focusedItem };
+      smartPlayReq = {
+        itemId,
+        title: resolvedCand?.title || '',
+        statuses: resolvedCand?.viewer_statuses || [],
+        cand: resolvedCand
+      };
       return;
     }
+    playingViewerId = '';
+    playResumeSec = null;
     playStartFromZero = fromZero;
     playingItemId = itemId;
+  }
+
+  function handleSmartPlaySelected(choice: { viewer: HouseholdViewer | null; resumeSec: number; startFromZero: boolean }) {
+    const req = smartPlayReq;
+    smartPlayReq = null;
+    if (!req) return;
+    if (choice.viewer) {
+      recordTVWatchEvent(choice.viewer, 'local', req.itemId, req.cand, req.title);
+    }
+    playingViewerId = choice.viewer?.id || '';
+    playResumeSec = choice.startFromZero ? 0 : choice.resumeSec > 0 ? choice.resumeSec : null;
+    playStartFromZero = choice.startFromZero;
+    playingItemId = req.itemId;
   }
 
   function requestStreamWithViewerPrompt(target: StreamingLaunchTarget) {
@@ -2514,12 +2564,21 @@
       closeQuickMenu();
       return 'handled';
     }
+    if (smartPlayReq) {
+      smartPlayReq = null;
+      return 'handled';
+    }
     if (whoPrompt) {
       whoPrompt = null;
       return 'handled';
     }
     if (allAppsOpen) {
       closeAllAppsModal();
+      return 'handled';
+    }
+    if (libViewerModalOpen) {
+      libViewerModalOpen = false;
+      queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-viewer-btn]')?.focus());
       return 'handled';
     }
     if (libGenreModalOpen) {
@@ -2616,7 +2675,7 @@
 
   // 100% Deterministic Zone-Aware 10-foot D-pad Navigation
   function handleTVKeydown(e: KeyboardEvent) {
-    if (playingItemId || whoPrompt) return;
+    if (playingItemId || whoPrompt || smartPlayReq) return;
 
     const activeEl = document.activeElement as HTMLElement | null;
     if (activeEl && activeEl.tagName === 'INPUT') {
@@ -2709,6 +2768,7 @@
       document.querySelector('.theater-overlay') ||
       document.querySelector('.tv-inline-dropdown') ||
       document.querySelector('.tv-all-apps-modal') ||
+      document.querySelector('.tv-lib-viewer-modal') ||
       document.querySelector('.tv-lib-genre-modal') ||
       document.querySelector('.tv-lib-sort-modal') ||
       document.querySelector('.tv-more-genres-modal') ||
@@ -3666,21 +3726,59 @@
         <button
           type="button"
           class="tv-sub-btn"
-          class:active={!movieGenreFilter && !activeMovieSection && movieSortBy === 'recent'}
+          class:active={!movieGenreFilter && !activeMovieSection && movieSortBy === 'recent' && !movieViewerFilter && !movieUnwatchedOnly}
           data-tv-focusable
           data-tv-subbar
           onclick={() => {
             activeMovieSection = null;
             movieGenreFilter = '';
             movieSortBy = 'recent';
+            movieViewerFilter = '';
+            movieUnwatchedOnly = false;
             movieAnchorRow = 0;
             leftScrollEl?.scrollTo({ top: 0 });
           }}
         >
-          All ({movies.length})
+          All ({filteredMovies.length})
         </button>
 
         <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        {#if householdViewers.length > 0}
+          <button
+            type="button"
+            class="tv-sub-btn tv-sub-dropdown"
+            class:active={Boolean(movieViewerFilter)}
+            data-tv-focusable
+            data-tv-subbar
+            data-tv-lib-viewer-btn
+            onclick={() => {
+              libViewerModalOpen = true;
+              queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-viewer-modal [data-tv-focusable]')?.focus());
+            }}
+          >
+            <span>{selectedMovieViewer ? selectedMovieViewer.name : 'All Viewers'}</span>
+            {@render chevronDown(libViewerModalOpen)}
+          </button>
+
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={movieUnwatchedOnly}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              activeMovieSection = null;
+              movieUnwatchedOnly = !movieUnwatchedOnly;
+              movieAnchorRow = 0;
+              leftScrollEl?.scrollTo({ top: 0 });
+            }}
+          >
+            Unwatched
+          </button>
+
+          <span class="tv-subbar-sep" aria-hidden="true"></span>
+        {/if}
 
         <button
           type="button"
@@ -3732,12 +3830,17 @@
           <button
             type="button"
             class="tv-sub-btn"
-            class:active={tvStatusFilter === 'all'}
+            class:active={tvStatusFilter === 'all' && !tvViewerFilter && !tvUnwatchedOnly}
             data-tv-focusable
             data-tv-subbar
-            onclick={() => { tvStatusFilter = 'all'; leftScrollEl?.scrollTo({ top: 0 }); }}
+            onclick={() => {
+              tvStatusFilter = 'all';
+              tvViewerFilter = '';
+              tvUnwatchedOnly = false;
+              leftScrollEl?.scrollTo({ top: 0 });
+            }}
           >
-            All ({shows.length})
+            All ({filteredShows.length})
           </button>
           <button
             type="button"
@@ -3752,6 +3855,40 @@
         </div>
 
         <span class="tv-subbar-sep" aria-hidden="true"></span>
+
+        {#if householdViewers.length > 0}
+          <button
+            type="button"
+            class="tv-sub-btn tv-sub-dropdown"
+            class:active={Boolean(tvViewerFilter)}
+            data-tv-focusable
+            data-tv-subbar
+            data-tv-lib-viewer-btn
+            onclick={() => {
+              libViewerModalOpen = true;
+              queueMicrotask(() => document.querySelector<HTMLElement>('.tv-lib-viewer-modal [data-tv-focusable]')?.focus());
+            }}
+          >
+            <span>{selectedTVViewer ? selectedTVViewer.name : 'All Viewers'}</span>
+            {@render chevronDown(libViewerModalOpen)}
+          </button>
+
+          <button
+            type="button"
+            class="tv-sub-btn"
+            class:active={tvUnwatchedOnly}
+            data-tv-focusable
+            data-tv-subbar
+            onclick={() => {
+              tvUnwatchedOnly = !tvUnwatchedOnly;
+              leftScrollEl?.scrollTo({ top: 0 });
+            }}
+          >
+            Unwatched
+          </button>
+
+          <span class="tv-subbar-sep" aria-hidden="true"></span>
+        {/if}
 
         <button
           type="button"
@@ -4339,6 +4476,7 @@
                         <div class="tv-progress-bar">
                           <div style="width:{pct}%;"></div>
                         </div>
+                        <ViewerStatusDots statuses={item.viewer_statuses} />
                       </div>
                     </button>
                   {/each}
@@ -4451,6 +4589,7 @@
                             <div style="width:{pct}%;"></div>
                           </div>
                         {/if}
+                        <ViewerStatusDots statuses={cand.viewer_statuses || item.viewer_statuses} />
                       </div>
                     </button>
                   {/each}
@@ -4489,7 +4628,7 @@
               {/if}
             </section>
           {:else if activeTab === 'tv'}
-            {#if tvStatusFilter === 'all' && !tvGenreFilter && tvSortBy === 'recent'}
+            {#if tvStatusFilter === 'all' && !tvGenreFilter && tvSortBy === 'recent' && !tvUnwatchedOnly}
               {#if popularLibraryShows.length > 0}
                 <section class="tv-section">
                   <h2>Trending &amp; Popular TV</h2>
@@ -4511,6 +4650,7 @@
                           {:else}
                             <div class="tv-poster-fallback">{sh.title}</div>
                           {/if}
+                          <ViewerStatusDots statuses={sh.viewer_statuses} filterViewerId={tvViewerFilter} />
                         </div>
                       </button>
                     {/each}
@@ -4538,6 +4678,7 @@
                         {:else}
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
+                        <ViewerStatusDots statuses={sh.viewer_statuses} filterViewerId={tvViewerFilter} />
                       </div>
                     </button>
                   {/each}
@@ -4563,6 +4704,7 @@
                         {:else}
                           <div class="tv-poster-fallback">{sh.title}</div>
                         {/if}
+                        <ViewerStatusDots statuses={sh.viewer_statuses} filterViewerId={tvViewerFilter} />
                       </div>
                     </button>
                   {/each}
@@ -4613,6 +4755,7 @@
                           {:else}
                             <div class="tv-poster-fallback">{m.title}</div>
                           {/if}
+                          <ViewerStatusDots statuses={m.viewer_statuses} filterViewerId={movieViewerFilter} />
                         </div>
                       </button>
                     {/each}
@@ -4672,12 +4815,13 @@
                         {:else}
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
+                        <ViewerStatusDots statuses={m.viewer_statuses} filterViewerId={movieViewerFilter} />
                       </div>
                     </button>
                   {/each}
                 </div>
               </section>
-            {:else if !movieGenreFilter && movieSortBy === 'recent'}
+            {:else if !movieGenreFilter && movieSortBy === 'recent' && !movieUnwatchedOnly}
               <!-- Sectioned Movies (mirrors Discover: Trending & Popular + Recently Added + Progressive Genre Sections) -->
               {#each movieBrowseSections as sec, secIdx (sec.id)}
                 <section class="tv-section">
@@ -4721,6 +4865,7 @@
                           {:else}
                             <div class="tv-poster-fallback">{m.title}</div>
                           {/if}
+                          <ViewerStatusDots statuses={m.viewer_statuses} filterViewerId={movieViewerFilter} />
                         </div>
                       </button>
                     {/each}
@@ -4756,6 +4901,7 @@
                         {:else}
                           <div class="tv-poster-fallback">{m.title}</div>
                         {/if}
+                        <ViewerStatusDots statuses={m.viewer_statuses} filterViewerId={movieViewerFilter} />
                       </div>
                     </button>
                   {/each}
@@ -5032,8 +5178,9 @@
             allowTrailerAutoPlay={effectiveTrailerAutoPlay}
             fillHeight={true}
             expanded={Boolean(expandedItem)}
-            paused={Boolean(playingItemId) || hidePreviewPane || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
+            paused={Boolean(playingItemId || smartPlayReq) || hidePreviewPane || Boolean(selectedKey && focusedItem && selectedKey !== focusedItem.key && !expandedItem)}
             {installedApps}
+            viewers={householdViewers}
             onLaunchStreamingApp={requestStreamWithViewerPrompt}
             onListChanged={() => void loadHomeAndLibrary()}
             onPlayItem={(id, fromZero = false) => {
@@ -5162,6 +5309,70 @@
             }}
           >
             {prov.name}
+          </button>
+        {/each}
+      </div>
+    </div>
+  </div>
+{/if}
+
+<!-- Library Movies/TV Viewer Filter Modal -->
+{#if libViewerModalOpen}
+  {@const curViewer = activeTab === 'tv' ? tvViewerFilter : movieViewerFilter}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="tv-overlay-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Filter by viewer"
+    tabindex={-1}
+    onclick={(e) => {
+      if (e.target === e.currentTarget) {
+        libViewerModalOpen = false;
+        queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-viewer-btn]')?.focus());
+      }
+    }}
+  >
+    <div class="tv-more-genres-modal tv-lib-viewer-modal">
+      <h2 style="margin:0;font-size:1.15rem;">Filter by Viewer</h2>
+      <div class="tv-dropdown-grid">
+        <button
+          type="button"
+          class="tv-chip"
+          class:active={!curViewer}
+          data-tv-focusable
+          onclick={() => {
+            if (activeTab === 'tv') tvViewerFilter = '';
+            else {
+              movieViewerFilter = '';
+              movieAnchorRow = 0;
+            }
+            libViewerModalOpen = false;
+            leftScrollEl?.scrollTo({ top: 0 });
+            queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-viewer-btn]')?.focus());
+          }}
+        >
+          All Viewers
+        </button>
+        {#each householdViewers as v (v.id)}
+          <button
+            type="button"
+            class="tv-chip"
+            class:active={curViewer === v.id}
+            data-tv-focusable
+            onclick={() => {
+              if (activeTab === 'tv') tvViewerFilter = v.id;
+              else {
+                movieViewerFilter = v.id;
+                movieAnchorRow = 0;
+              }
+              libViewerModalOpen = false;
+              leftScrollEl?.scrollTo({ top: 0 });
+              queueMicrotask(() => document.querySelector<HTMLElement>('[data-tv-lib-viewer-btn]')?.focus());
+            }}
+          >
+            <span class="tv-viewer-dot" style="background:{v.avatar_color || '#7c3aed'};"></span>
+            <span>{v.name}</span>
           </button>
         {/each}
       </div>
@@ -5759,7 +5970,7 @@
                 requestPlayWithViewerPrompt(ownedMovieId, false, c);
               }}
             >
-              ▶ Play
+              PLAY
             </button>
           {/if}
           <button
@@ -5871,21 +6082,38 @@
   />
 {/if}
 
+{#if smartPlayReq && householdViewers.length > 0}
+  <SmartPlayMenu
+    itemId={smartPlayReq.itemId}
+    title={smartPlayReq.title}
+    viewers={householdViewers}
+    statuses={smartPlayReq.statuses}
+    {tvToken}
+    onPlay={handleSmartPlaySelected}
+    onCancel={() => (smartPlayReq = null)}
+  />
+{/if}
+
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
     {tvToken}
+    viewerId={playingViewerId}
+    resumeSecOverride={playResumeSec}
     startFromZero={playStartFromZero}
     coverUrl={expandedItem?.backdrop_url || expandedItem?.poster_url || focusedItem?.backdrop_url || focusedItem?.poster_url || ''}
     titleHint={expandedItem?.title || focusedItem?.title || ''}
     onProgressSaved={(wp) => applyWatchProgressToState(wp)}
     onClose={() => {
       playStartFromZero = false;
+      playingViewerId = '';
+      playResumeSec = null;
       closeModalAndRestoreFocus();
       void loadHomeAndLibrary();
     }}
     onPlayNext={(nextId) => {
       playStartFromZero = false;
+      playResumeSec = null;
       playingItemId = nextId;
     }}
   />

@@ -569,9 +569,10 @@ type CinemaLibraryItem struct {
 	Height        int       `json:"height,omitempty"`
 	HDR           bool      `json:"hdr"`
 	AudioCodec    string    `json:"audio_codec,omitempty"`
-	AudioChannels int            `json:"audio_channels,omitempty"`
-	WatchProgress *WatchProgress `json:"watch_progress,omitempty"`
-	AddedAt       time.Time      `json:"added_at"`
+	AudioChannels  int                 `json:"audio_channels,omitempty"`
+	WatchProgress  *WatchProgress      `json:"watch_progress,omitempty"`
+	ViewerStatuses []ViewerStatusBadge `json:"viewer_statuses,omitempty"`
+	AddedAt        time.Time           `json:"added_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 }
 
@@ -590,8 +591,9 @@ type TVShowGroup struct {
 	Director      string          `json:"director,omitempty"`
 	Cast          []CastMember    `json:"cast,omitempty"`
 	Similar       []DiscoverItem  `json:"similar,omitempty"`
-	WatchProgress *WatchProgress  `json:"watch_progress,omitempty"`
-	EpisodeCount  int             `json:"episode_count"`
+	WatchProgress  *WatchProgress      `json:"watch_progress,omitempty"`
+	ViewerStatuses []ViewerStatusBadge `json:"viewer_statuses,omitempty"`
+	EpisodeCount   int                 `json:"episode_count"`
 	LatestAdded   time.Time       `json:"latest_added"`
 	Seasons       []TVSeasonGroup `json:"seasons"`
 }
@@ -785,14 +787,15 @@ type UserUIPrefs struct {
 // HouseholdViewer is an admin-managed viewer profile (e.g. Family, Adults, Emily, Jason, Hayden)
 // used by "Who's Watching?" and the "For You" recommendation tab.
 type HouseholdViewer struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	AvatarColor string    `json:"avatar_color"`
-	MaxRating   string    `json:"max_rating"`
-	SortOrder   int       `json:"sort_order"`
-	WatchCount  int       `json:"watch_count,omitempty"`
-	CreatedAt   time.Time `json:"created_at,omitempty"`
-	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	AvatarColor     string    `json:"avatar_color"`
+	MaxRating       string    `json:"max_rating"`
+	SortOrder       int       `json:"sort_order"`
+	MemberViewerIDs []string  `json:"member_viewer_ids"`
+	WatchCount      int       `json:"watch_count,omitempty"`
+	CreatedAt       time.Time `json:"created_at,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitempty"`
 }
 
 // ViewerWatchEvent records who watched what and when (day of week, hour of day, date)

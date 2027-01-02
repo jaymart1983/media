@@ -2,16 +2,19 @@
   import { apiFetch } from '@mwap/ui';
   import DownloadAndPlayOverlay from '$lib/components/DownloadAndPlayOverlay.svelte';
   import LibraryDeleteDialog from '$lib/components/LibraryDeleteDialog.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import {
     cachedImg,
     discoverCache,
-    formatDuration,
-    getPlaybackButtonState,
+    formatPlayTimePill,
+    formatViewerStatusPill,
     localStatusMeta,
     mediaStore,
     tmdbImageUrl,
+    viewerInitials,
     type CastMember,
     type DiscoverItem,
+    type HouseholdViewer,
     type InstalledStreamingApp,
     type PreviewCandidate,
     type StreamingLaunchTarget,
@@ -19,6 +22,7 @@
     type TrailerInfo,
     type TrailerStreamMeta,
     type TVShowGroup,
+    type ViewerStatusBadge,
     type WatchProgress,
     type WatchProviderBadge
   } from '$lib/media.svelte';
@@ -41,6 +45,7 @@
     duration_sec?: number;
     size_bytes?: number;
     watch_progress?: WatchProgress | null;
+    viewer_statuses?: ViewerStatusBadge[];
   }
 
   interface TVSeasonMonitorView {
@@ -69,6 +74,7 @@
     expanded = false,
     paused = false,
     installedApps = [],
+    viewers = [],
     onWatch,
     onMoreInfo,
     onPlayItem,
@@ -87,6 +93,7 @@
     expanded?: boolean;
     paused?: boolean;
     installedApps?: InstalledStreamingApp[];
+    viewers?: HouseholdViewer[];
     onWatch?: (it: PreviewCandidate, startFromZero?: boolean) => void;
     onMoreInfo?: (it: PreviewCandidate) => void;
     onDownload?: (it: PreviewCandidate) => void;
@@ -132,11 +139,15 @@
   let selectedEpisodeNum = $state<number | null>(null);
   let focusedEpisodeOverview = $state('');
 
-  // Unified Eyeball popup (Save for Later | Monitor | Both)
+  // Unified Eyeball popup (Save for Later | Monitor | Both) + Mark Watched popover
   let savedForLater = $state(false);
   let movieMonitored = $state(false);
   let eyePopupOpen = $state(false);
+  let watchedPopupOpen = $state(false);
+  let watchedBusy = $state(false);
   let liveProgress = $state<WatchProgress | null>(null);
+  let liveViewerStatuses = $state<ViewerStatusBadge[] | null>(null);
+  let fetchedViewers = $state<HouseholdViewer[]>([]);
   let deleteTarget = $state<{ id: string; title: string; mediaType: 'movie' | 'tv' } | null>(null);
   let epContextMenu = $state<{ ep: TVEpisodeMonitorView; returnEl: HTMLElement | null } | null>(null);
   let epHoldTimer: number | null = null;
@@ -636,7 +647,122 @@
     );
   });
 
-  const playbackState = $derived(getPlaybackButtonState(effectiveProgress, effectiveDurationSec));
+  const totalPlayTimePill = $derived(formatPlayTimePill(effectiveDurationSec));
+
+  const effectiveViewers = $derived(viewers.length > 0 ? viewers : fetchedViewers);
+
+  const effectiveViewerStatuses = $derived.by<ViewerStatusBadge[]>(() => {
+    if (liveViewerStatuses !== null) return liveViewerStatuses;
+    if (isTV && expanded && drillLevel === 'episode' && selectedEpisode?.viewer_statuses) {
+      return selectedEpisode.viewer_statuses;
+    }
+    return (
+      item?.viewer_statuses ||
+      item?.library_item?.viewer_statuses ||
+      showGroup?.viewer_statuses ||
+      []
+    );
+  });
+
+  const canToggleWatchedHere = $derived.by(() => {
+    if (!expanded || effectiveViewers.length === 0) return false;
+    if (activePlayableId) return true;
+    if (isTV && drillLevel === 'season' && selectedSeason && selectedSeason.owned_count > 0 && (details?.tmdb_id || item?.tmdb_id || 0) > 0) {
+      return true;
+    }
+    return false;
+  });
+
+  function isViewerWatchedHere(viewerId: string): boolean {
+    if (isTV && drillLevel === 'season' && selectedSeason) {
+      const ownedEps = selectedSeason.episodes.filter((e) => e.owned);
+      if (ownedEps.length === 0) return false;
+      return ownedEps.every((e) => e.viewer_statuses?.some((s) => s.viewer_id === viewerId && s.watched));
+    }
+    return effectiveViewerStatuses.some((s) => s.viewer_id === viewerId && s.watched);
+  }
+
+  async function refreshViewerStatuses(targetId?: string) {
+    const id = targetId || activePlayableId;
+    if (!id) {
+      liveViewerStatuses = null;
+      return;
+    }
+    try {
+      const res = await reqJSON<{ viewer_statuses?: ViewerStatusBadge[] }>(
+        `/api/watch-progress/${encodeURIComponent(id)}/viewers`
+      );
+      if (id === activePlayableId) {
+        liveViewerStatuses = res.viewer_statuses || [];
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  async function toggleWatchedForViewer(viewer: HouseholdViewer) {
+    if (watchedBusy) return;
+    const nextWatched = !isViewerWatchedHere(viewer.id);
+    watchedBusy = true;
+    feedback = null;
+    try {
+      if (activePlayableId) {
+        const res = await reqJSON<{ viewer_statuses?: ViewerStatusBadge[] }>(
+          `/api/watch-progress/${encodeURIComponent(activePlayableId)}/watched`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({
+              viewer_id: viewer.id,
+              watched: nextWatched,
+              duration_sec: Math.floor(effectiveDurationSec || 0)
+            })
+          }
+        );
+        if (res.viewer_statuses) {
+          liveViewerStatuses = res.viewer_statuses;
+        }
+        if (isTV && item) {
+          discoverCache.clear();
+          void loadTVSeasonsAndMonitor(item, item.key);
+        }
+      } else if (isTV && drillLevel === 'season' && selectedSeason) {
+        const tmdbID = details?.tmdb_id || item?.tmdb_id || 0;
+        if (tmdbID > 0) {
+          await reqJSON(`/api/watch-progress/tv/${tmdbID}/watched`, {
+            method: 'PUT',
+            body: JSON.stringify({
+              viewer_id: viewer.id,
+              season_number: selectedSeason.season_number,
+              watched: nextWatched
+            })
+          });
+          discoverCache.clear();
+          if (item) void loadTVSeasonsAndMonitor(item, item.key);
+        }
+      }
+      feedback = {
+        tone: 'ok',
+        text: `${viewer.name}: ${nextWatched ? 'Watched' : 'Unwatched'}`
+      };
+      onListChanged?.();
+    } catch (e) {
+      feedback = { tone: 'danger', text: e instanceof Error ? e.message : 'Unable to update watched status' };
+    } finally {
+      watchedBusy = false;
+    }
+  }
+
+  function toggleWatchedPopup() {
+    eyePopupOpen = false;
+    watchedPopupOpen = !watchedPopupOpen;
+    if (watchedPopupOpen && dark) {
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-watched-popup] [data-tv-focusable]')?.focus({
+          preventScroll: true
+        });
+      });
+    }
+  }
 
   export function handleBack(): boolean {
     if (deleteTarget) {
@@ -654,6 +780,13 @@
           document.querySelector<HTMLElement>('.tv-right-pane [data-tv-expanded-primary]') ||
           document.querySelector<HTMLElement>('.tv-right-pane [data-tv-focusable]');
         primary?.focus({ preventScroll: true });
+      });
+      return true;
+    }
+    if (watchedPopupOpen) {
+      watchedPopupOpen = false;
+      queueMicrotask(() => {
+        document.querySelector<HTMLElement>('.tv-right-pane [data-tv-watched-btn]')?.focus({ preventScroll: true });
       });
       return true;
     }
@@ -677,6 +810,8 @@
 
   function drillToShow() {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     focusedEpisodeOverview = '';
     drillLevel = 'show';
     selectedSeasonNum = null;
@@ -696,6 +831,8 @@
 
   function drillToSeason(seasonNum: number) {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     focusedEpisodeOverview = '';
     selectedSeasonNum = seasonNum;
     selectedEpisodeNum = null;
@@ -715,6 +852,8 @@
 
   function drillToEpisode(seasonNum: number, episodeNum: number) {
     eyePopupOpen = false;
+    watchedPopupOpen = false;
+    liveViewerStatuses = null;
     focusedEpisodeOverview = '';
     selectedSeasonNum = seasonNum;
     selectedEpisodeNum = episodeNum;
@@ -732,6 +871,7 @@
   }
 
   function toggleEyePopup() {
+    watchedPopupOpen = false;
     eyePopupOpen = !eyePopupOpen;
     if (eyePopupOpen && dark) {
       queueMicrotask(() => {
@@ -1439,7 +1579,9 @@
     savedForLater = false;
     movieMonitored = false;
     eyePopupOpen = false;
+    watchedPopupOpen = false;
     liveProgress = null;
+    liveViewerStatuses = null;
     nzbCount = null;
     lastNzbCheckTag = '';
     lastAutoFocusedPrimaryTag = '';
@@ -1523,12 +1665,21 @@
   $effect(() => {
     const id = activePlayableId;
     const isExp = expanded;
+    if (isExp && viewers.length === 0 && fetchedViewers.length === 0) {
+      void reqJSON<{ viewers?: HouseholdViewer[] }>('/api/viewers')
+        .then((res) => {
+          fetchedViewers = res.viewers || [];
+        })
+        .catch(() => {});
+    }
     if (!id) {
       liveProgress = null;
+      liveViewerStatuses = null;
       return;
     }
     if (isExp) {
       void refreshLiveWatchProgress(id);
+      void refreshViewerStatuses(id);
     }
     if (typeof window === 'undefined') return;
     const onVis = () => {
@@ -1551,7 +1702,10 @@
         liveProgress = wp;
       }
       window.setTimeout(() => {
-        if (id === activePlayableId) void refreshLiveWatchProgress(id);
+        if (id === activePlayableId) {
+          void refreshLiveWatchProgress(id);
+          void refreshViewerStatuses(id);
+        }
       }, 350);
     };
 
@@ -1715,8 +1869,8 @@
               {#if selectedEpisode.audio_channels && selectedEpisode.audio_channels >= 6}
                 <span class="status-pill ok">5.1</span>
               {/if}
-              {#if selectedEpisode.duration_sec}
-                <span class="status-pill muted">{formatDuration(selectedEpisode.duration_sec)}</span>
+              {#if totalPlayTimePill}
+                <span class="status-pill muted">{totalPlayTimePill}</span>
               {/if}
               {#if nzbCount && nzbCount > 0}
                 <span class="status-pill ok">{nzbCount} NZBs</span>
@@ -1753,16 +1907,15 @@
               {#if (details?.vote_average || item.vote_average || 0) > 0}
                 <span class="status-pill warn">★ {(details?.vote_average || item.vote_average || 0).toFixed(1)}</span>
               {/if}
-              {#if details?.runtime_minutes}<span class="status-pill muted">{details.runtime_minutes} min</span>{/if}
+              {#if !isTV && totalPlayTimePill}
+                <span class="status-pill muted">{totalPlayTimePill}</span>
+              {/if}
               {#if !isTV && item.height}
                 <span class="status-pill info">{item.height >= 2000 ? '4K UHD' : `${item.height}p`}</span>
               {/if}
               {#if !isTV && item.hdr}<span class="status-pill warn">HDR</span>{/if}
               {#if !isTV && item.audio_channels && item.audio_channels >= 6}
                 <span class="status-pill ok">{expanded ? '5.1 Surround' : '5.1'}</span>
-              {/if}
-              {#if !isTV && item.duration_sec && item.duration_sec > 0 && !details?.runtime_minutes}
-                <span class="status-pill muted">{formatDuration(item.duration_sec)}</span>
               {/if}
               {#if isTV && tvSeasons.length > 0}
                 <span class="status-pill info">
@@ -1793,6 +1946,18 @@
             {:else if availabilityLabel}
               <span class="status-pill cinema-pill">{availabilityLabel}</span>
             {/if}
+
+            <!-- Per-Profile 2-Initial Watched / Resume Pills (AL · :50, BO · Watched) -->
+            {#each effectiveViewerStatuses as vs (vs.viewer_id)}
+              <span
+                class="status-pill viewer-status-pill"
+                class:vs-watched={vs.watched}
+                style="--vs-color:{vs.color || '#7c3aed'};"
+                title={`${vs.name}: ${vs.watched ? 'Watched' : formatViewerStatusPill(vs)}`}
+              >
+                {formatViewerStatusPill(vs)}
+              </span>
+            {/each}
           </div>
 
           {#if details?.genres && details.genres.length > 0}
@@ -1844,43 +2009,29 @@
                 </button>
               {/if}
 
-              <!-- Primary Action Button ONLY on Movie or drilled-down Episode (Icon-first!) -->
+              <!-- Primary Action Button ONLY on Movie or drilled-down Episode (PLAY / PLAY | [download], NO play triangle!) -->
               {#if !isTV || drillLevel === 'episode'}
                 {#if activePlayableId && (onPlayItem || onWatch)}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary exp-icon-btn"
-                    class:exp-resume-btn={playbackState.mode === 'resume'}
-                    aria-label={playbackState.label}
-                    title={playbackState.label}
+                    class="exp-btn exp-btn-primary exp-play-btn"
+                    aria-label="Play"
+                    title="Play"
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
                     onclick={() => {
-                      if (onPlayItem) onPlayItem(activePlayableId, playbackState.startFromZero);
-                      else if (onWatch && item) onWatch(item, playbackState.startFromZero);
+                      if (onPlayItem) onPlayItem(activePlayableId, false);
+                      else if (onWatch && item) onWatch(item, false);
                     }}
                   >
-                    {#if playbackState.mode === 'resume'}
-                      <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <polygon points="6 4 20 12 6 20 6 4" />
-                      </svg>
-                      <span>Resume</span>
-                      <span class="exp-pipe" aria-hidden="true">|</span>
-                      <span class="exp-resume-ts">{playbackState.resumeTimestamp}</span>
-                    {:else if playbackState.mode === 'watch_again'}
-                      <span>↺ Watch Again</span>
-                    {:else}
-                      <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <polygon points="6 4 20 12 6 20 6 4" />
-                      </svg>
-                    {/if}
+                    <span>PLAY</span>
                   </button>
                 {:else if matchedStreamingApps.length > 0}
                   {@const primaryApp = matchedStreamingApps[0]}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary exp-btn-stream"
+                    class="exp-btn exp-btn-primary exp-btn-stream exp-play-btn"
                     aria-label={`Play on ${primaryApp.appLabel}`}
                     title={`Play on ${primaryApp.appLabel}`}
                     data-tv-focusable
@@ -1907,14 +2058,12 @@
                         decoding="async"
                       />
                     {/if}
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    <span>PLAY</span>
                   </button>
                 {:else if !dark && webStreamingProvider}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary exp-icon-btn"
+                    class="exp-btn exp-btn-primary exp-play-btn"
                     aria-label={`Play on ${webStreamingProvider.name}`}
                     title={`Play on ${webStreamingProvider.name}`}
                     data-tv-focusable
@@ -1930,25 +2079,21 @@
                         decoding="async"
                       />
                     {/if}
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    <span>PLAY</span>
                   </button>
                 {:else if nzbCount && nzbCount > 0}
                   <button
                     type="button"
-                    class="exp-btn exp-btn-primary exp-icon-btn"
-                    aria-label="Download & Play"
-                    title="Download & Play"
+                    class="exp-btn exp-btn-primary exp-play-btn"
+                    aria-label="Play & Download"
+                    title="Play & Download"
                     disabled={actionBusy}
                     data-tv-focusable
                     data-tv-expanded-primary
                     data-tv-expanded-top-action
                     onclick={() => void startDownloadAndPlay()}
                   >
-                    <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    <span>PLAY</span>
                     <span class="exp-pipe" aria-hidden="true">|</span>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -2053,6 +2198,27 @@
                 </button>
               {/if}
 
+              <!-- Mark Watched / Unwatched per-profile toggle button on owned Movies, Episodes & Seasons -->
+              {#if canToggleWatchedHere}
+                <button
+                  type="button"
+                  class="exp-eye-btn"
+                  class:active={effectiveViewerStatuses.some((s) => s.watched)}
+                  disabled={watchedBusy}
+                  aria-label="Mark Watched / Unwatched"
+                  title="Mark Watched / Unwatched"
+                  aria-expanded={watchedPopupOpen}
+                  data-tv-focusable
+                  data-tv-watched-btn
+                  data-tv-expanded-top-action
+                  onclick={toggleWatchedPopup}
+                >
+                  <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="20 6 9 17 4 12" />
+                  </svg>
+                </button>
+              {/if}
+
               <!-- Trashcan Delete (Re-download / Un-monitor) button on every downloaded Movie or Episode -->
               {#if activePlayableId}
                 <button
@@ -2080,6 +2246,28 @@
                 </button>
               {/if}
             </div>
+
+            <!-- Mark Watched / Unwatched Per-Profile Popover -->
+            {#if watchedPopupOpen && canToggleWatchedHere}
+              <div class="exp-eye-popup exp-watched-popup" role="menu" data-tv-eye-popup data-tv-watched-popup>
+                {#each effectiveViewers as v (v.id)}
+                  {@const w = isViewerWatchedHere(v.id)}
+                  <button
+                    type="button"
+                    class="exp-eye-opt exp-watched-opt"
+                    class:is-watched={w}
+                    style="--vs-color:{v.avatar_color || '#7c3aed'};"
+                    disabled={watchedBusy}
+                    data-tv-focusable
+                    onclick={() => void toggleWatchedForViewer(v)}
+                  >
+                    <span class="exp-watched-dot" style="background:{v.avatar_color || '#7c3aed'};"></span>
+                    <span>{viewerInitials(v.name)} · {v.name}</span>
+                    <span class="exp-watched-check">{w ? '✓' : '○'}</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
 
             <!-- Eyeball Action Popup (Icon-first: Bookmark | Download | Bookmark | Download) -->
             {#if eyePopupOpen}
@@ -2147,39 +2335,26 @@
               </div>
             {/if}
           {:else if !fillHeight}
-            <!-- Compact Desktop Web Preview Actions: Play (local/app) OR Download & Play (NZB) + More Info + Eyeball -->
+            <!-- Compact Desktop Web Preview Actions: PLAY (local/app) OR PLAY | [download] (NZB) + More Info + Eyeball -->
             <div class="preview-actions">
               {#if !isTV}
                 {#if activePlayableId && (onWatch || onPlayItem)}
                   <button
                     type="button"
-                    class="mwap-btn mwap-btn-primary exp-icon-btn"
-                    aria-label={playbackState.label}
-                    title={playbackState.label}
+                    class="mwap-btn mwap-btn-primary exp-play-btn"
+                    aria-label="Play"
+                    title="Play"
                     onclick={() => {
-                      if (onPlayItem) onPlayItem(activePlayableId, playbackState.startFromZero);
-                      else if (onWatch && item) onWatch(item, playbackState.startFromZero);
+                      if (onPlayItem) onPlayItem(activePlayableId, false);
+                      else if (onWatch && item) onWatch(item, false);
                     }}
                   >
-                    {#if playbackState.mode === 'resume'}
-                      <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <polygon points="6 4 20 12 6 20 6 4" />
-                      </svg>
-                      <span>Resume</span>
-                      <span class="exp-pipe" aria-hidden="true">|</span>
-                      <span class="exp-resume-ts">{playbackState.resumeTimestamp}</span>
-                    {:else if playbackState.mode === 'watch_again'}
-                      <span>↺ Watch Again</span>
-                    {:else}
-                      <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                        <polygon points="6 4 20 12 6 20 6 4" />
-                      </svg>
-                    {/if}
+                    <span>PLAY</span>
                   </button>
                 {:else if webStreamingProvider}
                   <button
                     type="button"
-                    class="mwap-btn mwap-btn-primary exp-icon-btn"
+                    class="mwap-btn mwap-btn-primary exp-play-btn"
                     aria-label={`Play on ${webStreamingProvider.name}`}
                     title={`Play on ${webStreamingProvider.name}`}
                     onclick={() => openWebProvider(webStreamingProvider)}
@@ -2192,22 +2367,18 @@
                         decoding="async"
                       />
                     {/if}
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    <span>PLAY</span>
                   </button>
                 {:else if nzbCount && nzbCount > 0}
                   <button
                     type="button"
-                    class="mwap-btn mwap-btn-primary exp-icon-btn"
-                    aria-label="Download & Play"
-                    title="Download & Play"
+                    class="mwap-btn mwap-btn-primary exp-play-btn"
+                    aria-label="Play & Download"
+                    title="Play & Download"
                     disabled={actionBusy}
                     onclick={() => void startDownloadAndPlay()}
                   >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                      <polygon points="6 4 20 12 6 20 6 4" />
-                    </svg>
+                    <span>PLAY</span>
                     <span class="exp-pipe" aria-hidden="true">|</span>
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
@@ -2514,7 +2685,10 @@
                           <span class="status-pill ok">5.1</span>
                         {/if}
                         {#if ep.duration_sec}
-                          <span class="status-pill muted">{formatDuration(ep.duration_sec)}</span>
+                          <span class="status-pill muted">{formatPlayTimePill(ep.duration_sec)}</span>
+                        {/if}
+                        {#if ep.viewer_statuses && ep.viewer_statuses.length > 0}
+                          <ViewerStatusDots statuses={ep.viewer_statuses} position="inline" />
                         {/if}
                       </div>
                     </div>
@@ -3729,5 +3903,59 @@
     width: 100%;
     justify-content: flex-start;
     padding: 0.62rem 0.9rem;
+  }
+
+  .exp-play-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    padding-left: 0.95rem;
+    padding-right: 0.95rem;
+  }
+
+  .viewer-status-pill {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 22%, rgba(15, 23, 42, 0.9));
+    border: 1px solid color-mix(in srgb, var(--vs-color, #7c3aed) 70%, transparent);
+    color: #f8fafc;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .viewer-status-pill.vs-watched {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 34%, rgba(15, 23, 42, 0.85));
+  }
+
+  .exp-watched-popup {
+    flex-wrap: wrap;
+    gap: 0.38rem;
+  }
+
+  .exp-watched-opt {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.38rem;
+    padding: 0.34rem 0.65rem;
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .exp-watched-opt.is-watched {
+    background: color-mix(in srgb, var(--vs-color, #7c3aed) 36%, #141927);
+    border-color: var(--vs-color, #7c3aed);
+  }
+
+  .exp-watched-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+
+  .exp-watched-check {
+    font-weight: 800;
+    opacity: 0.9;
   }
 </style>

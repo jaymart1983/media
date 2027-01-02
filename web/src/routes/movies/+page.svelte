@@ -6,17 +6,25 @@
   import CinemaPreviewPane from '$lib/components/CinemaPreviewPane.svelte';
   import GridZoomControl from '$lib/components/GridZoomControl.svelte';
   import LibraryScanBanner from '$lib/components/LibraryScanBanner.svelte';
+  import SmartPlayMenu from '$lib/components/SmartPlayMenu.svelte';
+  import ViewerStatusDots from '$lib/components/ViewerStatusDots.svelte';
   import {
     isTouchOrCompactViewport,
+    matchesViewerFilter,
     mediaStore,
     tmdbImageUrl,
     type CastMember,
     type CinemaLibraryItem,
+    type HouseholdViewer,
     type PersonCreditsResponse,
-    type PreviewCandidate
+    type PreviewCandidate,
+    type ViewerStatusBadge
   } from '$lib/media.svelte';
 
   let movies = $state<CinemaLibraryItem[]>([]);
+  let viewers = $state<HouseholdViewer[]>([]);
+  let selectedViewerId = $state('');
+  let unwatchedOnly = $state(false);
   let search = $state('');
   let loading = $state(true);
   let activeActor = $state<CastMember | null>(null);
@@ -24,9 +32,75 @@
   let focusedItem = $state<PreviewCandidate | null>(null);
   let detailItem = $state<PreviewCandidate | null>(null);
   let playingItemId = $state<string | null>(null);
+  let playingViewerId = $state('');
+  let playResumeSec = $state<number | null>(null);
   let playStartFromZero = $state(false);
+  let smartPlayReq = $state<{
+    itemId: string;
+    title: string;
+    statuses: ViewerStatusBadge[];
+    cand: PreviewCandidate | null;
+  } | null>(null);
   let autoPlayHandled = $state(false);
   let actorQueryHandled = $state(false);
+
+  const visibleMovies = $derived.by(() =>
+    movies.filter((m) => matchesViewerFilter(m.viewer_statuses, selectedViewerId, unwatchedOnly))
+  );
+
+  async function loadViewers() {
+    try {
+      const res = await apiFetch<{ viewers?: HouseholdViewer[] }>('/api/viewers');
+      viewers = res.viewers || [];
+    } catch {
+      viewers = [];
+    }
+  }
+
+  function requestPlay(id: string, fromZero = false, cand: PreviewCandidate | null = null) {
+    const matchedMovie = movies.find((m) => m.id === id);
+    const resolvedCand = cand || detailItem || focusedItem || (matchedMovie ? toCandidate(matchedMovie) : null);
+    if (viewers.length > 0 && !fromZero) {
+      smartPlayReq = {
+        itemId: id,
+        title: resolvedCand?.title || matchedMovie?.title || '',
+        statuses: resolvedCand?.viewer_statuses || matchedMovie?.viewer_statuses || [],
+        cand: resolvedCand
+      };
+      return;
+    }
+    playingViewerId = '';
+    playResumeSec = null;
+    playStartFromZero = fromZero;
+    playingItemId = id;
+  }
+
+  function handleSmartPlayChoice(choice: { viewer: HouseholdViewer | null; resumeSec: number; startFromZero: boolean }) {
+    const req = smartPlayReq;
+    smartPlayReq = null;
+    if (!req) return;
+    if (choice.viewer) {
+      const now = new Date();
+      void apiFetch('/api/viewers/watch-event', {
+        method: 'POST',
+        body: JSON.stringify({
+          viewer_id: choice.viewer.id,
+          tmdb_id: req.cand?.tmdb_id || 0,
+          media_type: 'movie',
+          library_item_id: req.itemId,
+          title: req.title || 'Movie',
+          genres: req.cand?.genres || [],
+          source: 'local',
+          day_of_week: now.getDay(),
+          hour_of_day: now.getHours()
+        })
+      }).catch(() => {});
+    }
+    playingViewerId = choice.viewer?.id || '';
+    playResumeSec = choice.startFromZero ? 0 : choice.resumeSec > 0 ? choice.resumeSec : null;
+    playStartFromZero = choice.startFromZero;
+    playingItemId = req.itemId;
+  }
 
   function toCandidate(m: CinemaLibraryItem): PreviewCandidate {
     return {
@@ -53,6 +127,7 @@
       audio_channels: m.audio_channels,
       duration_sec: m.duration_sec,
       watch_progress: m.watch_progress || null,
+      viewer_statuses: m.viewer_statuses || [],
       library_item: m
     };
   }
@@ -121,6 +196,7 @@
   }
 
   $effect(() => {
+    void loadViewers();
     const actorParam = page.url.searchParams.get('actor');
     const actorIdParam = Number(page.url.searchParams.get('actor_id') || '0');
     if (actorParam && !actorQueryHandled) {
@@ -153,7 +229,7 @@
   <header class="media-header">
     <div style="display:flex;align-items:center;gap:0.75rem;flex-wrap:wrap;">
       <GridZoomControl />
-      <h1 style="margin:0;">Movies <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">({movies.length})</span></h1>
+      <h1 style="margin:0;">Movies <span style="font-size:0.88rem;color:var(--text-muted);font-weight:500;">({visibleMovies.length})</span></h1>
     </div>
 
     <form
@@ -163,6 +239,28 @@
         void loadMovies();
       }}
     >
+      {#if viewers.length > 0}
+        <select
+          class="mwap-input"
+          style="width:auto;min-width:110px;"
+          aria-label="Filter by viewer"
+          bind:value={selectedViewerId}
+        >
+          <option value="">All Viewers</option>
+          {#each viewers as v (v.id)}
+            <option value={v.id}>{v.name}</option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="mwap-btn"
+          class:mwap-btn-primary={unwatchedOnly}
+          aria-pressed={unwatchedOnly}
+          onclick={() => (unwatchedOnly = !unwatchedOnly)}
+        >
+          Unwatched
+        </button>
+      {/if}
       <input class="mwap-input" placeholder="Search movies…" bind:value={search} />
       <button type="submit" class="mwap-btn">Search</button>
       <button
@@ -218,7 +316,7 @@
   {:else}
     <div class="cinema-split-layout" class:no-preview={!focusedItem} style="--cinema-cols:{mediaStore.uiPrefs.grid_columns};">
       <div class="cinema-grid">
-        {#each movies as m (m.id)}
+        {#each visibleMovies as m (m.id)}
           {@const cand = toCandidate(m)}
           <button
             type="button"
@@ -233,6 +331,7 @@
               {:else}
                 <div class="poster-placeholder">{m.title}</div>
               {/if}
+              <ViewerStatusDots statuses={m.viewer_statuses} filterViewerId={selectedViewerId} />
             </div>
           </button>
         {/each}
@@ -242,11 +341,12 @@
         <div class="cinema-preview-sticky">
           <CinemaPreviewPane
             item={focusedItem}
-            paused={Boolean(playingItemId || detailItem)}
+            {viewers}
+            paused={Boolean(playingItemId || detailItem || smartPlayReq)}
+            onListChanged={() => void loadMovies()}
             onWatch={(it, fromZero = false) => {
               if (it.library_item_id) {
-                playStartFromZero = fromZero;
-                playingItemId = it.library_item_id;
+                requestPlay(it.library_item_id, fromZero, it);
               }
             }}
             onMoreInfo={(it) => (detailItem = it)}
@@ -261,28 +361,46 @@
 {#if detailItem}
   <CinemaDetailModal
     candidate={detailItem}
+    {viewers}
     onClose={() => (detailItem = null)}
+    onLibraryChanged={() => void loadMovies()}
     onPlayItem={(id, fromZero = false) => {
+      const cand = detailItem;
       detailItem = null;
-      playStartFromZero = fromZero;
-      playingItemId = id;
+      requestPlay(id, fromZero, cand);
     }}
     onSelectSimilar={(next) => (detailItem = next)}
     onSelectActor={(actor) => void filterByActor(actor)}
   />
 {/if}
 
+{#if smartPlayReq}
+  <SmartPlayMenu
+    itemId={smartPlayReq.itemId}
+    title={smartPlayReq.title}
+    {viewers}
+    statuses={smartPlayReq.statuses}
+    onPlay={handleSmartPlayChoice}
+    onCancel={() => (smartPlayReq = null)}
+  />
+{/if}
+
 {#if playingItemId}
   <CinemaPlayer
     itemId={playingItemId}
+    viewerId={playingViewerId}
+    resumeSecOverride={playResumeSec}
     startFromZero={playStartFromZero}
     onClose={() => {
       playStartFromZero = false;
+      playingViewerId = '';
+      playResumeSec = null;
       playingItemId = null;
       void loadMovies();
     }}
     onPlayNext={(nextId) => {
       playStartFromZero = false;
+      playResumeSec = null;
       playingItemId = nextId;
     }}
   />

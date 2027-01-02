@@ -68,6 +68,8 @@ type Service struct {
 	cachedNonLibPolicy   *NonLibraryFlowPolicy
 	cachedDownloadPolicy *DownloadFlowPolicy
 	cachedPoliciesAt     time.Time
+	activeViewerMu       sync.RWMutex
+	activeViewerByKey    map[string]string
 	appLimiter      *appRedeemRateLimiter
 	provisionClaims *tvProvisionStore
 	adbJobs         *adbJobStore

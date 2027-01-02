@@ -13,6 +13,7 @@ import (
 func (s *PostgresStore) ListHouseholdViewers(ctx context.Context) ([]HouseholdViewer, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT v.id::text, v.name, v.avatar_color, v.max_rating, v.sort_order,
+		       COALESCE(v.member_viewer_ids, '{}')::text[],
 		       COALESCE(cnt.c, 0) AS watch_count, v.created_at, v.updated_at
 		FROM core.household_viewers v
 		LEFT JOIN (
@@ -29,8 +30,11 @@ func (s *PostgresStore) ListHouseholdViewers(ctx context.Context) ([]HouseholdVi
 	out := make([]HouseholdViewer, 0)
 	for rows.Next() {
 		var v HouseholdViewer
-		if err := rows.Scan(&v.ID, &v.Name, &v.AvatarColor, &v.MaxRating, &v.SortOrder, &v.WatchCount, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		if err := rows.Scan(&v.ID, &v.Name, &v.AvatarColor, &v.MaxRating, &v.SortOrder, &v.MemberViewerIDs, &v.WatchCount, &v.CreatedAt, &v.UpdatedAt); err != nil {
 			return nil, err
+		}
+		if v.MemberViewerIDs == nil {
+			v.MemberViewerIDs = []string{}
 		}
 		out = append(out, v)
 	}
@@ -40,16 +44,20 @@ func (s *PostgresStore) ListHouseholdViewers(ctx context.Context) ([]HouseholdVi
 func (s *PostgresStore) GetHouseholdViewer(ctx context.Context, id string) (*HouseholdViewer, error) {
 	var v HouseholdViewer
 	err := s.pool.QueryRow(ctx, `
-		SELECT id::text, name, avatar_color, max_rating, sort_order, created_at, updated_at
+		SELECT id::text, name, avatar_color, max_rating, sort_order,
+		       COALESCE(member_viewer_ids, '{}')::text[], created_at, updated_at
 		FROM core.household_viewers
 		WHERE id = $1::uuid`, id).Scan(
-		&v.ID, &v.Name, &v.AvatarColor, &v.MaxRating, &v.SortOrder, &v.CreatedAt, &v.UpdatedAt,
+		&v.ID, &v.Name, &v.AvatarColor, &v.MaxRating, &v.SortOrder, &v.MemberViewerIDs, &v.CreatedAt, &v.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
+	}
+	if v.MemberViewerIDs == nil {
+		v.MemberViewerIDs = []string{}
 	}
 	return &v, nil
 }
@@ -61,11 +69,13 @@ func (s *PostgresStore) CreateHouseholdViewer(ctx context.Context, v *HouseholdV
 	if strings.TrimSpace(v.AvatarColor) == "" {
 		v.AvatarColor = "#7c3aed"
 	}
+	members := sanitizeUUIDSlice(v.MemberViewerIDs, v.ID)
+	v.MemberViewerIDs = members
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO core.household_viewers (id, name, avatar_color, max_rating, sort_order)
-		VALUES ($1::uuid, $2, $3, $4, $5)
+		INSERT INTO core.household_viewers (id, name, avatar_color, max_rating, sort_order, member_viewer_ids)
+		VALUES ($1::uuid, $2, $3, $4, $5, $6::uuid[])
 		RETURNING created_at, updated_at`,
-		v.ID, strings.TrimSpace(v.Name), strings.TrimSpace(v.AvatarColor), strings.TrimSpace(v.MaxRating), v.SortOrder,
+		v.ID, strings.TrimSpace(v.Name), strings.TrimSpace(v.AvatarColor), strings.TrimSpace(v.MaxRating), v.SortOrder, members,
 	).Scan(&v.CreatedAt, &v.UpdatedAt)
 }
 
@@ -73,12 +83,14 @@ func (s *PostgresStore) UpdateHouseholdViewer(ctx context.Context, v *HouseholdV
 	if strings.TrimSpace(v.AvatarColor) == "" {
 		v.AvatarColor = "#7c3aed"
 	}
+	members := sanitizeUUIDSlice(v.MemberViewerIDs, v.ID)
+	v.MemberViewerIDs = members
 	err := s.pool.QueryRow(ctx, `
 		UPDATE core.household_viewers
-		SET name = $2, avatar_color = $3, max_rating = $4, sort_order = $5, updated_at = now()
+		SET name = $2, avatar_color = $3, max_rating = $4, sort_order = $5, member_viewer_ids = $6::uuid[], updated_at = now()
 		WHERE id = $1::uuid
 		RETURNING created_at, updated_at`,
-		v.ID, strings.TrimSpace(v.Name), strings.TrimSpace(v.AvatarColor), strings.TrimSpace(v.MaxRating), v.SortOrder,
+		v.ID, strings.TrimSpace(v.Name), strings.TrimSpace(v.AvatarColor), strings.TrimSpace(v.MaxRating), v.SortOrder, members,
 	).Scan(&v.CreatedAt, &v.UpdatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -153,6 +165,97 @@ func (s *PostgresStore) ListViewerWatchEvents(ctx context.Context, viewerID stri
 		}
 		_ = json.Unmarshal(genresRaw, &ev.Genres)
 		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func sanitizeUUIDSlice(ids []string, excludeID string) []string {
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for _, raw := range ids {
+		clean := strings.TrimSpace(raw)
+		if clean == "" || clean == excludeID || seen[clean] {
+			continue
+		}
+		if _, err := uuid.Parse(clean); err != nil {
+			continue
+		}
+		seen[clean] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+func (s *PostgresStore) UpsertViewerWatchProgress(ctx context.Context, p *ViewerWatchProgress) error {
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO core.viewer_watch_progress (
+			viewer_id, library_item_id, position_sec, duration_sec, watched, watched_at, updated_at
+		) VALUES ($1::uuid, $2, $3, $4, $5, $6, now())
+		ON CONFLICT (viewer_id, library_item_id) DO UPDATE SET
+			position_sec = EXCLUDED.position_sec,
+			duration_sec = CASE WHEN EXCLUDED.duration_sec > 0 THEN EXCLUDED.duration_sec ELSE core.viewer_watch_progress.duration_sec END,
+			watched      = EXCLUDED.watched,
+			watched_at   = CASE WHEN EXCLUDED.watched THEN COALESCE(EXCLUDED.watched_at, core.viewer_watch_progress.watched_at, now()) ELSE NULL END,
+			updated_at   = now()
+		RETURNING watched_at, updated_at`,
+		p.ViewerID, p.LibraryItemID, p.PositionSec, p.DurationSec, p.Watched, p.WatchedAt,
+	).Scan(&p.WatchedAt, &p.UpdatedAt)
+}
+
+func (s *PostgresStore) GetViewerWatchProgress(ctx context.Context, viewerID, libraryItemID string) (*ViewerWatchProgress, error) {
+	var p ViewerWatchProgress
+	err := s.pool.QueryRow(ctx, `
+		SELECT viewer_id::text, library_item_id, position_sec, duration_sec, watched, watched_at, updated_at
+		FROM core.viewer_watch_progress
+		WHERE viewer_id = $1::uuid AND library_item_id = $2`,
+		viewerID, libraryItemID,
+	).Scan(&p.ViewerID, &p.LibraryItemID, &p.PositionSec, &p.DurationSec, &p.Watched, &p.WatchedAt, &p.UpdatedAt)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+func (s *PostgresStore) ListViewerWatchProgressByItem(ctx context.Context, libraryItemID string) ([]ViewerWatchProgress, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT viewer_id::text, library_item_id, position_sec, duration_sec, watched, watched_at, updated_at
+		FROM core.viewer_watch_progress
+		WHERE library_item_id = $1
+		ORDER BY updated_at DESC`, libraryItemID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ViewerWatchProgress, 0)
+	for rows.Next() {
+		var p ViewerWatchProgress
+		if err := rows.Scan(&p.ViewerID, &p.LibraryItemID, &p.PositionSec, &p.DurationSec, &p.Watched, &p.WatchedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListAllViewerWatchProgress(ctx context.Context) ([]ViewerWatchProgress, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT viewer_id::text, library_item_id, position_sec, duration_sec, watched, watched_at, updated_at
+		FROM core.viewer_watch_progress
+		ORDER BY updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]ViewerWatchProgress, 0)
+	for rows.Next() {
+		var p ViewerWatchProgress
+		if err := rows.Scan(&p.ViewerID, &p.LibraryItemID, &p.PositionSec, &p.DurationSec, &p.Watched, &p.WatchedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
 	}
 	return out, rows.Err()
 }

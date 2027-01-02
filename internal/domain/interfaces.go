@@ -140,6 +140,12 @@ type Store interface {
 	RecordViewerWatchEvent(ctx context.Context, ev *ViewerWatchEvent) error
 	ListViewerWatchEvents(ctx context.Context, viewerID string, limit int) ([]ViewerWatchEvent, error)
 
+	// Per-Viewer Watch Progress, Group Roll-Down & Branching
+	UpsertViewerWatchProgress(ctx context.Context, p *ViewerWatchProgress) error
+	GetViewerWatchProgress(ctx context.Context, viewerID, libraryItemID string) (*ViewerWatchProgress, error)
+	ListViewerWatchProgressByItem(ctx context.Context, libraryItemID string) ([]ViewerWatchProgress, error)
+	ListAllViewerWatchProgress(ctx context.Context) ([]ViewerWatchProgress, error)
+
 	// Phase 6: Native Go Usenet Engine, Quality Profiles, Blocklist & TV Monitoring
 	ListUsenetServers(ctx context.Context) ([]UsenetServerRecord, error)
 	UpsertUsenetServer(ctx context.Context, srv *UsenetServerRecord) error
